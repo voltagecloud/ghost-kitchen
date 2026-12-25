@@ -803,25 +803,120 @@ fn manager_error_profile_and_swarm_responses_match_wire_contract() {
         .unwrap();
     assert_eq!(
         decoded,
-        ManagerResponse::Err(ManagerError::new("session_ended", "session ended: stopped"))
+        ManagerResponse::Err(ManagerError::new(
+            RefusalCode::SessionEnded,
+            "session ended: stopped"
+        ))
     );
 
     // ManagerError serializes with exact {ok: false, code, error} shape and rejects ok: true.
-    let err = ManagerError::new("swarm_not_found", "swarm was not found");
+    let err = ManagerError::new(RefusalCode::SwarmNotFound, "swarm was not found");
     assert_eq!(
         err.to_value(),
         json!({"ok": false, "code": "swarm_not_found", "error": "swarm was not found"})
     );
+    assert_eq!(serde_json::to_value(&err).unwrap(), err.to_value());
     assert!(serde_json::from_value::<ManagerError>(json!({"ok": true})).is_err());
+    assert!(serde_json::from_value::<ManagerError>(json!({"ok": false, "code": ""})).is_err());
+    assert!(serde_json::from_value::<ManagerError>(json!({"ok": false, "error": "x"})).is_err());
 
     let indet = ManagerError::indeterminate();
     assert_eq!(
         indet.to_value(),
         json!({"ok": false, "write_indeterminate": true})
     );
+    assert_eq!(serde_json::to_value(&indet).unwrap(), indet.to_value());
     assert_eq!(
         serde_json::from_value::<ManagerError>(indet.to_value()).unwrap(),
         indet
+    );
+
+    // Indeterminate with code and error matches enroll.rs wire format in both directions.
+    let indet_coded = ManagerError::indeterminate_with(
+        RefusalCode::ProfileStoreFailed,
+        "profile write could not be confirmed",
+    );
+    assert_eq!(
+        indet_coded.to_value(),
+        json!({
+            "ok": false,
+            "code": "profile_store_failed",
+            "error": "profile write could not be confirmed",
+            "write_indeterminate": true
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&indet_coded).unwrap(),
+        indet_coded.to_value()
+    );
+    assert_eq!(
+        serde_json::from_value::<ManagerError>(indet_coded.to_value()).unwrap(),
+        indet_coded
+    );
+
+    // Unknown refusal codes from newer peers round-trip via RefusalCode::Unknown and map to "unknown" metric label.
+    let future_wire = json!({
+        "ok": false,
+        "code": "future_peer_refusal_v2",
+        "error": "upgrade required",
+        "retryable": false
+    });
+    let future_err: ManagerError = serde_json::from_value(future_wire.clone()).unwrap();
+    assert_eq!(
+        future_err,
+        ManagerError::Refused(RefusedError {
+            code: RefusalCode::Unknown("future_peer_refusal_v2".into()),
+            error: "upgrade required".into(),
+            retryable: Some(false),
+            resets_at: None,
+            restoring: None,
+        })
+    );
+    assert_eq!(
+        future_err.code().map(RefusalCode::metric_label),
+        Some("unknown")
+    );
+    assert_eq!(future_err.to_value(), future_wire);
+    assert_eq!(serde_json::to_value(&future_err).unwrap(), future_wire);
+
+    // RefusalCode enforces string-only serde and rejects empty strings.
+    assert!(serde_json::from_str::<RefusalCode>(r#""""#).is_err());
+    assert!(serde_json::from_str::<RefusalCode>("42").is_err());
+    assert_eq!(
+        serde_json::from_str::<RefusalCode>(r#""work_accounts_exhausted""#).unwrap(),
+        RefusalCode::WorkAccountsExhausted
+    );
+    assert_eq!(
+        serde_json::to_string(&RefusalCode::WorkAccountsExhausted).unwrap(),
+        r#""work_accounts_exhausted""#
+    );
+
+    // ReplyStatus classifies ok, typed refusals, indeterminate writes, and uncoded errors.
+    assert_eq!(
+        ReplyStatus::from_value(&json!({"ok": true})),
+        Some(ReplyStatus::Ok)
+    );
+    assert_eq!(
+        ReplyStatus::from_value(&json!({"ok": false, "error": "plain failure"})),
+        Some(ReplyStatus::UncodedError {
+            error: "plain failure".into(),
+        })
+    );
+    assert_eq!(
+        ReplyStatus::from_value(&json!({
+            "ok": false,
+            "code": "work_accounts_exhausted",
+            "error": "exhausted",
+            "retryable": false,
+            "resets_at": 1_700_000_000_u64
+        })),
+        Some(ReplyStatus::Refused(ManagerError::Refused(RefusedError {
+            code: RefusalCode::WorkAccountsExhausted,
+            error: "exhausted".into(),
+            retryable: Some(false),
+            resets_at: Some(1_700_000_000),
+            restoring: None,
+        })))
     );
 
     // ProfileResponse decodes full manager reply and redacts pairing password in Debug.

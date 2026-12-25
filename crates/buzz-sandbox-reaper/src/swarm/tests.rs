@@ -636,15 +636,45 @@ async fn rejects_foreign_trigger_signer_and_unregistered_persona() {
 }
 
 #[test]
+fn launch_diagnostics_preserve_uncoded_failures_without_granting_retries() {
+    let wire = json!({"ok": false, "error": "manager_busy", "retryable": true});
+    let status = buzz_session_control::ReplyStatus::from_value(&wire);
+    let (refusal, message) = super::scheduler::launch_failure_details(status.as_ref());
+    assert_eq!(message, "manager_busy");
+    assert!(refusal.is_none());
+
+    let wire = json!({"ok": false, "code": "manager_busy", "error": "capacity reached"});
+    let status = buzz_session_control::ReplyStatus::from_value(&wire);
+    let (refusal, message) = super::scheduler::launch_failure_details(status.as_ref());
+    assert_eq!(message, "capacity reached");
+    assert!(refusal.is_some_and(is_retryable_launch_failure));
+}
+
+#[test]
 fn retryable_classification_and_limits_validation() {
-    assert!(is_retryable_launch_failure(
-        &json!({"ok": false, "code": "work_account_busy"}),
-        "work_account_busy"
-    ));
-    assert!(!is_retryable_launch_failure(
-        &json!({"ok": false, "code": "work_account_revoked", "retryable": false}),
-        "work_account_revoked"
-    ));
+    for (wire, expected) in [
+        (json!({"ok": false, "code": "work_account_busy"}), true),
+        (
+            json!({"ok": false, "code": "work_account_revoked", "retryable": false}),
+            false,
+        ),
+        (
+            json!({"ok": false, "code": "work_account_busy", "retryable": false}),
+            false,
+        ),
+        (
+            json!({"ok": false, "code": "future_code", "retryable": true}),
+            true,
+        ),
+        (json!({"ok": false, "code": "future_code"}), false),
+        (
+            json!({"ok": false, "code": "manager_busy", "write_indeterminate": true}),
+            false,
+        ),
+    ] {
+        let error = buzz_session_control::ManagerError::from_reply_value(&wire).unwrap();
+        assert_eq!(is_retryable_launch_failure(&error), expected, "{wire}");
+    }
     let defaults = SwarmLimits::default();
     assert!(defaults.is_valid());
     let summary = format_fan_in_summary(&store::SwarmRecord {

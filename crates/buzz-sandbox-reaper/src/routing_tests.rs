@@ -1063,7 +1063,7 @@ async fn resolve_with(
 async fn mark(state: &sandbox_fake::Shared, account: &str) {
     let now = Timestamp::now().as_secs();
     let mark = crate::marks::Mark {
-        limit: "usage_limit".into(),
+        limit: crate::marks::LimitKind::UsageLimit,
         until: now + 3600,
     };
     let claimed = crate::marks::claim(
@@ -1562,7 +1562,7 @@ async fn cached(state: &sandbox_fake::Shared) -> crate::marks::Marks {
 async fn a_report_skips_an_exhausted_account_before_any_thread_fails() {
     let (state, routes) = two_gemini_accounts().await;
     let out = crate::usage::Reported::Exhausted {
-        limit: crate::marks::OUT_OF_CREDITS.into(),
+        limit: crate::marks::LimitKind::OutOfCredits,
     };
     let source = Fixed(vec![
         gemini_report('a', out),
@@ -1589,7 +1589,7 @@ async fn a_failed_report_is_unknown_and_keeps_the_account_selectable() {
     let mut stray = gemini_report(
         'b',
         crate::usage::Reported::Exhausted {
-            limit: "usage_limit".into(),
+            limit: crate::marks::LimitKind::UsageLimit,
         },
     );
     stray.provider = CLAUDE.into();
@@ -1614,7 +1614,10 @@ async fn a_failure_mark_updates_the_shared_cache() {
     let marks = cached(&state).await;
     let entry = &marks.availability[&id('a')];
     assert_eq!(entry.status, crate::marks::Status::Exhausted);
-    assert_eq!(entry.limit.as_deref(), Some("usage_limit"));
+    assert_eq!(
+        entry.limit.as_ref(),
+        Some(&crate::marks::LimitKind::UsageLimit)
+    );
     refresh_with(&state, &Stalled).await;
     let now = Timestamp::now().as_secs();
     assert_eq!(

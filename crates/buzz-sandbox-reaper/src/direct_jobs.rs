@@ -1068,7 +1068,7 @@ async fn handle_set_work_account_token(
     if !state.manager.routing().enabled {
         return Err(ApiError::from_value(
             StatusCode::FORBIDDEN,
-            crate::work_accounts::failed("work_accounts_disabled"),
+            crate::work_accounts::failed(buzz_session_control::RefusalCode::WorkAccountsDisabled),
         ));
     }
     let client = state.manager.client().clone();

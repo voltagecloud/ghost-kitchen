@@ -6,7 +6,9 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use buzz_core::dispatch::{DispatchRequest, DispatchResult};
-use buzz_session_control::{build_request, open_reply, Op, Request, Status, KIND};
+use buzz_session_control::{
+    build_request, open_reply, ManagerError, Op, ReplyStatus, Request, Status, KIND,
+};
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
 use nostr::{Keys, PublicKey, Timestamp};
 use qrcode::{render::unicode::Dense1x2, EcLevel, QrCode};
@@ -780,29 +782,28 @@ impl Manager {
 /// The manager's response, or its refusal (`ok: false`) as an error naming
 /// the code.
 fn refusal(response: Value) -> Result<Value, CliError> {
-    if response.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(response);
-    }
-    if let Ok(error) = serde_json::from_value::<buzz_session_control::ManagerError>(response) {
-        if error.write_indeterminate {
-            return Err(CliError::Other(
-                "The profile write could not be confirmed. Check profile status before retrying"
-                    .into(),
-            ));
+    match ReplyStatus::from_value(&response) {
+        Some(ReplyStatus::Ok) => Ok(response),
+        Some(ReplyStatus::Refused(ManagerError::Indeterminate(_))) => Err(CliError::Other(
+            "The profile write could not be confirmed. Check profile status before retrying".into(),
+        )),
+        Some(ReplyStatus::Refused(ManagerError::Refused(refused))) => {
+            let message = if refused.error.is_empty() {
+                "unknown"
+            } else {
+                &refused.error
+            };
+            Err(CliError::Other(format!(
+                "{REFUSED} ({}): {message}",
+                refused.code
+            )))
         }
-        let code = if error.code.is_empty() {
-            "unknown"
-        } else {
-            &error.code
-        };
-        let message = if error.error.is_empty() {
-            "unknown"
-        } else {
-            &error.error
-        };
-        return Err(CliError::Other(format!("{REFUSED} ({code}): {message}")));
+        Some(ReplyStatus::UncodedError { error }) => {
+            let message = if error.is_empty() { "unknown" } else { &error };
+            Err(CliError::Other(format!("{REFUSED} (unknown): {message}")))
+        }
+        None => Err(CliError::Other(format!("{REFUSED} (unknown): unknown"))),
     }
-    Err(CliError::Other(format!("{REFUSED} (unknown): unknown")))
 }
 
 /// How a definite manager refusal begins, unlike an ambiguous lost reply.

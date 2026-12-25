@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_backend_kubernetes::provider;
+use buzz_session_control::{ManagerError, RefusalCode, ReplyStatus};
 use buzz_ws_client::{NostrWsConnection, RelayMessage, WsClientError};
 use nostr::{Event, EventBuilder, Kind, Tag, Timestamp};
 use serde_json::json;
@@ -458,7 +459,7 @@ pub(super) async fn drain(
             pending.notice = Some(failure_notice(
                 identity,
                 &pending.event,
-                "retry_exhausted",
+                &RefusalCode::RetryExhausted,
                 None,
             )?);
             tokio::time::timeout(IO_TIMEOUT, journal.save())
@@ -475,12 +476,12 @@ pub(super) async fn drain(
             // A non-owner trigger needs a fresh live delegation unless the
             // manager may still admit it as a shared task.
             Ok(LaunchPermission::GatewayNotMember) => {
-                json!({"ok": false, "code": "gateway_not_member"})
+                ManagerError::new(RefusalCode::GatewayNotMember, "").to_value()
             }
             Ok(LaunchPermission::Allowed(None))
                 if event.pubkey != identity.owner && !manager.sharing_enabled() =>
             {
-                json!({"ok": false, "code": "gateway_not_delegated"})
+                ManagerError::new(RefusalCode::GatewayNotDelegated, "").to_value()
             }
             Ok(LaunchPermission::Allowed(delegation)) => {
                 let mut recorder = super::abandonment::Recorder::new(identity, journal);
@@ -496,22 +497,36 @@ pub(super) async fn drain(
                     ),
                 )
                 .await
-                .unwrap_or_else(|_| json!({"ok": false, "code": "launch_timeout"}))
+                .unwrap_or_else(|_| ManagerError::new(RefusalCode::LaunchTimeout, "").to_value())
             }
             Ok(LaunchPermission::UnsupportedConversation) => {
-                json!({"ok": false, "code": "unsupported_conversation"})
+                ManagerError::new(RefusalCode::UnsupportedConversation, "").to_value()
             }
             // Deletion or retyping revokes automatic starts. Let the current
             // runtime handle the message without injecting a remote reply.
             Ok(LaunchPermission::NoLongerRemote) => json!({"ok": true}),
-            Err(_) => json!({"ok": false, "code": "delivery_unconfirmed"}),
+            Err(_) => ManagerError::new(RefusalCode::DeliveryUnconfirmed, "").to_value(),
         };
-        tracing::debug!(event_id=%event.id,ok=result["ok"].as_bool(),code=result["code"].as_str(),"mention launch result");
-        if result["ok"] == true {
+        let status = ReplyStatus::from_value(&result);
+        let ok = status.as_ref().map(|s| matches!(s, ReplyStatus::Ok));
+        let reply_error = match status {
+            Some(ReplyStatus::Refused(error)) => Some(error),
+            _ => None,
+        };
+        tracing::debug!(
+            event_id = %event.id,
+            ok,
+            code = reply_error
+                .as_ref()
+                .and_then(ManagerError::code)
+                .map(RefusalCode::metric_label),
+            "mention launch result"
+        );
+        if ok == Some(true) {
             tokio::time::timeout(IO_TIMEOUT, journal.complete())
                 .await
                 .map_err(|_| Error::Deadline)??;
-        } else if awaits_end(&result, event.created_at, Timestamp::now()) {
+        } else if awaits_end(reply_error.as_ref(), event.created_at, Timestamp::now()) {
             // Nothing failed yet, so this does not use up an attempt.
             let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
             pending.attempts = pending.attempts.saturating_sub(1);
@@ -522,14 +537,18 @@ pub(super) async fn drain(
         } else {
             let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
             let code = pending.record_failure(
-                result["code"].as_str().unwrap_or("launch_failed"),
+                reply_error
+                    .as_ref()
+                    .and_then(ManagerError::code)
+                    .cloned()
+                    .unwrap_or(RefusalCode::LaunchFailed),
                 journal.state.launches.contains_key(&event.id.to_hex()),
             );
             // `recovery_mode_conflict` is retried like `session_active`: a
             // concurrent desktop recovery won, and the retry's ordinary
             // deploy reuses its replacement.
-            if gives_up(&result, code, pending.attempts) {
-                pending.notice = Some(failure_notice_from_reply(identity, &event, code, &result)?);
+            if gives_up(reply_error.as_ref(), &code, pending.attempts) {
+                pending.notice = Some(failure_notice_from_reply(identity, &event, &code, &result)?);
             } else {
                 pending.retry_at = Timestamp::now().as_secs() + 5 * u64::from(pending.attempts);
             }
@@ -600,39 +619,40 @@ async fn flush_notices(identity: &Identity, journal: &mut Journal) -> Result<(),
 
 /// Whether to ask again without using an attempt: the thread's session is still
 /// ending, and this agent handoff or result can restore it afterwards.
-fn awaits_end(result: &serde_json::Value, sent: Timestamp, now: Timestamp) -> bool {
-    result["restoring"] == true && now.as_secs() < sent.as_secs().saturating_add(RESTORE_WAIT_SECS)
+fn awaits_end(error: Option<&ManagerError>, sent: Timestamp, now: Timestamp) -> bool {
+    error.is_some_and(ManagerError::is_restoring)
+        && now.as_secs() < sent.as_secs().saturating_add(RESTORE_WAIT_SECS)
 }
 
 /// Whether a failed launch is final: its notice is posted now and the
 /// mention is not retried. A final work account refusal is never retried,
 /// whatever its attempt count.
-fn gives_up(result: &serde_json::Value, code: &str, attempts: u8) -> bool {
+fn gives_up(error: Option<&ManagerError>, code: &RefusalCode, attempts: u8) -> bool {
     matches!(
         code,
-        "session_ended"
-            | "session_ending"
-            | "recovery_interrupted"
-            | "no_checkpoint"
-            | "config_differs"
-            | "launch_not_registered"
-            | "unauthorized_owner"
-            | "invalid_start"
-            | "unsupported_conversation"
-            | "shared_task_denied"
-            | "shared_handoff_duplicate"
-            | "gateway_not_delegated"
-            | "gateway_not_member"
-    ) || routing_refusal(result)
+        RefusalCode::SessionEnded
+            | RefusalCode::SessionEnding
+            | RefusalCode::RecoveryInterrupted
+            | RefusalCode::NoCheckpoint
+            | RefusalCode::ConfigDiffers
+            | RefusalCode::LaunchNotRegistered
+            | RefusalCode::UnauthorizedOwner
+            | RefusalCode::InvalidStart
+            | RefusalCode::UnsupportedConversation
+            | RefusalCode::SharedTaskDenied
+            | RefusalCode::SharedHandoffDuplicate
+            | RefusalCode::GatewayNotDelegated
+            | RefusalCode::GatewayNotMember
+    ) || error.is_some_and(routing_refusal)
         || attempts >= MAX_ATTEMPTS
 }
 
 /// A final work account refusal. Retrying it cannot succeed until the
 /// owner changes the account or list, so it is posted at once.
-fn routing_refusal(result: &serde_json::Value) -> bool {
-    result["retryable"] == false
-        && result["code"]
-            .as_str()
+fn routing_refusal(error: &ManagerError) -> bool {
+    error.is_retryable() == Some(false)
+        && error
+            .code()
             .and_then(crate::routing::Refusal::notice)
             .is_some()
 }
@@ -640,10 +660,15 @@ fn routing_refusal(result: &serde_json::Value) -> bool {
 pub(super) fn failure_notice(
     identity: &Identity,
     event: &Event,
-    code: &str,
+    code: &RefusalCode,
     reason: Option<&str>,
 ) -> Result<Event, Error> {
-    failure_notice_from_reply(identity, event, code, &json!({"error":reason}))
+    failure_notice_from_reply(
+        identity,
+        event,
+        code,
+        &ManagerError::new(code.clone(), reason.unwrap_or_default()).to_value(),
+    )
 }
 
 /// [`failure_notice`], adding the earliest reset when every work account is
@@ -651,16 +676,24 @@ pub(super) fn failure_notice(
 fn failure_notice_from_reply(
     identity: &Identity,
     event: &Event,
-    code: &str,
+    code: &RefusalCode,
     reply: &serde_json::Value,
 ) -> Result<Event, Error> {
     let (channel, root) = conversation(identity, event)?;
+    let parsed_reply = ManagerError::from_reply_value(reply);
+    let reason = parsed_reply
+        .as_ref()
+        .and_then(ManagerError::error_message)
+        .or_else(|| reply["error"].as_str());
     let mut text = match crate::connectors::notice(reply) {
         Some(message) => format!("I did not start: {message}"),
-        None => notice_text(code, reply["error"].as_str()),
+        None => notice_text(code, reason),
     };
-    let resets_at = reply["resets_at"].as_u64();
-    if let (true, Some(reset)) = (code == "work_accounts_exhausted", resets_at) {
+    let resets_at = parsed_reply
+        .as_ref()
+        .and_then(ManagerError::resets_at)
+        .or_else(|| reply["resets_at"].as_u64());
+    if let (true, Some(reset)) = (*code == RefusalCode::WorkAccountsExhausted, resets_at) {
         let now = Timestamp::now().as_secs();
         text.push_str(&format!(
             " The earliest reset is {}.",
@@ -682,8 +715,8 @@ fn failure_notice_from_reply(
             Tag::parse([
                 "buzz-handoff-status",
                 match code {
-                    "shared_handoff_duplicate" => "unknown",
-                    "shared_task_denied" => "refused",
+                    RefusalCode::SharedHandoffDuplicate => "unknown",
+                    RefusalCode::SharedTaskDenied => "refused",
                     _ => "failed",
                 },
             ])
@@ -695,9 +728,9 @@ fn failure_notice_from_reply(
 
 /// The notice posted for a final launch failure. Work account refusals use
 /// the manager's own fixed text for the code, never the reply's `error`.
-fn notice_text(code: &str, reason: Option<&str>) -> String {
+fn notice_text(code: &RefusalCode, reason: Option<&str>) -> String {
     let (busy, message) = crate::routing::Refusal::Busy.parts();
-    if code == busy {
+    if *code == busy {
         return format!("I did not start: {message}");
     }
     let text = match code {
@@ -706,25 +739,25 @@ fn notice_text(code: &str, reason: Option<&str>) -> String {
         // mention can. `recovery_mode_conflict` is posted only once its retries
         // run out. Each keeps the prefix that `buzz acp-bridge` recognizes
         // (`SESSION_ENDED_NOTICE`).
-        "session_ended" | "recovery_interrupted" => "This thread's agent session ended. My owner, or a gateway they delegated, can restore its last checkpoint by mentioning me here; otherwise mention me in a new thread.",
-        "session_ending" => "This thread's agent session ended and is still saving its checkpoint. Once that finishes, my owner or a gateway they delegated can restore it by mentioning me here; otherwise mention me in a new thread.",
-        "no_checkpoint" => "This thread's agent session ended without a saved checkpoint, so it cannot be restored. Mention me in a new thread.",
-        "recovery_mode_conflict" => "This thread's agent session ended, and another recovery of it is in progress, so its last checkpoint could not be restored. Mention me here again once that recovery finishes, or mention me in a new thread.",
-        "config_differs" => "This thread has different agent settings. Continue its existing session or mention me in a new thread.",
-        "launch_not_registered" => "Start this agent once from desktop to register its launch settings, then mention me again.",
-        "unsupported_conversation" => "Automatic remote startup requires a channel thread. Mention me in a channel, or manage this conversation from desktop.",
-        "shared_handoff_duplicate" => "This handoff was already admitted. Original pickup unknown. Check the thread.",
-        "shared_task_denied" => "Shared task refused: current sharing permission, channel membership, or handoff budget does not permit this request. Ask the agent owner to check sharing.",
-        "gateway_not_member" => "This gateway is not a current posting member of this channel, so I did not start. Ask the channel owner to restore membership.",
-        "gateway_not_delegated" => "This gateway key is not currently delegated by my owner, so I did not start. Ask my owner to check `buzz gateway list`.",
-        "shared_task_retry" => "A temporary authorization lookup failure prevented this task from running. Permission has not been determined. Mention me again to retry; a missing sharing grant has not been established.",
+        RefusalCode::SessionEnded | RefusalCode::RecoveryInterrupted => "This thread's agent session ended. My owner, or a gateway they delegated, can restore its last checkpoint by mentioning me here; otherwise mention me in a new thread.",
+        RefusalCode::SessionEnding => "This thread's agent session ended and is still saving its checkpoint. Once that finishes, my owner or a gateway they delegated can restore it by mentioning me here; otherwise mention me in a new thread.",
+        RefusalCode::NoCheckpoint => "This thread's agent session ended without a saved checkpoint, so it cannot be restored. Mention me in a new thread.",
+        RefusalCode::RecoveryModeConflict => "This thread's agent session ended, and another recovery of it is in progress, so its last checkpoint could not be restored. Mention me here again once that recovery finishes, or mention me in a new thread.",
+        RefusalCode::ConfigDiffers => "This thread has different agent settings. Continue its existing session or mention me in a new thread.",
+        RefusalCode::LaunchNotRegistered => "Start this agent once from desktop to register its launch settings, then mention me again.",
+        RefusalCode::UnsupportedConversation => "Automatic remote startup requires a channel thread. Mention me in a channel, or manage this conversation from desktop.",
+        RefusalCode::SharedHandoffDuplicate => "This handoff was already admitted. Original pickup unknown. Check the thread.",
+        RefusalCode::SharedTaskDenied => "Shared task refused: current sharing permission, channel membership, or handoff budget does not permit this request. Ask the agent owner to check sharing.",
+        RefusalCode::GatewayNotMember => "This gateway is not a current posting member of this channel, so I did not start. Ask the channel owner to restore membership.",
+        RefusalCode::GatewayNotDelegated => "This gateway key is not currently delegated by my owner, so I did not start. Ask my owner to check `buzz gateway list`.",
+        RefusalCode::SharedTaskRetry => "A temporary authorization lookup failure prevented this task from running. Permission has not been determined. Mention me again to retry; a missing sharing grant has not been established.",
         _ => UNCERTAIN,
     };
     // Only permanent shared-task denials carry fixed, credential-free reasons.
     // Other manager errors may contain internal details and keep their notices.
     // A final work account refusal shows its fixed text (`routing::Refusal`).
     match (code, reason.filter(|reason| !reason.trim().is_empty())) {
-        ("shared_task_denied", Some(reason)) => format!("Shared task refused: {reason}"),
+        (RefusalCode::SharedTaskDenied, Some(reason)) => format!("Shared task refused: {reason}"),
         // The manager's own fixed text for the code, never the reply's.
         _ => match crate::routing::Refusal::notice(code) {
             Some(reason) => format!("I did not start: {reason}"),
@@ -822,6 +855,7 @@ mod failure_notice_tests;
 
 #[cfg(test)]
 mod refusal_tests {
+    use buzz_session_control::{ManagerError, RefusalCode};
     use serde_json::json;
 
     use super::{gives_up, notice_text, routing_refusal};
@@ -831,15 +865,15 @@ mod refusal_tests {
     /// from `gives_up` → a revoked account is retried and this test fails.
     #[test]
     fn drain_posts_final_work_account_refusals_at_once_and_retries_the_rest() {
-        let revoked = Refusal::Revoked.reply(Some(1));
-        let code = revoked["code"].as_str().unwrap();
+        let revoked = ManagerError::from_reply_value(&Refusal::Revoked.reply(Some(1))).unwrap();
+        let code = revoked.code().unwrap();
         // First attempt: a final routing refusal gives up at once.
-        assert!(gives_up(&revoked, code, 1));
+        assert!(gives_up(Some(&revoked), code, 1));
         // A retryable store failure retries until its attempts run out.
-        let store = Refusal::Store.reply(None);
-        let store_code = store["code"].as_str().unwrap();
-        assert!(!gives_up(&store, store_code, 1));
-        assert!(gives_up(&store, store_code, super::MAX_ATTEMPTS));
+        let store = ManagerError::from_reply_value(&Refusal::Store.reply(None)).unwrap();
+        let store_code = store.code().unwrap();
+        assert!(!gives_up(Some(&store), store_code, 1));
+        assert!(gives_up(Some(&store), store_code, super::MAX_ATTEMPTS));
         // The notice is the manager's fixed text, whatever the reply says.
         let text = notice_text(code, Some("reply text with internal detail"));
         assert_eq!(
@@ -851,23 +885,28 @@ mod refusal_tests {
 
     #[test]
     fn final_work_account_refusals_stop_retries_and_show_fixed_text() {
-        let revoked = Refusal::Revoked.reply(Some(1));
+        let revoked = ManagerError::from_reply_value(&Refusal::Revoked.reply(Some(1))).unwrap();
         assert!(routing_refusal(&revoked));
-        let code = revoked["code"].as_str().unwrap();
-        assert_eq!(Refusal::notice(code), revoked["error"].as_str());
+        let code = revoked.code().unwrap();
+        assert_eq!(Refusal::notice(code), revoked.error_message());
 
         // A retryable store failure keeps retrying and has no final text.
-        let store = Refusal::Store.reply(None);
+        let store = ManagerError::from_reply_value(&Refusal::Store.reply(None)).unwrap();
         assert!(!routing_refusal(&store));
-        assert_eq!(Refusal::notice("work_account_store_failed"), None);
+        assert_eq!(Refusal::notice(&RefusalCode::WorkAccountStoreFailed), None);
 
         // A reply that claims a final code but is retryable still retries,
         // and an unknown code never borrows routing text.
-        assert!(!routing_refusal(&json!({"code": code, "retryable": true})));
-        assert!(!routing_refusal(
-            &json!({"code": "work_account_other", "retryable": false})
-        ));
-        assert_eq!(Refusal::notice("launch_not_registered"), None);
+        let retryable_reply =
+            ManagerError::from_reply_value(&json!({"ok": false, "code": code, "retryable": true}))
+                .unwrap();
+        assert!(!routing_refusal(&retryable_reply));
+        let unknown_reply = ManagerError::from_reply_value(
+            &json!({"ok": false, "code": "work_account_other", "retryable": false}),
+        )
+        .unwrap();
+        assert!(!routing_refusal(&unknown_reply));
+        assert_eq!(Refusal::notice(&RefusalCode::LaunchNotRegistered), None);
     }
 
     #[test]
@@ -886,11 +925,25 @@ mod refusal_tests {
     fn only_a_restorable_session_is_waited_for_and_not_forever() {
         use super::{awaits_end, RESTORE_WAIT_SECS};
         let at = nostr::Timestamp::from;
-        let ending = serde_json::json!({"ok": false, "code": "pod_ended", "restoring": true});
-        assert!(awaits_end(&ending, at(1000), at(1000)));
-        assert!(awaits_end(&ending, at(1000), at(999 + RESTORE_WAIT_SECS)));
-        assert!(!awaits_end(&ending, at(1000), at(1000 + RESTORE_WAIT_SECS)));
-        let person = serde_json::json!({"ok": false, "code": "session_ending"});
-        assert!(!awaits_end(&person, at(1000), at(1000)));
+        let ending = ManagerError::from_reply_value(
+            &serde_json::json!({"ok": false, "code": "pod_ended", "restoring": true}),
+        )
+        .unwrap();
+        assert!(awaits_end(Some(&ending), at(1000), at(1000)));
+        assert!(awaits_end(
+            Some(&ending),
+            at(1000),
+            at(999 + RESTORE_WAIT_SECS)
+        ));
+        assert!(!awaits_end(
+            Some(&ending),
+            at(1000),
+            at(1000 + RESTORE_WAIT_SECS)
+        ));
+        let person = ManagerError::from_reply_value(
+            &serde_json::json!({"ok": false, "code": "session_ending"}),
+        )
+        .unwrap();
+        assert!(!awaits_end(Some(&person), at(1000), at(1000)));
     }
 }

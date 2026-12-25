@@ -112,5 +112,6 @@ impl Check {
 // Reconstruct from closed enums even when the response carries an error string.
 pub(crate) fn notice(reply: &Value) -> Option<String> {
     let check: Check = serde_json::from_value(reply.get("connector_check")?.clone()).ok()?;
-    (reply["code"] == check.refusal().parts().0).then(|| check.message())
+    let code = buzz_session_control::ManagerError::reply_code(reply);
+    (code == Some(check.refusal().code())).then(|| check.message())
 }

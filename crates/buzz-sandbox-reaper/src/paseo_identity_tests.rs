@@ -128,9 +128,9 @@ async fn simultaneous_operators_for_different_owners_cannot_claim_the_same_devel
         (Err(error), Ok(key)) => (second, key, first, error),
         _ => panic!("only one owner can reserve the gateway"),
     };
-    assert_eq!(error, Failed("gateway_binding_mismatch"));
+    assert_eq!(error, Failed(RefusalCode::GatewayBindingMismatch));
     assert_eq!(a.reserve_gateway(&winner, None).await.unwrap(), key);
-    assert_reassigned(&a, &loser, Failed("gateway_binding_mismatch")).await;
+    assert_reassigned(&a, &loser, Failed(RefusalCode::GatewayBindingMismatch)).await;
     assert_eq!(
         cluster.lock().unwrap().secrets[ACTIVE]["metadata"]["annotations"][STATE_ANNOTATION],
         RESERVED
@@ -142,18 +142,24 @@ async fn simultaneous_operators_for_different_owners_cannot_claim_the_same_devel
         .unwrap();
     // The activated Secret retains the same owner fence.
     let active = cluster.lock().unwrap().secrets[ACTIVE].clone();
-    assert_reassigned(&a, &loser, Failed("gateway_binding_mismatch")).await;
+    assert_reassigned(&a, &loser, Failed(RefusalCode::GatewayBindingMismatch)).await;
     assert_eq!(cluster.lock().unwrap().secrets[ACTIVE], active);
 }
 
 async fn assert_reassigned(secrets: &DaemonSecrets, developer: &Developer, error: Failed) {
-    assert_eq!(secrets.reserve_gateway(developer, None).await, Err(error));
-    assert_eq!(secrets.enrollment_gateway(developer).await, Err(error));
-    assert_eq!(secrets.status(developer).await, Err(error));
-    assert_eq!(secrets.refresh_agents(developer).await, Err(error));
+    assert_eq!(
+        secrets.reserve_gateway(developer, None).await,
+        Err(error.clone())
+    );
+    assert_eq!(
+        secrets.enrollment_gateway(developer).await,
+        Err(error.clone())
+    );
+    assert_eq!(secrets.status(developer).await, Err(error.clone()));
+    assert_eq!(secrets.refresh_agents(developer).await, Err(error.clone()));
     assert_eq!(
         secrets.write(developer, &profile(developer)).await,
-        Err(error)
+        Err(error.clone())
     );
     assert!(
         matches!(secrets.gateway_keys(&[(developer.owner, developer.clone())]).await,
@@ -243,7 +249,7 @@ async fn legacy_adoption_is_metadata_only_before_manager_turn_on() {
     assert_reassigned(
         &secrets,
         &developer,
-        Failed("legacy_gateway_adoption_required"),
+        Failed(RefusalCode::LegacyGatewayAdoptionRequired),
     )
     .await;
     let reassigned = Developer {
@@ -253,7 +259,7 @@ async fn legacy_adoption_is_metadata_only_before_manager_turn_on() {
     assert_reassigned(
         &secrets,
         &reassigned,
-        Failed("legacy_gateway_adoption_required"),
+        Failed(RefusalCode::LegacyGatewayAdoptionRequired),
     )
     .await;
     assert!(secrets
@@ -312,7 +318,12 @@ async fn legacy_adoption_is_metadata_only_before_manager_turn_on() {
             .unwrap(),
         pairing
     );
-    assert_reassigned(&secrets, &reassigned, Failed("gateway_binding_mismatch")).await;
+    assert_reassigned(
+        &secrets,
+        &reassigned,
+        Failed(RefusalCode::GatewayBindingMismatch),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -364,7 +375,7 @@ async fn activation_refuses_a_reservation_replaced_during_preparation() {
     .await
     .unwrap();
     assert_ne!(old_key, new_key);
-    assert_eq!(failed, Err(Failed("gateway_reservation_changed")));
+    assert_eq!(failed, Err(Failed(RefusalCode::GatewayReservationChanged)));
     assert_eq!(
         cluster.lock().unwrap().secrets[ACTIVE]["metadata"]["annotations"][STATE_ANNOTATION],
         RESERVED
@@ -432,7 +443,7 @@ async fn enrollment_conflict_cannot_replay_credentials_into_a_replacement_identi
         .write_with_credentials(&developer, &profile, None, keys[0])
         .await;
     assert!(intercepted.load(Ordering::SeqCst));
-    assert_eq!(result, Err(Failed("gateway_reservation_changed")));
+    assert_eq!(result, Err(Failed(RefusalCode::GatewayReservationChanged)));
     assert_eq!(live.lock().unwrap().secrets, committed);
 }
 

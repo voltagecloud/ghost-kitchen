@@ -46,7 +46,7 @@ pub(crate) enum Reported {
     /// source that cannot confirm all of them reports [`Reported::Unknown`].
     Available,
     /// `usage_limit` or `out_of_credits`.
-    Exhausted { limit: String },
+    Exhausted { limit: crate::marks::LimitKind },
     /// The account's brokered credentials were rejected or interrupted; the
     /// owner must sign in again.
     NeedsSignIn,

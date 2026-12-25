@@ -11,6 +11,7 @@ use buzz_backend_kubernetes::{
     wire,
 };
 use buzz_session_control::swarm::{is_canonical_uuid, is_hex_id, Delegation, Request};
+use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{core::DynamicObject, Api};
 use nostr::{Event, Keys, PublicKey};
@@ -89,7 +90,11 @@ pub(crate) fn configure_worker(
 }
 
 fn denied() -> Value {
-    json!({"ok":false,"code":"delegation_denied","error":"a live parent and its own worker scope are required"})
+    ManagerError::new(
+        RefusalCode::DelegationDenied,
+        "a live parent and its own worker scope are required",
+    )
+    .to_value()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +121,13 @@ pub(crate) async fn parent_relay(
         Api::namespaced_with(manager.cluster(), &dev.namespace, &life::sandbox_resource());
     let pods: Api<Pod> = Api::namespaced(manager.cluster(), &dev.namespace);
     let secrets: Api<Secret> = Api::namespaced(manager.cluster(), &dev.namespace);
-    let unavailable = |_| json!({"ok":false,"code":"delegation_unavailable","error":"could not verify parent binding"});
+    let unavailable = |_| {
+        ManagerError::new(
+            RefusalCode::DelegationUnavailable,
+            "could not verify parent binding",
+        )
+        .to_value()
+    };
     let sb = sandboxes.get(&name).await.map_err(unavailable)?;
     let pod = pods.get(&name).await.map_err(unavailable)?;
     let obs = life::Observation::from_objects(&sb, Some(&pod), chrono::Utc::now(), None);

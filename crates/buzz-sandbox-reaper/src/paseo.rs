@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 use crate::manager::Developer;
 use crate::mobile_launch::{self, Registration, CHANNEL_ANNOTATION, DATA_KEY};
 use buzz_sdk::sharing::policy::ManagedGateway;
+use buzz_session_control::RefusalCode;
 use futures_util::{stream, StreamExt, TryStreamExt};
 
 /// The namespace every developer's daemon runs in (Terraform `buzz-paseo`).
@@ -85,7 +86,7 @@ impl DaemonCredentials {
                         .contains(&key.as_str())
                     })
             })
-            .ok_or(Failed("invalid_daemon_credentials"))?;
+            .ok_or(Failed(RefusalCode::InvalidDaemonCredentials))?;
         let git = object
             .get(GIT_READ_TOKEN_KEY)
             .map(GitReadToken::parse_value)
@@ -101,7 +102,7 @@ impl DaemonCredentials {
                     Zeroizing::new(token.clone()),
                 )))
             }
-            _ => return Err(Failed("invalid_daemon_via_pair")),
+            _ => return Err(Failed(RefusalCode::InvalidDaemonViaPair)),
         };
         let github_owner = match object.get("github_owner") {
             None => String::new(),
@@ -110,7 +111,7 @@ impl DaemonCredentials {
             {
                 owner.to_ascii_lowercase()
             }
-            _ => return Err(Failed("invalid_daemon_credentials")),
+            _ => return Err(Failed(RefusalCode::InvalidDaemonCredentials)),
         };
         Ok(Some(Self {
             git,
@@ -146,7 +147,7 @@ impl GitReadToken {
         let token = token
             .as_str()
             .filter(|token| valid_git_read_token(token))
-            .ok_or(Failed("invalid_git_read_token"))?;
+            .ok_or(Failed(RefusalCode::InvalidGitReadToken))?;
         Ok(Self::Set(Zeroizing::new(token.to_owned())))
     }
 }
@@ -161,7 +162,7 @@ fn read_tokens(env: &BTreeMap<String, String>) -> Result<BTreeMap<String, String
         return Ok(BTreeMap::from([(String::new(), raw.clone())]));
     }
     let tokens: BTreeMap<String, String> =
-        serde_json::from_str(raw).map_err(|_| Failed("invalid_git_read_token"))?;
+        serde_json::from_str(raw).map_err(|_| Failed(RefusalCode::InvalidGitReadToken))?;
     if raw.len() > 16384
         || tokens.is_empty()
         || tokens.iter().any(|(owner, token)| {
@@ -171,7 +172,7 @@ fn read_tokens(env: &BTreeMap<String, String>) -> Result<BTreeMap<String, String
                 || !valid_git_read_token(token)
         })
     {
-        return Err(Failed("invalid_git_read_token"));
+        return Err(Failed(RefusalCode::InvalidGitReadToken));
     }
     Ok(tokens)
 }
@@ -188,7 +189,7 @@ fn update_git(
         GitReadToken::Set(token) if valid_git_read_token(token) => {
             tokens.insert(credentials.github_owner.clone(), token.to_string());
         }
-        GitReadToken::Set(_) => return Err(Failed("invalid_git_read_token")),
+        GitReadToken::Set(_) => return Err(Failed(RefusalCode::InvalidGitReadToken)),
         GitReadToken::Remove => {
             tokens.remove(&credentials.github_owner);
         }
@@ -202,7 +203,7 @@ fn update_git(
             json!(tokens).to_string()
         };
         if raw.len() > 16384 {
-            return Err(Failed("invalid_git_read_token"));
+            return Err(Failed(RefusalCode::InvalidGitReadToken));
         }
         env.insert(GIT_READ_TOKEN_KEY.into(), raw);
     }
@@ -256,9 +257,22 @@ const MAX_ID: usize = 32;
 const MAX_LABEL: usize = 64;
 
 /// Why generating the pairing or writing the daemon Secret failed: a stable
-/// label, safe to log and to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Failed(pub &'static str);
+/// [`RefusalCode`], safe to log and to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed(pub RefusalCode);
+
+impl Failed {
+    /// Bounded metric/logging label for this failure.
+    pub fn label(&self) -> &'static str {
+        self.0.metric_label()
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
 
 /// A Paseo relay endpoint as the daemon and the apps take it: `host:port`,
 /// with no scheme, path or credentials.
@@ -280,7 +294,7 @@ pub fn generate() -> Result<Value, Failed> {
     let mut server_id = [0u8; 9];
     let mut secret = Zeroizing::new([0u8; 32]);
     for bytes in [&mut password[..], &mut server_id[..], &mut secret[..]] {
-        getrandom::fill(bytes).map_err(|_| Failed("no_randomness"))?;
+        getrandom::fill(bytes).map_err(|_| Failed(RefusalCode::NoRandomness))?;
     }
     Ok(json!({
         "password": URL_SAFE_NO_PAD.encode(*password),
@@ -745,12 +759,12 @@ fn agent_list(mut entries: Vec<AgentEntry>) -> Value {
 }
 
 /// A label for a Kubernetes error. The error itself is never logged.
-fn error_label(error: &kube::Error) -> &'static str {
+fn error_label(error: &kube::Error) -> RefusalCode {
     match error {
-        kube::Error::Api(status) if status.code == 403 => "forbidden",
-        kube::Error::Api(status) if status.code == 404 => "namespace_not_found",
-        kube::Error::Api(_) => "rejected",
-        _ => "unavailable",
+        kube::Error::Api(status) if status.code == 403 => RefusalCode::Forbidden,
+        kube::Error::Api(status) if status.code == 404 => RefusalCode::NamespaceNotFound,
+        kube::Error::Api(_) => RefusalCode::Rejected,
+        _ => RefusalCode::Unavailable,
     }
 }
 
@@ -777,10 +791,10 @@ impl DaemonSecrets {
         buzz_relay: &str,
     ) -> Result<Self, Failed> {
         if !is_relay_endpoint(relay_endpoint) {
-            return Err(Failed("invalid_relay_endpoint"));
+            return Err(Failed(RefusalCode::InvalidRelayEndpoint));
         }
-        let buzz_relay =
-            mobile_launch::relay_endpoint(buzz_relay).map_err(|_| Failed("invalid_relay_url"))?;
+        let buzz_relay = mobile_launch::relay_endpoint(buzz_relay)
+            .map_err(|_| Failed(RefusalCode::InvalidRelayUrl))?;
         Ok(Self {
             client,
             namespace: NAMESPACE.to_owned(),
@@ -837,7 +851,7 @@ impl DaemonSecrets {
                     .limit(MAX_LISTED as u32),
             )
             .await
-            .map_err(|_| Failed("registrations_unavailable"))?;
+            .map_err(|_| Failed(RefusalCode::RegistrationsUnavailable))?;
         let unread = list.items.len() > MAX_LISTED
             || list
                 .metadata
@@ -955,10 +969,10 @@ impl DaemonSecrets {
             .and_then(|annotations| annotations.get("buzz.voltage.cloud/write-revision"))
             .map(|value| value.parse::<u64>())
             .transpose()
-            .map_err(|_| Failed("invalid_write_revision"))?
+            .map_err(|_| Failed(RefusalCode::InvalidWriteRevision))?
             .unwrap_or(0)
             .checked_add(1)
-            .ok_or(Failed("invalid_write_revision"))?;
+            .ok_or(Failed(RefusalCode::InvalidWriteRevision))?;
         annotations.insert(
             "buzz.voltage.cloud/write-revision".into(),
             revision.to_string(),
@@ -970,7 +984,7 @@ impl DaemonSecrets {
                     .metadata
                     .resource_version
                     .clone()
-                    .ok_or(Failed("missing_resource_version"))?;
+                    .ok_or(Failed(RefusalCode::MissingResourceVersion))?;
                 secret.metadata.resource_version = Some(version);
                 api.replace(name, &PostParams::default(), &secret).await
             }
@@ -992,7 +1006,7 @@ impl DaemonSecrets {
         let gateway = self
             .enrollment_gateway(developer)
             .await?
-            .ok_or(Failed("gateway_not_reserved"))?;
+            .ok_or(Failed(RefusalCode::GatewayNotReserved))?;
         self.write_with_credentials(developer, profile, None, gateway)
             .await
     }
@@ -1033,14 +1047,16 @@ impl DaemonSecrets {
         let api: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let name = Self::name(&developer.id);
         if !crate::enroll::profile_matches(developer, profile) {
-            return Err(Failed("profile_binding_mismatch"));
+            return Err(Failed(RefusalCode::ProfileBindingMismatch));
         }
         for _ in 0..WRITE_ATTEMPTS {
             let identity = self.identity(&api, developer).await?;
-            let gateway = identity.gateway.ok_or(Failed("gateway_not_reserved"))?;
+            let gateway = identity
+                .gateway
+                .ok_or(Failed(RefusalCode::GatewayNotReserved))?;
             let public = nostr::Keys::new(gateway.clone()).public_key();
             if expected_gateway != public {
-                return Err(Failed("gateway_reservation_changed"));
+                return Err(Failed(RefusalCode::GatewayReservationChanged));
             }
             let existing = identity.active.as_ref().map(read_env).transpose()?;
             let work_accounts = self.work_accounts(developer).await?;
@@ -1054,8 +1070,11 @@ impl DaemonSecrets {
             if activated {
                 // Only the validated, revocable broker metadata belongs in
                 // the file projection. Never serialize the enrollment input.
-                crate::profile::validate(profile).map_err(|_| Failed("invalid_profile"))?;
-                let grant = profile.get("codex_login").ok_or(Failed("missing_login"))?;
+                crate::profile::validate(profile)
+                    .map_err(|_| Failed(RefusalCode::InvalidProfile))?;
+                let grant = profile
+                    .get("codex_login")
+                    .ok_or(Failed(RefusalCode::MissingLogin))?;
                 env.insert("codex_login".into(), grant.to_string());
             }
             if let Some(credentials) = credentials {
@@ -1099,7 +1118,7 @@ impl DaemonSecrets {
                 return Ok(pairing);
             }
         }
-        Err(Failed("conflict"))
+        Err(Failed(RefusalCode::Conflict))
     }
 
     /// Read reserved and active daemon identities from Kubernetes and verify
@@ -1111,7 +1130,7 @@ impl DaemonSecrets {
         developers: &[(nostr::PublicKey, Developer)],
     ) -> Result<Vec<ManagedGateway>, Failed> {
         if developers.len() > MAX_DAEMON_IDENTITIES {
-            return Err(Failed("too_many_daemons"));
+            return Err(Failed(RefusalCode::TooManyDaemons));
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let api: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
@@ -1122,7 +1141,7 @@ impl DaemonSecrets {
                     let api = api.clone();
                     async move {
                         if owner != developer.owner {
-                            return Err(Failed("gateway_binding_mismatch"));
+                            return Err(Failed(RefusalCode::GatewayBindingMismatch));
                         }
                         let identity = self.identity(&api, developer).await?;
                         Ok(identity.gateway.map(|gateway| ManagedGateway {
@@ -1137,7 +1156,7 @@ impl DaemonSecrets {
             Ok(keys.into_iter().flatten().collect())
         })
         .await
-        .map_err(|_| Failed("identity_timeout"))?
+        .map_err(|_| Failed(RefusalCode::IdentityTimeout))?
     }
 
     /// The owner's hosted work accounts, as [`WORK_ACCOUNTS_KEY`] holds them.
@@ -1151,9 +1170,9 @@ impl DaemonSecrets {
             developer.owner,
         )
         .await
-        .map_err(|_| Failed("work_accounts_unavailable"))?;
+        .map_err(|_| Failed(RefusalCode::WorkAccountsUnavailable))?;
         crate::work_accounts::hosted_accounts(&store)
-            .map_err(|_| Failed("work_accounts_unavailable"))
+            .map_err(|_| Failed(RefusalCode::WorkAccountsUnavailable))
     }
 
     /// Update ONLY the daemon-only credentials (`github_read_token`,
@@ -1171,7 +1190,7 @@ impl DaemonSecrets {
         for _ in 0..WRITE_ATTEMPTS {
             let identity = self.identity(&api, developer).await?;
             let Some(prior) = identity.active else {
-                return Err(Failed("daemon_not_enrolled"));
+                return Err(Failed(RefusalCode::DaemonNotEnrolled));
             };
             let mut env = read_env(&prior)?;
             // Never write through an incomplete or corrupt daemon identity.
@@ -1213,7 +1232,7 @@ impl DaemonSecrets {
                 return Ok(presence);
             }
         }
-        Err(Failed("conflict"))
+        Err(Failed(RefusalCode::Conflict))
     }
 
     /// Replace only [`WORK_ACCOUNTS_KEY`] in the developer's existing Secret
@@ -1268,7 +1287,7 @@ impl DaemonSecrets {
                 return Ok(());
             }
         }
-        Err(Failed("conflict"))
+        Err(Failed(RefusalCode::Conflict))
     }
 
     /// Replace only [`AGENTS_KEY`] in the developer's existing Secret, after
@@ -1324,7 +1343,7 @@ impl DaemonSecrets {
                 return Ok(());
             }
         }
-        Err(Failed("conflict"))
+        Err(Failed(RefusalCode::Conflict))
     }
 }
 

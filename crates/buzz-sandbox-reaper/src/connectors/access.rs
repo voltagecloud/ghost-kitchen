@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use buzz_session_control::work_accounts::Pool;
+use buzz_session_control::{ManagerError, RefusalCode};
 use nostr::{PublicKey, Timestamp};
 use serde_json::{json, Value};
 
@@ -139,10 +140,14 @@ async fn lookup(
 }
 
 fn unverified(error: ProbeError) -> Value {
-    json!({
-        "ok": false, "code": "connector_access_unverified",
-        "error": format!("Could not verify routed app access because {}.", error.reason())
-    })
+    ManagerError::new(
+        RefusalCode::ConnectorAccessUnverified,
+        format!(
+            "Could not verify routed app access because {}.",
+            error.reason()
+        ),
+    )
+    .to_value()
 }
 
 pub(crate) async fn report(
@@ -160,16 +165,23 @@ pub(crate) async fn report(
     {
         Ok(Some(reply)) => reply,
         Err(_) => unverified(ProbeError::Timeout),
-        Ok(None) => json!({
-            "ok": false, "code": "connector_access_unverified",
-            "error": "Could not verify routed app access. Check automatic routing and sign-in in Work accounts."
-        }),
+        Ok(None) => ManagerError::new(
+            RefusalCode::ConnectorAccessUnverified,
+            "Could not verify routed app access. Check automatic routing and sign-in in Work accounts.",
+        )
+        .to_value(),
     };
+    let refusal = ManagerError::from_reply_value(&reply);
+    let refusal_code = refusal
+        .as_ref()
+        .and_then(ManagerError::code)
+        .map(RefusalCode::metric_label);
+    let refusal_error = refusal.as_ref().and_then(ManagerError::error_message);
     // Discovery has no requested app list. Log only the outcome, never the inventory.
     tracing::info!(
         namespace = %dev.namespace,
-        status = reply["status"].as_str().or_else(|| reply["code"].as_str()),
-        probe_error = reply["probe_error"].as_str().or_else(|| reply["error"].as_str()),
+        status = reply["status"].as_str().or(refusal_code),
+        probe_error = reply["probe_error"].as_str().or(refusal_error),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "connector access check finished"
     );

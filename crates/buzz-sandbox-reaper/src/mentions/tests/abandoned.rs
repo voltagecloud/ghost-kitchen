@@ -50,8 +50,15 @@ async fn two_timeouts_follow_only_their_own_committed_abandonment_across_restart
         if prompt.id == retry.id {
             interrupted = Some(cluster.lock().unwrap().secrets.clone());
         }
-        journal.state.pending.as_mut().unwrap().notice =
-            Some(worker::failure_notice(&identity, prompt, "launch_timeout", None).unwrap());
+        journal.state.pending.as_mut().unwrap().notice = Some(
+            worker::failure_notice(
+                &identity,
+                prompt,
+                &buzz_session_control::RefusalCode::LaunchTimeout,
+                None,
+            )
+            .unwrap(),
+        );
         journal.complete().await.unwrap();
     }
     abandonment::flush(&manager, &identity, &mut journal)

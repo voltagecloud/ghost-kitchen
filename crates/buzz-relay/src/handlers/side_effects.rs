@@ -309,10 +309,11 @@ pub(crate) async fn evict_conn_channel_subscriptions(
         }
         if update.removed || sync {
             conn_subscriptions.remove(&update.sub_id);
-            let reason = if sync {
+            let revoked = buzz_core::RelayRefusal::channel_access_revoked().to_wire();
+            let reason: &str = if sync {
                 "resync: channel access changed"
             } else {
-                "restricted: channel access revoked"
+                &revoked
             };
             if !state
                 .conn_manager

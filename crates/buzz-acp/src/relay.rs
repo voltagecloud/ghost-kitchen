@@ -2562,8 +2562,10 @@ async fn handle_ws_message(
                     // EVENT is refused via OK and a REQ/COUNT via CLOSED. A
                     // NOTICE names nothing, so every unacknowledged observer
                     // write must be retried.
-                    if message.starts_with("rate-limited:") {
-                        let secs = parse_rate_limit_retry_secs(&message).unwrap_or(0);
+                    if let buzz_core::RelayRefusal::RateLimited(rate_limited) =
+                        buzz_core::RelayRefusal::parse(&message)
+                    {
+                        let secs = rate_limited.retry_in_secs().unwrap_or(0);
                         let deadline = state.set_rate_limit_gate(secs);
                         state.requeue_observer_in_flight();
                         warn!(
@@ -2579,20 +2581,26 @@ async fn handle_ws_message(
                     subscription_id,
                     message,
                 } => {
+                    let refusal = buzz_core::RelayRefusal::parse(&message);
                     // A per-channel membership denial means THIS channel is
                     // forbidden, not the whole connection. Drop just this
                     // channel's subscription and keep the socket — otherwise the
                     // socket is torn down, the forbidden channel is resubscribed,
                     // and the same CLOSED arrives again: a tight reconnect loop.
-                    if drop_channel_on_access_denied(state, &subscription_id, &message) {
+                    if drop_channel_on_access_denied_refusal(
+                        state,
+                        &subscription_id,
+                        &refusal,
+                        &message,
+                    ) {
                         return true;
                     }
 
                     // Rate-limited CLOSED — park and keep the socket. The relay's
                     // "retry in {N}s" hint arms the gate; the channel or control sub
                     // is resubscribed by the main-loop drain once the gate clears.
-                    if message.starts_with("rate-limited:") {
-                        let secs = parse_rate_limit_retry_secs(&message).unwrap_or(0);
+                    if let buzz_core::RelayRefusal::RateLimited(rate_limited) = refusal {
+                        let secs = rate_limited.retry_in_secs().unwrap_or(0);
                         let deadline = state.set_rate_limit_gate(secs);
                         warn!(
                             "subscription {subscription_id} rate-limited — parking until ~{:.1}s, gate armed",
@@ -2615,9 +2623,7 @@ async fn handle_ws_message(
                     }
 
                     // CLOSED needs cleanup and resubscribe, not just logging.
-                    let is_auth_error = message.starts_with("auth-required")
-                        || message.starts_with("restricted")
-                        || message.contains("auth");
+                    let is_auth_error = refusal.requires_reconnect_on_closed();
                     warn!(
                         "subscription {subscription_id} closed by relay: {message}{}",
                         if is_auth_error {
@@ -2722,29 +2728,32 @@ async fn handle_ws_message(
                     if let Some((_, ack)) = state.offline_ack.take_if(|(id, _)| *id == event_id) {
                         let _ = ack.send(accepted);
                     }
-                    if !accepted && message.starts_with("auth") {
-                        // AUTH OK with accepted=false means auth was rejected.
-                        warn!("mid-session AUTH rejected (event {event_id}): {message} — triggering reconnect");
-                        return false;
-                    }
-                    // A refused EVENT is acknowledged on its own channel, so the
-                    // backoff must arm here — not only in the NOTICE arm. Without
-                    // this the harness would publish straight back into the same
-                    // quota it was just refused on.
-                    if !accepted && message.starts_with("rate-limited:") {
-                        let secs = parse_rate_limit_retry_secs(&message).unwrap_or(0);
-                        let deadline = state.set_rate_limit_gate(secs);
-                        // The OK names the refused frame, so re-park only that
-                        // one rather than every unacknowledged frame.
-                        state.requeue_rejected_observer_frame(&event_id);
-                        warn!(
-                            "rate-limit gate armed via OK for event {event_id} until ~{:.1}s from now",
-                            deadline
-                                .checked_duration_since(tokio::time::Instant::now())
-                                .unwrap_or_default()
-                                .as_secs_f64()
-                        );
-                        return true;
+                    if !accepted {
+                        let refusal = buzz_core::RelayRefusal::parse(&message);
+                        if refusal.is_auth_rejection_on_ok() {
+                            // AUTH OK with accepted=false means auth was rejected.
+                            warn!("mid-session AUTH rejected (event {event_id}): {message} — triggering reconnect");
+                            return false;
+                        }
+                        // A refused EVENT is acknowledged on its own channel, so the
+                        // backoff must arm here — not only in the NOTICE arm. Without
+                        // this the harness would publish straight back into the same
+                        // quota it was just refused on.
+                        if let buzz_core::RelayRefusal::RateLimited(rate_limited) = refusal {
+                            let secs = rate_limited.retry_in_secs().unwrap_or(0);
+                            let deadline = state.set_rate_limit_gate(secs);
+                            // The OK names the refused frame, so re-park only that
+                            // one rather than every unacknowledged frame.
+                            state.requeue_rejected_observer_frame(&event_id);
+                            warn!(
+                                "rate-limit gate armed via OK for event {event_id} until ~{:.1}s from now",
+                                deadline
+                                    .checked_duration_since(tokio::time::Instant::now())
+                                    .unwrap_or_default()
+                                    .as_secs_f64()
+                            );
+                            return true;
+                        }
                     }
                     state.acknowledge_observer_frame(&event_id);
                     debug!("OK for event {event_id}: accepted={accepted} message={message}");
@@ -3757,16 +3766,11 @@ async fn ws_send_timeout(
         .map_err(|e| RelayError::WebSocket(Box::new(e)))
 }
 
-/// Parse the relay's `retry in {N}s` hint from a rate-limit message.
-///
-/// Accepts any string containing `"retry in "` followed by decimal digits then `'s'`.
-/// Returns `None` if the hint is absent; returns `Some(0)` for a literal zero (caller
-/// defaults to 5 s). No regex dependency — a simple split is sufficient.
+/// Parse the relay's `retry in {N}s` hint from a rate-limit message via
+/// [`buzz_core::RelayRefusal`].
+#[cfg(test)]
 pub(crate) fn parse_rate_limit_retry_secs(msg: &str) -> Option<u64> {
-    let after = msg.split("retry in ").nth(1)?;
-    // All hint digits are ASCII, so char count == byte count — subslice is valid.
-    let len = after.chars().take_while(|c| c.is_ascii_digit()).count();
-    after[..len].parse::<u64>().ok()
+    buzz_core::RelayRefusal::parse(msg).rate_limit_retry_secs()
 }
 
 /// Uniform random sample in `[0, 1)` from the OS CSPRNG (via a v4 UUID, so no
@@ -4009,44 +4013,37 @@ fn channel_id_from_sub_id(sub_id: &str) -> Option<Uuid> {
         .and_then(|s| s.parse::<Uuid>().ok())
 }
 
-/// Per-channel CLOSED denials: the channel is forbidden but the connection is
-/// fine. Match these EXACT strings, never a `starts_with("restricted")` prefix —
-/// a prefix would also swallow connection-level `restricted: insufficient scope`,
-/// dropping a channel instead of reconnecting. The only CLOSED senders of these
-/// strings are `req.rs:153` (not a channel member) and `side_effects.rs:71`
-/// (channel access revoked, via member eviction / open→private flip).
-/// `ingest.rs` returns these as EVENT-publish `OK(false)`, never as a
-/// subscription CLOSED, so it is not a source here.
-const CHANNEL_ACCESS_DENIED_REASONS: &[&str] = &[
-    "restricted: not a channel member",
-    "restricted: channel access revoked",
-];
-
 /// Handle a CLOSED that denies access to a single channel: drop just that
 /// channel's subscription (the proven Unsubscribe cleanup) and keep the socket.
 ///
-/// Returns `true` when the CLOSED was an exact per-channel denial on a `ch-`
-/// subscription and the channel was dropped — the caller keeps the connection
-/// with no reconnect. Returns `false` for everything else (connection-level
-/// `restricted: insufficient scope`, `auth-required`, non-channel subs), which
-/// falls through to the existing reconnect path.
-///
-/// An already-removed channel is a harmless no-op: the remove/clear simply
-/// affect nothing, and the dropped channel is never re-subscribed, so the loop
-/// cannot re-form.
-fn drop_channel_on_access_denied(state: &mut BgState, sub_id: &str, message: &str) -> bool {
-    if !CHANNEL_ACCESS_DENIED_REASONS.contains(&message) {
+/// Uses [`buzz_core::RelayRefusal::is_channel_access_denied`] so the exact set
+/// of per-channel denials (`restricted: not a channel member` and
+/// `restricted: channel access revoked`) stays shared with the relay producer
+/// and never swallows connection-level `restricted: insufficient scope`.
+fn drop_channel_on_access_denied_refusal(
+    state: &mut BgState,
+    sub_id: &str,
+    refusal: &buzz_core::RelayRefusal,
+    raw_message: &str,
+) -> bool {
+    if !refusal.is_channel_access_denied() {
         return false;
     }
     let Some(channel_id) = channel_id_from_sub_id(sub_id) else {
         return false;
     };
     warn!(
-        "channel {channel_id} access denied by relay: {message} — dropping subscription, keeping connection"
+        "channel {channel_id} access denied by relay: {raw_message} — dropping subscription, keeping connection"
     );
     state.active_subscriptions.remove(&channel_id);
     state.clear_channel_state(&channel_id);
     true
+}
+
+#[cfg(test)]
+fn drop_channel_on_access_denied(state: &mut BgState, sub_id: &str, message: &str) -> bool {
+    let refusal = buzz_core::RelayRefusal::parse(message);
+    drop_channel_on_access_denied_refusal(state, sub_id, &refusal, message)
 }
 
 /// Apply the appropriate auth header to a reqwest request builder.

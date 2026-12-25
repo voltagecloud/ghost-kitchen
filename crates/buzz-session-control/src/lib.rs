@@ -16,6 +16,7 @@
 #![warn(missing_docs)]
 
 pub mod agent_settings;
+pub mod refusal;
 pub mod swarm;
 pub mod work_accounts;
 
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 pub use agent_settings::{AgentConfigRequest, AgentConfigResponse};
+pub use refusal::{IndeterminateError, ManagerError, RefusalCode, RefusedError, ReplyStatus};
 pub use work_accounts::WorkAccountAction;
 
 /// The event kind, as the `u16` that `nostr` uses.
@@ -168,87 +170,6 @@ impl Request {
     /// fields or malformed payloads for strongly typed operations.
     pub fn decode_typed(&self) -> Result<TypedRequest, WireError> {
         TypedRequest::from_wire(self)
-    }
-}
-
-/// Manager refusal body carried inside a terminal reply (`{"ok": false, "code": ..., "error": ...}`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManagerError {
-    /// Stable machine-readable snake_case error code.
-    pub code: String,
-    /// Safe human-readable refusal message.
-    pub error: String,
-    /// True when a profile write could not be confirmed on the manager side.
-    pub write_indeterminate: bool,
-}
-
-impl ManagerError {
-    /// Construct a standard refusal (`ok: false`, `code`, `error`).
-    pub fn new(code: impl Into<String>, error: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            error: error.into(),
-            write_indeterminate: false,
-        }
-    }
-
-    /// Construct an indeterminate-write refusal (`{"ok": false, "write_indeterminate": true}`).
-    pub fn indeterminate() -> Self {
-        Self {
-            code: String::new(),
-            error: String::new(),
-            write_indeterminate: true,
-        }
-    }
-
-    /// Serialize to a [`serde_json::Value`] matching the wire refusal shape.
-    pub fn to_value(&self) -> serde_json::Value {
-        serde_json::to_value(self).expect("ManagerError serialization is infallible")
-    }
-}
-
-impl Serialize for ManagerError {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let has_code_and_error =
-            !self.write_indeterminate || !self.code.is_empty() || !self.error.is_empty();
-        let len = 1 + usize::from(has_code_and_error) * 2 + usize::from(self.write_indeterminate);
-        let mut map = serializer.serialize_map(Some(len))?;
-        map.serialize_entry("ok", &false)?;
-        if has_code_and_error {
-            map.serialize_entry("code", &self.code)?;
-            map.serialize_entry("error", &self.error)?;
-        }
-        if self.write_indeterminate {
-            map.serialize_entry("write_indeterminate", &true)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for ManagerError {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            ok: bool,
-            #[serde(default)]
-            code: String,
-            #[serde(default)]
-            error: String,
-            #[serde(default)]
-            write_indeterminate: bool,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        if wire.ok {
-            return Err(serde::de::Error::custom(
-                "expected ok: false for ManagerError",
-            ));
-        }
-        Ok(Self {
-            code: wire.code,
-            error: wire.error,
-            write_indeterminate: wire.write_indeterminate,
-        })
     }
 }
 

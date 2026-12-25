@@ -118,10 +118,9 @@ impl GatewayIndex {
 pub(crate) async fn run(manager: Arc<crate::manager::Manager>, stop: CancellationToken) {
     loop {
         if let Err(error) = manager.refresh_gateways().await {
-            tracing::warn!(
-                code = error["code"].as_str(),
-                "could not rebuild the gateway index"
-            );
+            let code = buzz_session_control::ManagerError::reply_code(&error)
+                .map(|code| code.metric_label());
+            tracing::warn!(code, "could not rebuild the gateway index");
         }
         tokio::select! {
             () = stop.cancelled() => return,

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use buzz_session_control::RefusalCode;
 use nostr::PublicKey;
 
 use crate::manager::{Developer, ManagerConfig};
@@ -63,19 +64,19 @@ pub async fn run(args: Args) -> Result<()> {
             .await
             .context("build Kubernetes client")?;
         let secrets = DaemonSecrets::new(client, config.paseo_relay_endpoint(), &args.relay_url)
-            .map_err(|Failed(label)| anyhow::anyhow!("Paseo daemons: {label}"))?;
+            .map_err(|failure| anyhow::anyhow!("Paseo daemons: {failure}"))?;
         let key = if args.check {
             secrets
                 .enrollment_gateway(developer)
                 .await
-                .and_then(|key| key.ok_or(Failed("gateway_not_reserved")))
+                .and_then(|key| key.ok_or(Failed(RefusalCode::GatewayNotReserved)))
         } else {
             secrets
                 .reserve_gateway(developer, args.adopt_legacy_gateway)
                 .await
         };
-        key.map_err(|Failed(label)| {
-            anyhow::anyhow!("could not validate or reserve the Paseo gateway ({label})")
+        key.map_err(|failure| {
+            anyhow::anyhow!("could not validate or reserve the Paseo gateway ({failure})")
         })
     })
     .await

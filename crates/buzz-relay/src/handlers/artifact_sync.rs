@@ -628,7 +628,8 @@ pub async fn handle_sync(
     let (reader, bound) = match conn.auth_state_snapshot() {
         AuthState::Authenticated(ctx) => {
             if !ctx.scopes.is_empty() && !ctx.scopes.contains(&Scope::MessagesRead) {
-                refuse(&sub_id, "restricted: insufficient scope", &conn, &state).await;
+                let reason = buzz_core::RelayRefusal::insufficient_scope().to_wire();
+                refuse(&sub_id, &reason, &conn, &state).await;
                 access.deny("insufficient_scope");
                 return;
             }

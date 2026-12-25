@@ -29,7 +29,8 @@ fn fixture() -> (Identity, Event) {
 fn only_uninterrupted_busy_refusals_confirm_no_start() {
     let (identity, event) = fixture();
     let busy = crate::routing::Refusal::Busy.reply(None);
-    let code = busy["code"].as_str().unwrap();
+    let error = ManagerError::from_reply_value(&busy).unwrap();
+    let code = error.code().unwrap();
     for (prior, receipt) in [(0, false), (1, false), (0, true)] {
         // Resume a journal that predates busy counts. Any existing attempt
         // may have timed out or crashed after submitting the launch.
@@ -39,11 +40,11 @@ fn only_uninterrupted_busy_refusals_confirm_no_start() {
         .unwrap();
         loop {
             pending.attempts += 1;
-            let outcome = pending.record_failure(code, receipt);
-            if gives_up(&busy, outcome, pending.attempts) {
+            let outcome = pending.record_failure(code.clone(), receipt);
+            if gives_up(Some(&error), &outcome, pending.attempts) {
                 assert_eq!(pending.attempts, MAX_ATTEMPTS);
                 let notice =
-                    failure_notice(&identity, &event, outcome, Some("private detail")).unwrap();
+                    failure_notice(&identity, &event, &outcome, Some("private detail")).unwrap();
                 assert!(notice.verify().is_ok());
                 if prior == 0 && !receipt {
                     assert_eq!(
@@ -70,7 +71,13 @@ fn denial_reports_the_reason_in_the_signed_thread_reply() {
         "handoff parent does not match this task",
         "four agent handoffs already admitted; ask a human before continuing",
     ] {
-        let notice = failure_notice(&identity, &event, "shared_task_denied", Some(reason)).unwrap();
+        let notice = failure_notice(
+            &identity,
+            &event,
+            &RefusalCode::SharedTaskDenied,
+            Some(reason),
+        )
+        .unwrap();
         assert_eq!(notice.content, format!("Shared task refused: {reason}"));
         assert_eq!(notice.pubkey, identity.keys.public_key());
         assert!(notice.verify().is_ok());
@@ -88,15 +95,20 @@ fn denial_reports_the_reason_in_the_signed_thread_reply() {
 fn missing_reasons_and_other_failures_keep_existing_notices() {
     let (identity, event) = fixture();
     for reason in [None, Some(""), Some("   ")] {
-        let notice = failure_notice(&identity, &event, "shared_task_denied", reason).unwrap();
+        let notice =
+            failure_notice(&identity, &event, &RefusalCode::SharedTaskDenied, reason).unwrap();
         assert!(notice
             .content
             .starts_with("Shared task refused: current sharing permission"));
     }
-    for code in ["shared_task_retry", "launch_failed", "session_ended"] {
-        let original = failure_notice(&identity, &event, code, None).unwrap();
+    for code in [
+        RefusalCode::SharedTaskRetry,
+        RefusalCode::LaunchFailed,
+        RefusalCode::SessionEnded,
+    ] {
+        let original = failure_notice(&identity, &event, &code, None).unwrap();
         let with_detail =
-            failure_notice(&identity, &event, code, Some("private upstream detail")).unwrap();
+            failure_notice(&identity, &event, &code, Some("private upstream detail")).unwrap();
         assert_eq!(with_detail.content, original.content);
         assert!(!with_detail.content.contains("private upstream detail"));
     }
@@ -110,7 +122,7 @@ fn an_exhausted_list_shows_the_earliest_reset() {
     let notice = failure_notice_from_reply(
         &identity,
         &event,
-        "work_accounts_exhausted",
+        &RefusalCode::WorkAccountsExhausted,
         &json!({"resets_at": reset}),
     )
     .unwrap();
@@ -129,16 +141,21 @@ fn an_exhausted_list_shows_the_earliest_reset() {
         "{}",
         notice.content
     );
-    let without = failure_notice(&identity, &event, "work_accounts_exhausted", None).unwrap();
+    let without =
+        failure_notice(&identity, &event, &RefusalCode::WorkAccountsExhausted, None).unwrap();
     assert!(!without.content.contains("earliest reset"));
 }
 
 #[test]
 fn duplicate_is_terminal_but_original_pickup_is_unknown() {
     let (identity, event) = fixture();
-    let code = "shared_handoff_duplicate";
-    assert!(gives_up(&json!({"code":code}), code, 1));
-    let notice = failure_notice(&identity, &event, code, None).unwrap();
+    let code = RefusalCode::SharedHandoffDuplicate;
+    assert!(gives_up(
+        Some(&ManagerError::new(code.clone(), "")),
+        &code,
+        1
+    ));
+    let notice = failure_notice(&identity, &event, &code, None).unwrap();
     notice.verify().unwrap();
     assert!(notice
         .tags
@@ -153,12 +170,12 @@ fn connector_notice_rebuilds_the_reason_without_echoing_untrusted_text() {
     let mut reply = Check::Checked([(App::Grain, State::NoCallableTool)].into()).reply();
     let expected = reply["error"].as_str().unwrap().to_owned();
     reply["error"] = json!("private provider output");
-    let code = "work_account_apps_missing";
-    let signed = failure_notice_from_reply(&identity, &event, code, &reply).unwrap();
+    let code = RefusalCode::WorkAccountAppsMissing;
+    let signed = failure_notice_from_reply(&identity, &event, &code, &reply).unwrap();
     signed.verify().unwrap();
     assert_eq!(signed.content, format!("I did not start: {expected}"));
     assert!(signed.content.contains("Grain"));
     reply["connector_check"] = json!({"checked":{"grain":"private output"}});
-    let safe = failure_notice_from_reply(&identity, &event, code, &reply).unwrap();
+    let safe = failure_notice_from_reply(&identity, &event, &code, &reply).unwrap();
     assert!(!safe.content.contains("private"));
 }

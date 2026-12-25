@@ -23,6 +23,7 @@ use aws_sdk_secretsmanager::{
 };
 use buzz_backend_kubernetes::wire::ErrorCode;
 use buzz_sdk::sharing::policy::ManagedGateway;
+use buzz_session_control::{ManagerError, RefusalCode};
 use nostr::PublicKey;
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -450,7 +451,8 @@ impl Enrollment {
         secrets
             .refresh_agents(developer)
             .await
-            .map_err(|paseo::Failed(label)| {
+            .map_err(|failure| {
+                let label = failure.label();
                 tracing::warn!(developer = %developer.id, label,
                     "Paseo agent list refresh failed after successful Sandbox registration");
                 refusal(
@@ -480,12 +482,14 @@ impl Enrollment {
         .await
         {
             Ok(Ok(())) => return Ok(()),
-            Ok(Err(paseo::Failed(label))) => label,
+            Ok(Err(failure)) => failure.label(),
             Err(_) => "timeout",
         };
         tracing::warn!(developer = %developer.id, label,
             "Paseo work account refresh failed after a saved account change; the next pass retries");
-        Err(crate::work_accounts::failed("work_account_delivery_failed"))
+        Err(crate::work_accounts::failed(
+            RefusalCode::WorkAccountDeliveryFailed,
+        ))
     }
 
     /// Bring each developer's daemon work accounts to their store, one
@@ -510,7 +514,7 @@ impl Enrollment {
             .await;
             let label = match refreshed {
                 Ok(Ok(())) => continue,
-                Ok(Err(paseo::Failed(label))) => label,
+                Ok(Err(failure)) => failure.label(),
                 Err(_) => "timeout",
             };
             failed += 1;
@@ -632,7 +636,8 @@ impl Enrollment {
                 Some(secrets) => match secrets.enrollment_gateway(developer).await {
                     Ok(Some(gateway)) => Some((secrets, gateway)),
                     Ok(None) if git.is_some() => {
-                        return Err(paseo_write_refusal(paseo::Failed("gateway_not_reserved")));
+                        let failure = paseo::Failed(RefusalCode::GatewayNotReserved);
+                        return Err(paseo_write_refusal(failure));
                     }
                     Ok(None) => None,
                     Err(failure) => return Err(paseo_write_refusal(failure)),
@@ -831,12 +836,11 @@ impl Enrollment {
                 match tokio::time::timeout_at(until, reconcile).await {
                     Ok(result) => result,
                     Err(_) => {
-                        let mut response = refusal(
-                            ErrorCode::ProfileStoreFailed,
+                        return ManagerError::indeterminate_with(
+                            RefusalCode::ProfileStoreFailed,
                             "profile write could not be confirmed",
-                        );
-                        response["write_indeterminate"] = Value::Bool(true);
-                        return response;
+                        )
+                        .to_value();
                     }
                 }
             }
@@ -909,7 +913,8 @@ impl Enrollment {
         let (paseo_enabled, gateway_reserved, pairing) = match self.daemon(developer) {
             Some(secrets) => match secrets.status(developer).await {
                 Ok((available, pairing)) => (true, available, pairing),
-                Err(paseo::Failed(label)) => {
+                Err(failure) => {
+                    let label = failure.label();
                     return refusal(
                         ErrorCode::PaseoStoreFailed,
                         &format!("could not read the Paseo daemon secret ({label}); retry"),
@@ -1013,7 +1018,7 @@ impl Enrollment {
                 "ok": true,
                 "credential_presence": presence,
             }),
-            Err(paseo::Failed("daemon_not_enrolled")) => refusal(
+            Err(paseo::Failed(RefusalCode::DaemonNotEnrolled)) => refusal(
                 ErrorCode::PaseoStoreFailed,
                 "no hosted Paseo daemon is enrolled yet; enroll on your personal host first",
             ),
@@ -1022,16 +1027,16 @@ impl Enrollment {
     }
 }
 
-fn paseo_write_refusal(paseo::Failed(label): paseo::Failed) -> Value {
-    let message = match label {
-        "gateway_not_reserved" => {
+fn paseo_write_refusal(failure: paseo::Failed) -> Value {
+    let message = match failure.0 {
+        RefusalCode::GatewayNotReserved => {
             "ask an operator to reserve and admit the hosted Paseo gateway before enrolling".into()
         }
-        "legacy_gateway_adoption_required" => {
+        RefusalCode::LegacyGatewayAdoptionRequired => {
             "ask an operator to verify and adopt the legacy Paseo gateway before enrolling".into()
         }
-        _ => format!(
-            "could not prepare the Paseo daemon secret ({label}); the profile is unchanged, retry"
+        code => format!(
+            "could not prepare the Paseo daemon secret ({code}); the profile is unchanged, retry"
         ),
     };
     refusal(ErrorCode::PaseoStoreFailed, &message)

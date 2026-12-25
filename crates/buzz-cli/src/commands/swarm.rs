@@ -10,7 +10,9 @@ use buzz_session_control::swarm::{
     parse_list_cursor, AddWorkersRequest, CreateRequest, NotifyMode, Request as SwarmRequest,
     WorkerRole, WorkerSpec, MAX_LIST_LIMIT, SWARM_TAG,
 };
-use buzz_session_control::{build_request, open_reply, Op, Request as Envelope, Status, KIND};
+use buzz_session_control::{
+    build_request, open_reply, Op, ReplyStatus, Request as Envelope, Status, KIND,
+};
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
 use clap::Subcommand;
 use nostr::{Event, EventBuilder, FromBech32, Kind, PublicKey, Tag, Timestamp};
@@ -1025,14 +1027,28 @@ async fn send_control(
     .await
     .map_err(|_| CliError::Other("timed out waiting for Sandbox manager".into()))??;
 
-    if response["ok"] == true {
-        Ok(response)
-    } else {
-        let code = response["code"].as_str().unwrap_or("unknown");
-        let msg = response["error"].as_str().unwrap_or("request refused");
-        Err(CliError::Other(format!(
-            "the Sandbox manager refused the swarm request ({code}): {msg}"
-        )))
+    match ReplyStatus::from_value(&response) {
+        Some(ReplyStatus::Ok) => Ok(response),
+        Some(ReplyStatus::Refused(error)) => {
+            let code = error.code().map_or("unknown", |c| c.as_str());
+            let msg = error.error_message().unwrap_or("request refused");
+            Err(CliError::Other(format!(
+                "the Sandbox manager refused the swarm request ({code}): {msg}"
+            )))
+        }
+        Some(ReplyStatus::UncodedError { error }) => {
+            let msg = if error.is_empty() {
+                "request refused"
+            } else {
+                &error
+            };
+            Err(CliError::Other(format!(
+                "the Sandbox manager refused the swarm request (unknown): {msg}"
+            )))
+        }
+        None => Err(CliError::Other(
+            "the Sandbox manager refused the swarm request (unknown): request refused".into(),
+        )),
     }
 }
 

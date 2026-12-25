@@ -467,7 +467,7 @@ async fn detailed_list_adds_marks_and_workers_only_when_asked() {
     assert_eq!(assigned["ok"], true, "{assigned}");
     let now = nostr::Timestamp::now().as_secs();
     let mark = |until| crate::marks::Mark {
-        limit: "usage_limit".into(),
+        limit: crate::marks::LimitKind::UsageLimit,
         until,
     };
     let owner = owner().public_key();

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use buzz_backend_kubernetes::provider::{self, Target};
 use buzz_backend_kubernetes::wire::{ErrorCode, ProviderError, Request, Response};
-use buzz_session_control::{open_request, Op, OpenedRequest, WireError};
+use buzz_session_control::{open_request, ManagerError, Op, OpenedRequest, RefusalCode, WireError};
 use nostr::{Event, EventId, Keys, PublicKey, Timestamp};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -912,8 +912,11 @@ impl Work {
                         );
                     }
                     Err(_) => {
-                        return serde_json::json!({"ok": false, "code": "gateway_unavailable",
-                            "error": "the hosted gateway's enrollment could not be read; retry"})
+                        return ManagerError::new(
+                            RefusalCode::GatewayUnavailable,
+                            "the hosted gateway's enrollment could not be read; retry",
+                        )
+                        .to_value();
                     }
                 }
                 let Some(developer) = manager.config.developer(&owner) else {
@@ -939,12 +942,18 @@ impl Work {
                         )
                     }
                     Err(Unknown::Unavailable) => {
-                        return serde_json::json!({"ok": false, "code": "gateway_unavailable",
-                            "error": "the hosted gateway's delegation could not be read; retry"})
+                        return ManagerError::new(
+                            RefusalCode::GatewayUnavailable,
+                            "the hosted gateway's delegation could not be read; retry",
+                        )
+                        .to_value();
                     }
                     Err(Unknown::NoIdentity) => {
-                        return serde_json::json!({"ok": false, "code": "gateway_unverified",
-                            "error": "register an agent from your personal host first, so the manager can confirm this daemon's delegation"})
+                        return ManagerError::new(
+                            RefusalCode::GatewayUnverified,
+                            "register an agent from your personal host first, so the manager can confirm this daemon's delegation",
+                        )
+                        .to_value();
                     }
                 }
                 let (work, strip_paseo) = match payload {
@@ -1037,19 +1046,19 @@ impl Work {
                     let parsed = match crate::paseo::DaemonCredentials::parse(Some(&credentials)) {
                         Ok(Some(parsed)) => parsed,
                         Ok(None) => {
-                            return crate::work_accounts::failed("invalid_work_accounts");
+                            return crate::work_accounts::failed(RefusalCode::InvalidWorkAccounts);
                         }
                         Err(crate::paseo::Failed(code)) => {
                             let message = match code {
-                                "invalid_git_read_token" => {
+                                RefusalCode::InvalidGitReadToken => {
                                     "the Paseo GitHub read token must be a fine-grained token (github_pat_...)"
                                 }
-                                "invalid_daemon_via_pair" => {
+                                RefusalCode::InvalidDaemonViaPair => {
                                     "provide both Paseo via profile (valid TOML) and vault token, or clear both"
                                 }
                                 _ => "the daemon credentials request is invalid",
                             };
-                            return serde_json::json!({"ok": false, "code": code, "error": message});
+                            return ManagerError::new(code, message).to_value();
                         }
                     };
                     return manager
@@ -1170,7 +1179,7 @@ impl Work {
                                             };
                                             res.map_err(|_| {
                                                 crate::work_accounts::failed(
-                                                    "work_account_revoke_incomplete",
+                                                    RefusalCode::WorkAccountRevokeIncomplete,
                                                 )
                                             })
                                         } else {
@@ -1191,7 +1200,7 @@ impl Work {
                                         .await
                                         .map_err(|()| {
                                             crate::work_accounts::failed(
-                                                "work_account_revoke_incomplete",
+                                                RefusalCode::WorkAccountRevokeIncomplete,
                                             )
                                         });
                                         broker_deleted.and(sessions_ended)
@@ -1359,8 +1368,14 @@ enum Recovers {
 /// exited or its Pod is gone, and the reaper has not recorded that yet.
 fn still_ending(response: &serde_json::Value) -> bool {
     matches!(
-        response["code"].as_str(),
-        Some("session_ending" | "session_active" | "pod_ended" | "pod_lost" | "pod_replaced")
+        ManagerError::from_reply_value(response).and_then(ManagerError::into_code),
+        Some(
+            RefusalCode::SessionEnding
+                | RefusalCode::SessionActive
+                | RefusalCode::PodEnded
+                | RefusalCode::PodLost
+                | RefusalCode::PodReplaced
+        )
     )
 }
 
@@ -1611,12 +1626,14 @@ impl Manager {
         let response = self
             .run_observed(developer, owner, agent, first, observer.as_deref_mut())
             .await;
+        let refusal_code =
+            ManagerError::from_reply_value(&response).and_then(ManagerError::into_code);
         // Direct-job Sandboxes carry job-event env + isolated pod options without
         // a `job-bind-*` Secret, so an ordinary mention launch hits `config_differs`
         // against the live job Sandbox. Recognize that already-live direct-job
         // Sandbox as running cleanly so mentions/worker does not post a spurious
         // SETTINGS_ADVISORY into the active job thread.
-        if response["code"].as_str() == Some("config_differs")
+        if refusal_code == Some(RefusalCode::ConfigDiffers)
             && self
                 .live_direct_job_sandbox(developer, owner, agent, start.scope())
                 .await
@@ -1627,8 +1644,8 @@ impl Manager {
         // means a recovery deleted the tombstone and stopped; recovering again
         // finishes it from the provider's recovery journal.
         let ended = matches!(
-            response["code"].as_str(),
-            Some("session_ended" | "recovery_interrupted")
+            refusal_code,
+            Some(RefusalCode::SessionEnded | RefusalCode::RecoveryInterrupted)
         );
         let wait = |mut response: serde_json::Value| {
             if recovers == Recovers::Agent && still_ending(&response) {
@@ -2528,7 +2545,8 @@ impl Manager {
         )
         .await
         .map_err(|err| {
-            if err["code"] == "delegation_unavailable" {
+            let code = ManagerError::from_reply_value(&err).and_then(ManagerError::into_code);
+            if code == Some(RefusalCode::DelegationUnavailable) {
                 retry()
             } else {
                 denied()
@@ -2642,23 +2660,43 @@ impl Manager {
                     };
                     Ok((task,attribution,handoff))
                 }
-                Err(error)=>{
-                    let code=match error {
-                        crate::shared_budget::Error::Storage => "shared_task_retry",
-                        crate::shared_budget::Error::Duplicate => "shared_handoff_duplicate",
-                        _ => "shared_task_denied",
+                Err(error) => {
+                    let code = match error {
+                        crate::shared_budget::Error::Storage => RefusalCode::SharedTaskRetry,
+                        crate::shared_budget::Error::Duplicate => {
+                            RefusalCode::SharedHandoffDuplicate
+                        }
+                        _ => RefusalCode::SharedTaskDenied,
                     };
-                    Err(("budget",serde_json::json!({"ok":false,"code":code,"error":error.to_string()})))
+                    Err(("budget", ManagerError::new(code, error.to_string()).to_value()))
                 }
             }
         }).await;
-        let result = result.unwrap_or_else(|_| Err(("timeout",serde_json::json!({"ok":false,"code":"shared_task_retry","error":"task authorization timed out; retry this task"}))));
+        let result = result.unwrap_or_else(|_| {
+            Err((
+                "timeout",
+                ManagerError::new(
+                    RefusalCode::SharedTaskRetry,
+                    "task authorization timed out; retry this task",
+                )
+                .to_value(),
+            ))
+        });
         result.map_err(|(stage, mut response)| {
-            let retryable = response["code"] == "shared_task_retry";
+            let parsed = ManagerError::from_reply_value(&response);
+            let code = parsed.as_ref().and_then(ManagerError::code);
+            let retryable = code == Some(&RefusalCode::SharedTaskRetry);
             response["retryable"] = serde_json::json!(retryable);
             // Fixed refusal strings and public identifiers only: never task text.
-            tracing::warn!(stage, code = %response["code"], reason = %response["error"],
-                %owner, %agent, trigger = %request.trigger.id, "shared task admission refused");
+            tracing::warn!(
+                stage,
+                code = code.map(RefusalCode::metric_label),
+                reason = parsed.as_ref().and_then(ManagerError::error_message),
+                %owner,
+                %agent,
+                trigger = %request.trigger.id,
+                "shared task admission refused"
+            );
             response
         })
     }

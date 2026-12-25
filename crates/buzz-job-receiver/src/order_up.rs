@@ -13,7 +13,7 @@ use buzz_sdk::job_events::{
     owner::{Observation, ObservationId},
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
@@ -47,6 +47,101 @@ pub enum CommitStatus {
     Duplicate,
 }
 
+/// Order Up event observer identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Observer {
+    Gate,
+    Unknown(String),
+}
+
+impl Observer {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        Some(match raw {
+            "gate" => Self::Gate,
+            other => Self::Unknown(other.to_owned()),
+        })
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Gate => "gate",
+            Self::Unknown(other) => other.as_str(),
+        }
+    }
+}
+
+impl Serialize for Observer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Observer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Observer;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-empty observer name")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Observer::parse(value).ok_or_else(|| E::custom("observer must not be empty"))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+/// Per-event acknowledgement status returned by Order Up (`POST /api/v1/events`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EventAckStatus {
+    Accepted,
+    Duplicate,
+    Conflict,
+    Unknown(String),
+}
+
+impl EventAckStatus {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        Some(match raw {
+            "accepted" => Self::Accepted,
+            "duplicate" => Self::Duplicate,
+            "conflict" => Self::Conflict,
+            other => Self::Unknown(other.to_owned()),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for EventAckStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = EventAckStatus;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-empty acknowledgement status string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                EventAckStatus::parse(value).ok_or_else(|| E::custom("status must not be empty"))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct BatchReply {
     kitchen_id: String,
@@ -56,8 +151,9 @@ struct BatchReply {
 #[derive(Debug, Deserialize)]
 struct EventReply {
     source_event_id: String,
-    observer: String,
-    status: String,
+    #[serde(default)]
+    observer: Option<Observer>,
+    status: EventAckStatus,
     #[serde(default)]
     job_observation_stored: bool,
 }
@@ -65,7 +161,7 @@ struct EventReply {
 #[derive(Serialize)]
 struct CommitEventRow<'a> {
     schema_version: u8,
-    observer: &'static str,
+    observer: Observer,
     kind: &'static str,
     source_event_id: &'a str,
     kitchen_id: &'a str,
@@ -154,7 +250,7 @@ impl OrderUpClient {
             .context("issued_at timestamp overflow")?;
         let row = CommitEventRow {
             schema_version: 1,
-            observer: "gate",
+            observer: Observer::Gate,
             kind: "point",
             source_event_id: &source_event_id,
             kitchen_id: &id.scope.kitchen,
@@ -211,20 +307,31 @@ impl OrderUpClient {
         }
         let reply: BatchReply =
             serde_json::from_slice(&body).context("decoding Order Up event acknowledgement")?;
-        let [ack] = reply.events.as_slice() else {
+        reply.confirm(&id.scope.kitchen, &source_event_id)
+    }
+}
+
+impl BatchReply {
+    fn confirm(&self, kitchen: &str, source_event_id: &str) -> Result<CommitStatus> {
+        let [ack] = self.events.as_slice() else {
             bail!("expected exactly one Order Up event acknowledgement");
         };
         ensure!(
-            reply.kitchen_id == id.scope.kitchen
+            self.kitchen_id == kitchen
                 && ack.source_event_id == source_event_id
-                && ack.observer == "gate"
+                && ack.observer == Some(Observer::Gate)
                 && ack.job_observation_stored,
             "Order Up did not confirm durable job_observation storage"
         );
-        match ack.status.as_str() {
-            "accepted" => Ok(CommitStatus::Accepted),
-            "duplicate" => Ok(CommitStatus::Duplicate),
-            other => bail!("Order Up did not commit job observation (status={other})"),
+        match &ack.status {
+            EventAckStatus::Accepted => Ok(CommitStatus::Accepted),
+            EventAckStatus::Duplicate => Ok(CommitStatus::Duplicate),
+            EventAckStatus::Conflict => {
+                bail!("Order Up did not commit job observation (status=conflict)")
+            }
+            EventAckStatus::Unknown(other) => {
+                bail!("Order Up did not commit job observation (status={other})")
+            }
         }
     }
 }
@@ -299,6 +406,45 @@ mod tests {
     use buzz_sdk::job_events::{Body, WorkSplit};
 
     #[test]
+    fn only_an_explicit_gate_ack_can_confirm_storage() {
+        for (observer, status, stored, expected) in [
+            (
+                Some("gate"),
+                "accepted",
+                Some(true),
+                Some(CommitStatus::Accepted),
+            ),
+            (
+                Some("gate"),
+                "duplicate",
+                Some(true),
+                Some(CommitStatus::Duplicate),
+            ),
+            (Some("gate"), "conflict", Some(true), None),
+            (Some("gate"), "future_status", Some(true), None),
+            (Some("future_observer"), "accepted", Some(true), None),
+            (None, "accepted", Some(true), None),
+            (Some("gate"), "accepted", None, None),
+            (Some("gate"), "accepted", Some(false), None),
+        ] {
+            let mut event = serde_json::json!({"source_event_id": "e", "status": status});
+            if let Some(name) = observer {
+                event["observer"] = name.into();
+            }
+            if let Some(flag) = stored {
+                event["job_observation_stored"] = flag.into();
+            }
+            let reply: BatchReply = serde_json::from_value(serde_json::json!({
+                "kitchen_id": "k", "events": [event]
+            }))
+            .unwrap();
+            assert_eq!(reply.confirm("k", "e").ok(), expected, "{reply:?}");
+            assert!(reply.confirm("other", "e").is_err());
+            assert!(reply.confirm("k", "other").is_err());
+        }
+    }
+
+    #[test]
     fn commit_event_row_serializes_without_dom_identically() {
         let body = Body::WorkSplit(WorkSplit {
             observed_ms: 10,
@@ -307,7 +453,7 @@ mod tests {
         });
         let row = CommitEventRow {
             schema_version: 1,
-            observer: "gate",
+            observer: Observer::Gate,
             kind: "point",
             source_event_id: "evt-1",
             kitchen_id: "k1",

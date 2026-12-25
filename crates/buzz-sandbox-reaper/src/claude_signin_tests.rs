@@ -65,7 +65,7 @@ impl FakeLink {
         user_code: Option<&str>,
     ) {
         *self.progress.lock().unwrap() = Some(Progress {
-            state: state.into(),
+            state: SigninState::parse(state).expect("test state"),
             url: url.map(str::to_owned),
             needs_code,
             user_code: user_code.map(str::to_owned),
@@ -101,7 +101,7 @@ impl RunnerLink for FakeLink {
         let reply = if waiting {
             self.codes.lock().unwrap().push(code.into());
             *progress = Some(Progress {
-                state: "verifying".into(),
+                state: SigninState::Verifying,
                 url: None,
                 needs_code: false,
                 user_code: None,
@@ -814,7 +814,7 @@ fn only_anthropic_authorize_urls_are_relayed() {
         assert_eq!(authorize_url(bad), None, "{bad}");
     }
     let progress = |state: &str, url: Option<&str>| Progress {
-        state: state.into(),
+        state: SigninState::parse(state).expect("test state"),
         url: url.map(str::to_owned),
         needs_code: true,
         user_code: None,

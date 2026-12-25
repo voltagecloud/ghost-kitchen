@@ -65,7 +65,7 @@ impl Fixture {
 
     async fn mark(&self, account: &str, until: u64, pod: &str, now: u64) {
         let mark = Mark {
-            limit: "usage_limit".into(),
+            limit: marks::LimitKind::UsageLimit,
             until,
         };
         let claimed = marks::claim(
@@ -181,7 +181,7 @@ fn stopped(runner: &Runner, account: String, root: &Event, resets_at: Option<i64
         agent: agent().public_key(),
         channel: CHANNEL.into(),
         root: root.id.to_hex(),
-        limit: "usage_limit".into(),
+        limit: marks::LimitKind::UsageLimit,
         resets_at,
         floor: root.created_at.as_secs(),
         service_account: None,
@@ -277,7 +277,7 @@ async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_accoun
             "state": {"terminated": {"exitCode": 0, "message": record.to_string()}}}]}}))
     .unwrap();
     let stop = Stopped::of(&pod).expect("an out-of-credits stop continues");
-    assert_eq!(stop.limit, "out_of_credits");
+    assert_eq!(stop.limit, marks::LimitKind::OutOfCredits);
     assert_eq!(stop.account, codex_id());
     let (outcome, posted) = f.continue_thread(&stop).await;
     assert_eq!(outcome, Outcome::Continued, "{posted:?}");

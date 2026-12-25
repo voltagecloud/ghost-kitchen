@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::core::v1::Secret;
 use kube::api::{Api, PostParams};
 use nostr::PublicKey;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::work_accounts::hex;
@@ -35,8 +35,74 @@ pub(crate) const DEFAULT_MARK_SECS: u64 = 15 * 60;
 /// them, so a short mark costs one failed thread per expiry; 6 hours bounds
 /// that to 4 a day for an account no report covers.
 pub(crate) const OUT_OF_CREDITS_MARK_SECS: u64 = 6 * 60 * 60;
-/// The `limit` of an out-of-credits mark.
-pub(crate) const OUT_OF_CREDITS: &str = "out_of_credits";
+/// Why an account is marked unavailable in the marks store or availability cache.
+///
+/// Serializes as a snake_case string (`"usage_limit"`, `"out_of_credits"`,
+/// `"needs_signin"`). Unknown non-empty strings from newer peers deserialize
+/// into [`LimitKind::Unknown`] so stored marks stay readable across upgrades.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitKind {
+    UsageLimit,
+    OutOfCredits,
+    NeedsSignIn,
+    Unknown(String),
+}
+
+impl LimitKind {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        Some(match raw {
+            "usage_limit" => Self::UsageLimit,
+            "out_of_credits" => Self::OutOfCredits,
+            "needs_signin" => Self::NeedsSignIn,
+            other => Self::Unknown(other.to_owned()),
+        })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::UsageLimit => "usage_limit",
+            Self::OutOfCredits => "out_of_credits",
+            Self::NeedsSignIn => "needs_signin",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Display for LimitKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for LimitKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LimitKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = LimitKind;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-empty limit kind string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                LimitKind::parse(value).ok_or_else(|| E::custom("limit kind must not be empty"))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
 /// The longest mark a stop record can set: one weekly window and a day.
 pub(crate) const MAX_MARK_SECS: u64 = 8 * 24 * 60 * 60;
 /// Marks kept per owner. Expired marks are dropped first.
@@ -50,8 +116,8 @@ const WRITE_ATTEMPTS: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Mark {
-    /// `usage_limit` or `out_of_credits`.
-    pub(crate) limit: String,
+    /// `usage_limit`, `out_of_credits`, or `needs_signin`.
+    pub(crate) limit: LimitKind,
     /// Unix seconds when the mark ends.
     pub(crate) until: u64,
 }
@@ -75,9 +141,9 @@ pub(crate) enum Status {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Availability {
     pub(crate) status: Status,
-    /// `usage_limit` or `out_of_credits` while exhausted.
+    /// `usage_limit`, `out_of_credits`, or `needs_signin` while unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) limit: Option<String>,
+    pub(crate) limit: Option<LimitKind>,
     /// The provider's reset, in Unix seconds, when one was reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resets_at: Option<u64>,
@@ -112,7 +178,7 @@ impl Marks {
     /// it, otherwise the last report, and unknown without one.
     pub(crate) fn status(&self, account: &str, now: u64) -> Status {
         if let Some(mark) = self.marks.get(account).filter(|mark| mark.until > now) {
-            if mark.limit == "needs_signin" {
+            if mark.limit == LimitKind::NeedsSignIn {
                 return Status::NeedsSignIn;
             }
             return Status::Exhausted;
@@ -170,12 +236,12 @@ impl Marks {
     }
 
     /// Record an exhausted observation of `account`.
-    fn observe(&mut self, account: &str, limit: &str, resets_at: Option<u64>, now: u64) {
+    fn observe(&mut self, account: &str, limit: &LimitKind, resets_at: Option<u64>, now: u64) {
         self.cache(
             account,
             Availability {
                 status: Status::Exhausted,
-                limit: Some(limit.to_owned()),
+                limit: Some(limit.clone()),
                 resets_at,
                 checked_at: now,
             },
@@ -236,14 +302,14 @@ impl Marks {
             }
             Reported::NeedsSignIn => {
                 let mark = Mark {
-                    limit: "needs_signin".into(),
-                    until: until("needs_signin", None, now),
+                    limit: LimitKind::NeedsSignIn,
+                    until: until(&LimitKind::NeedsSignIn, None, now),
                 };
                 self.cache(
                     account,
                     Availability {
                         status: Status::NeedsSignIn,
-                        limit: Some("needs_signin".into()),
+                        limit: Some(LimitKind::NeedsSignIn),
                         resets_at: None,
                         checked_at: now,
                     },
@@ -366,7 +432,7 @@ pub(crate) async fn clear_needs_signin(
         if marks
             .marks
             .get(account)
-            .is_some_and(|mark| mark.limit == "needs_signin")
+            .is_some_and(|mark| mark.limit == LimitKind::NeedsSignIn)
         {
             marks.marks.remove(account);
             changed = true;
@@ -436,11 +502,11 @@ async fn update(
 /// When a mark ends: the reported reset, bounded to [`MAX_MARK_SECS`], or
 /// without a usable one [`OUT_OF_CREDITS_MARK_SECS`] for `out_of_credits`
 /// and [`DEFAULT_MARK_SECS`] for any other limit.
-pub(crate) fn until(limit: &str, resets_at: Option<i64>, now: u64) -> u64 {
+pub(crate) fn until(limit: &LimitKind, resets_at: Option<i64>, now: u64) -> u64 {
     let latest = now + MAX_MARK_SECS;
     match resets_at.and_then(|reset| u64::try_from(reset).ok()) {
         Some(reset) if reset > now => reset.min(latest),
-        _ if limit == OUT_OF_CREDITS => now + OUT_OF_CREDITS_MARK_SECS,
+        _ if *limit == LimitKind::OutOfCredits => now + OUT_OF_CREDITS_MARK_SECS,
         _ => now + DEFAULT_MARK_SECS,
     }
 }
@@ -451,7 +517,7 @@ mod tests {
 
     fn mark(until: u64) -> Mark {
         Mark {
-            limit: "usage_limit".into(),
+            limit: LimitKind::UsageLimit,
             until,
         }
     }
@@ -493,15 +559,15 @@ mod tests {
 
     #[test]
     fn a_mark_ends_at_the_bounded_reset_or_after_its_limit_backoff() {
-        let usage = "usage_limit";
-        assert_eq!(until(usage, Some(1_000), 100), 1_000);
-        assert_eq!(until(usage, None, 100), 100 + DEFAULT_MARK_SECS);
-        assert_eq!(until(usage, Some(50), 100), 100 + DEFAULT_MARK_SECS);
-        assert_eq!(until(usage, Some(i64::MAX), 100), 100 + MAX_MARK_SECS);
-        assert_eq!(until(usage, Some(-5), 100), 100 + DEFAULT_MARK_SECS);
-        assert_eq!(until(OUT_OF_CREDITS, Some(1_000), 100), 1_000);
+        let usage = LimitKind::UsageLimit;
+        assert_eq!(until(&usage, Some(1_000), 100), 1_000);
+        assert_eq!(until(&usage, None, 100), 100 + DEFAULT_MARK_SECS);
+        assert_eq!(until(&usage, Some(50), 100), 100 + DEFAULT_MARK_SECS);
+        assert_eq!(until(&usage, Some(i64::MAX), 100), 100 + MAX_MARK_SECS);
+        assert_eq!(until(&usage, Some(-5), 100), 100 + DEFAULT_MARK_SECS);
+        assert_eq!(until(&LimitKind::OutOfCredits, Some(1_000), 100), 1_000);
         assert_eq!(
-            until(OUT_OF_CREDITS, None, 100),
+            until(&LimitKind::OutOfCredits, None, 100),
             100 + OUT_OF_CREDITS_MARK_SECS
         );
     }
@@ -517,7 +583,7 @@ mod tests {
 
     fn out_of_credits() -> crate::usage::Reported {
         crate::usage::Reported::Exhausted {
-            limit: OUT_OF_CREDITS.into(),
+            limit: LimitKind::OutOfCredits,
         }
     }
 
@@ -531,15 +597,15 @@ mod tests {
         let now = 1_000;
         let mut marks = Marks::default();
         let mark = Mark {
-            limit: OUT_OF_CREDITS.into(),
-            until: until(OUT_OF_CREDITS, None, now),
+            limit: LimitKind::OutOfCredits,
+            until: until(&LimitKind::OutOfCredits, None, now),
         };
         assert!(marks.claim("wa_a", mark, None, "pod-1", now));
         // The failure reaches the cache at once.
         assert_eq!(marks.status("wa_a", now), Status::Exhausted);
         assert_eq!(
-            marks.availability["wa_a"].limit.as_deref(),
-            Some(OUT_OF_CREDITS)
+            marks.availability["wa_a"].limit.as_ref(),
+            Some(&LimitKind::OutOfCredits)
         );
         let later = now + 16 * 60;
         assert_eq!(marks.status("wa_a", later), Status::Exhausted);
@@ -552,8 +618,8 @@ mod tests {
         // Without any report the backoff ends after 6 hours.
         let mut bare = Marks::default();
         let mark = Mark {
-            limit: OUT_OF_CREDITS.into(),
-            until: until(OUT_OF_CREDITS, None, now),
+            limit: LimitKind::OutOfCredits,
+            until: until(&LimitKind::OutOfCredits, None, now),
         };
         assert!(bare.claim("wa_a", mark, None, "pod-1", now));
         assert_eq!(
@@ -577,7 +643,7 @@ mod tests {
         assert_eq!(marks.status("wa_a", 100), Status::Unknown);
         assert_eq!(marks.exhausted("wa_a", 100), None);
         let limit = Reported::Exhausted {
-            limit: "usage_limit".into(),
+            limit: LimitKind::UsageLimit,
         };
         marks.apply(&report(limit, Some(5_000)), 200);
         assert_eq!(marks.exhausted("wa_a", 4_999), Some(Some(5_000)));
@@ -586,8 +652,8 @@ mod tests {
         assert_eq!(marks.status("wa_a", 300), Status::Available);
         // A thread fails at 500; a report read at 400 cannot clear it.
         let mark = Mark {
-            limit: OUT_OF_CREDITS.into(),
-            until: until(OUT_OF_CREDITS, None, 500),
+            limit: LimitKind::OutOfCredits,
+            until: until(&LimitKind::OutOfCredits, None, 500),
         };
         assert!(marks.claim("wa_a", mark, None, "pod-1", 500));
         marks.apply(&report(Reported::Available, None), 400);

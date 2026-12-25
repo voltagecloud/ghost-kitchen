@@ -137,7 +137,7 @@ async fn connector_access_requires_a_live_parent_and_does_not_repin_or_post() {
         owner().public_key(),
         &codex_id(),
         crate::marks::Mark {
-            limit: "usage_limit".into(),
+            limit: crate::marks::LimitKind::UsageLimit,
             until: now + 3600,
         },
         None,
@@ -267,7 +267,8 @@ async fn connectors_missing_or_unverified_do_not_start_a_fallback_or_create_a_pi
         } else {
             assert!(message.contains("refresh"), "{message}");
         }
-        assert!(crate::routing::Refusal::notice(expected).is_some());
+        let expected_code = buzz_session_control::RefusalCode::parse(expected).unwrap();
+        assert!(crate::routing::Refusal::notice(&expected_code).is_some());
         f.no_sandbox();
         assert!(crate::routing::list_pins(
             &f.manager.client,
@@ -314,7 +315,7 @@ async fn quota_never_moves_a_connector_thread_to_a_provider_without_its_apps() {
         owner().public_key(),
         &codex_id(),
         crate::marks::Mark {
-            limit: "usage_limit".into(),
+            limit: crate::marks::LimitKind::UsageLimit,
             until: now + 3600,
         },
         None,
@@ -592,7 +593,7 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
         owner().public_key(),
         &both.id,
         crate::marks::Mark {
-            limit: "usage_limit".into(),
+            limit: crate::marks::LimitKind::UsageLimit,
             until: now + 3600,
         },
         None,

@@ -27,9 +27,9 @@ impl Identity {
 
 pub(super) fn parse_gateway(value: &str) -> Result<SecretKey, Failed> {
     if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Failed("invalid_gateway_key"));
+        return Err(Failed(RefusalCode::InvalidGatewayKey));
     }
-    SecretKey::from_hex(value).map_err(|_| Failed("invalid_gateway_key"))
+    SecretKey::from_hex(value).map_err(|_| Failed(RefusalCode::InvalidGatewayKey))
 }
 
 fn gateway(secret: &Secret) -> Result<SecretKey, Failed> {
@@ -38,7 +38,7 @@ fn gateway(secret: &Secret) -> Result<SecretKey, Failed> {
         .as_ref()
         .and_then(|data| data.get(GATEWAY_KEY))
         .and_then(|key| std::str::from_utf8(&key.0).ok())
-        .ok_or(Failed("invalid_gateway_key"))?;
+        .ok_or(Failed(RefusalCode::InvalidGatewayKey))?;
     parse_gateway(value)
 }
 
@@ -72,7 +72,7 @@ impl DaemonSecrets {
             let keys = identity.gateway.map(Keys::new);
             if let Some(expected) = verified_legacy_gateway {
                 if keys.as_ref().map(Keys::public_key) != Some(expected) {
-                    return Err(Failed("legacy_gateway_key_mismatch"));
+                    return Err(Failed(RefusalCode::LegacyGatewayKeyMismatch));
                 }
             }
             let keys = keys.unwrap_or_else(Keys::generate);
@@ -113,7 +113,7 @@ impl DaemonSecrets {
                 return Ok(keys.public_key());
             }
         }
-        Err(Failed("conflict"))
+        Err(Failed(RefusalCode::Conflict))
     }
 
     pub(super) async fn identity(
@@ -157,19 +157,19 @@ impl DaemonSecrets {
                 if secret.data.as_ref().is_none_or(|data| data.len() != 1)
                     || secret.immutable == Some(true)
                 {
-                    return Err(Failed("invalid_gateway_reservation"));
+                    return Err(Failed(RefusalCode::InvalidGatewayReservation));
                 }
                 true
             }
             None | Some(ACTIVE) => false,
-            Some(_) => return Err(Failed("invalid_gateway_state")),
+            Some(_) => return Err(Failed(RefusalCode::InvalidGatewayState)),
         };
         match owner {
             Some(owner) if owner == developer.owner.to_hex() => {}
-            Some(_) => return Err(Failed("gateway_binding_mismatch")),
+            Some(_) => return Err(Failed(RefusalCode::GatewayBindingMismatch)),
             None if !reserved
                 && verified_legacy_gateway == Some(Keys::new(key.clone()).public_key()) => {}
-            None => return Err(Failed("legacy_gateway_adoption_required")),
+            None => return Err(Failed(RefusalCode::LegacyGatewayAdoptionRequired)),
         }
         let (active, reservation) = if reserved {
             (None, Some(secret))
@@ -198,7 +198,7 @@ impl DaemonSecrets {
                 .and_then(|labels| labels.get(DEVELOPER_LABEL))
                 != Some(&developer.id)
         {
-            return Err(Failed("gateway_binding_mismatch"));
+            return Err(Failed(RefusalCode::GatewayBindingMismatch));
         }
         Ok(metadata
             .annotations

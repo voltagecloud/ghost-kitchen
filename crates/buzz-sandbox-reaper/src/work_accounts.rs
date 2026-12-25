@@ -14,6 +14,7 @@ use buzz_session_control::work_accounts::{
     is_account_id, is_alias, is_provider, is_subscription_token, routes_valid, Account, Entry,
     ListPolicy, Pool, Status, ACCOUNT_ID_CHARS, ACCOUNT_ID_PREFIX, MAX_ACCOUNTS,
 };
+use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::{api::core::v1::Secret, ByteString};
 use kube::{api::PostParams, Api};
 use nostr::PublicKey;
@@ -288,21 +289,31 @@ struct File {
     model_policy: Option<crate::model_policy::ModelPolicy>,
 }
 
-pub(crate) fn failed(code: &str) -> Value {
+pub(crate) fn failed(code: RefusalCode) -> Value {
     let error = match code {
-        "work_accounts_disabled" => "Work account routing is not enabled on this Sandbox manager.",
-        "work_accounts_conflict" => "Work accounts changed. Refresh and review before retrying.",
-        "invalid_work_accounts" => "The work account request is invalid.",
-        "work_account_limit" => "This owner already has the most work accounts the manager keeps.",
-        "work_account_revoke_incomplete" => "The account is revoked, but a session that could still start on it has not stopped yet. Revoke it again to finish.",
-        "work_account_delivery_failed" => "The account was saved, but the hosted Paseo daemon was not updated. Retry.",
+        RefusalCode::WorkAccountsDisabled => {
+            "Work account routing is not enabled on this Sandbox manager."
+        }
+        RefusalCode::WorkAccountsConflict => {
+            "Work accounts changed. Refresh and review before retrying."
+        }
+        RefusalCode::InvalidWorkAccounts => "The work account request is invalid.",
+        RefusalCode::WorkAccountLimit => {
+            "This owner already has the most work accounts the manager keeps."
+        }
+        RefusalCode::WorkAccountRevokeIncomplete => {
+            "The account is revoked, but a session that could still start on it has not stopped yet. Revoke it again to finish."
+        }
+        RefusalCode::WorkAccountDeliveryFailed => {
+            "The account was saved, but the hosted Paseo daemon was not updated. Retry."
+        }
         _ => "Work accounts could not be read or updated. Refresh and retry.",
     };
-    json!({"ok": false, "code": code, "error": error})
+    ManagerError::new(code, error).to_value()
 }
 
 fn unavailable() -> Value {
-    failed("work_accounts_unavailable")
+    failed(RefusalCode::WorkAccountsUnavailable)
 }
 
 /// Whether every pooled ID names one of `accounts`.
@@ -497,7 +508,7 @@ impl Store {
                 revision: written.metadata.resource_version.unwrap_or_default(),
             }),
             Err(kube::Error::Api(error)) if error.code == 409 => {
-                Err(failed("work_accounts_conflict"))
+                Err(failed(RefusalCode::WorkAccountsConflict))
             }
             Err(_) => Err(unavailable()),
         }
@@ -804,7 +815,7 @@ impl Request {
                 Self::List { .. } => {
                     Ok(json!({"ok": true, "enabled": false, "revision": "", "accounts": []}))
                 }
-                _ => Err(failed("work_accounts_disabled")),
+                _ => Err(failed(RefusalCode::WorkAccountsDisabled)),
             };
         }
         let store = Store::load(client.clone(), namespace, owner).await?;
@@ -813,7 +824,8 @@ impl Request {
         match self {
             Self::List { relay: None } => Ok(store.listed(true)),
             Self::List { relay: Some(relay) } => {
-                let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
+                let relay =
+                    relay_endpoint(&relay).map_err(|_| failed(RefusalCode::InvalidWorkAccounts))?;
                 detailed(&client, namespace, owner, &store, &relay).await
             }
             // The manager runs these with the Claude runner's settings, and
@@ -826,21 +838,22 @@ impl Request {
             | Self::Routing { .. }
             | Self::SetDefault { .. }
             | Self::SetMode { .. }
-            | Self::SetCredentials { .. } => Err(failed("invalid_work_accounts")),
+            | Self::SetCredentials { .. } => Err(failed(RefusalCode::InvalidWorkAccounts)),
             Self::SetLevel {
                 agent,
                 relay,
                 revision,
                 level,
             } => {
-                let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
+                let relay =
+                    relay_endpoint(&relay).map_err(|_| failed(RefusalCode::InvalidWorkAccounts))?;
                 if revision.is_empty()
                     || revision.len() > 256
                     || !level
                         .as_deref()
                         .is_none_or(crate::model_policy::is_level_name)
                 {
-                    return Err(failed("invalid_work_accounts"));
+                    return Err(failed(RefusalCode::InvalidWorkAccounts));
                 }
                 let (secret, saved) = rewrite(
                     &client,
@@ -853,7 +866,8 @@ impl Request {
                 worker(&client, namespace, &secret, &saved).await
             }
             Self::Read { agent, relay } => {
-                let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
+                let relay =
+                    relay_endpoint(&relay).map_err(|_| failed(RefusalCode::InvalidWorkAccounts))?;
                 let (secret, saved) =
                     registration(&client, namespace, owner, agent, &relay).await?;
                 worker(&client, namespace, &secret, &saved).await
@@ -865,7 +879,8 @@ impl Request {
                 routes,
                 policy,
             } => {
-                let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
+                let relay =
+                    relay_endpoint(&relay).map_err(|_| failed(RefusalCode::InvalidWorkAccounts))?;
                 // Every account entry names an existing, unrevoked account
                 // of this owner with the same provider. Launches check again.
                 let known = routes.iter().filter_map(Entry::account).all(|route| {
@@ -881,7 +896,7 @@ impl Request {
                     || !known
                     || !bound
                 {
-                    return Err(failed("invalid_work_accounts"));
+                    return Err(failed(RefusalCode::InvalidWorkAccounts));
                 }
                 assign(
                     &client,
@@ -904,10 +919,10 @@ impl Request {
                     } => {
                         let alias = alias.unwrap_or_else(|| default_alias(&provider).to_owned());
                         if !is_provider(&provider) || !is_alias(&alias) {
-                            return Err(failed("invalid_work_accounts"));
+                            return Err(failed(RefusalCode::InvalidWorkAccounts));
                         }
                         if store.accounts.len() >= MAX_ACCOUNTS {
-                            return Err(failed("work_account_limit"));
+                            return Err(failed(RefusalCode::WorkAccountLimit));
                         }
                         let mut accounts = store.accounts.clone();
                         accounts.push(Stored {
@@ -939,7 +954,7 @@ impl Request {
                                 && a.codex_grant.is_none()
                                 && a.codex_worker.is_none()
                         }) else {
-                            return Err(failed("invalid_work_accounts"));
+                            return Err(failed(RefusalCode::InvalidWorkAccounts));
                         };
                         let mut accounts = store.accounts.clone();
                         accounts.remove(index);
@@ -965,7 +980,7 @@ impl Request {
                                     && a.status != Status::Revoked
                             })
                             .filter(|_| login.allowed())
-                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                            .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                         entry.status = Status::Ready;
                         entry.org = Some("voltage.cloud".into());
                         entry.gemini_login = Some(login);
@@ -985,18 +1000,18 @@ impl Request {
                                     && crate::routing::Provider::parse(&a.provider)
                                         == Some(crate::routing::Provider::Codex)
                             })
-                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                            .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                         if entry.status == Status::Pending {
                             let token = entry
                                 .token
                                 .clone()
-                                .ok_or_else(|| failed("invalid_work_accounts"))?;
+                                .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                             entry.codex_worker = Some(CodexWorker::Active(token));
                             entry.status = Status::Ready;
                         } else if entry.worker_token().is_none()
                             || entry.worker_token() != entry.token.as_ref()
                         {
-                            return Err(failed("invalid_work_accounts"));
+                            return Err(failed(RefusalCode::InvalidWorkAccounts));
                         }
                         (
                             revision,
@@ -1020,7 +1035,7 @@ impl Request {
                                         .as_ref()
                                         .is_none_or(|token| token.allowed(&a.provider))
                             })
-                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                            .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                         // A Claude subscription setup token (`sk-ant-oat01-...`) never
                         // refreshes and needs no interactive `claude-signin` Pod or EBS
                         // PVC, so storing one makes a pending Claude account Ready.
@@ -1049,7 +1064,7 @@ impl Request {
                             .iter_mut()
                             .find(|a| a.id == account)
                             .filter(|_| is_alias(&alias))
-                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                            .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                         entry.alias = alias;
                         (
                             revision,
@@ -1063,7 +1078,7 @@ impl Request {
                         let entry = accounts
                             .iter_mut()
                             .find(|a| a.id == account)
-                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                            .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                         entry.status = Status::Revoked;
                         entry.gemini_login = None;
                         if entry.codex_worker.is_some() || entry.codex_grant.is_some() {
@@ -1088,7 +1103,7 @@ impl Request {
                                 .is_some_and(|account| account.status != Status::Revoked)
                         });
                         if !pool.valid() || !known {
-                            return Err(failed("invalid_work_accounts"));
+                            return Err(failed(RefusalCode::InvalidWorkAccounts));
                         }
                         (
                             revision,
@@ -1102,7 +1117,7 @@ impl Request {
                             .as_ref()
                             .is_none_or(crate::model_policy::ModelPolicy::valid)
                         {
-                            return Err(failed("invalid_work_accounts"));
+                            return Err(failed(RefusalCode::InvalidWorkAccounts));
                         }
                         (revision, store.accounts.clone(), store.pool.clone(), policy)
                     }
@@ -1117,7 +1132,7 @@ impl Request {
                     {
                         store
                     } else {
-                        return Err(failed("work_accounts_conflict"));
+                        return Err(failed(RefusalCode::WorkAccountsConflict));
                     }
                 } else {
                     Store::write_with_policy(
@@ -1334,7 +1349,7 @@ pub(crate) async fn registration(
     relay: &str,
 ) -> Result<(Secret, Registration), Value> {
     let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
-    let missing = || failed("agent_registration_unavailable");
+    let missing = || failed(RefusalCode::AgentRegistrationUnavailable);
     let secret = api
         .get_opt(&Registration::name(owner, agent, relay))
         .await
@@ -1415,7 +1430,7 @@ pub(crate) async fn rewrite(
         if done(&saved) {
             return Ok((secret, saved));
         }
-        return Err(failed("work_accounts_conflict"));
+        return Err(failed(RefusalCode::WorkAccountsConflict));
     }
     change(&mut saved);
     crate::auto_routing::annotate_off(
@@ -1442,7 +1457,7 @@ pub(crate) async fn rewrite(
             if done(&saved) {
                 return Ok((secret, saved));
             }
-            Err(failed("work_accounts_conflict"))
+            Err(failed(RefusalCode::WorkAccountsConflict))
         }
         Err(_) => Err(unavailable()),
     }

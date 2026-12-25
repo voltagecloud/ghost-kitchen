@@ -34,6 +34,16 @@ fn every_provider_code_maps_to_its_action() {
         let error = coded(code, "end it first; explicit recovery is required");
         assert_eq!(recovery_kind(&error), expected, "{code}");
     }
+    assert_eq!(RecoveryCode::parse(""), None);
+    assert_eq!(
+        RecoveryCode::parse("future_provider_code"),
+        Some(RecoveryCode::Unknown("future_provider_code".to_owned()))
+    );
+    assert_eq!(
+        RecoveryCode::Unknown("future_provider_code".to_owned()).as_str(),
+        "future_provider_code"
+    );
+    assert_eq!(RecoveryCode::SessionEnded.as_str(), "session_ended");
 }
 
 #[test]
