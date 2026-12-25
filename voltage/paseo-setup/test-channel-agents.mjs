@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { after, test } from "node:test";
+import { waitForDaemon } from "./test-daemon-helper.mjs";
 
 // Install Paseo and the matching @getpaseo/client under PASEO_TEST_PREFIX.
 // The section is bundled with its real React, Zod and plugin SDK; Paseo's
@@ -520,7 +521,7 @@ test("installed plugin reads and applies through the owner CLI without leaking r
     await closed;
     await rm(home, { recursive: true, force: true });
   });
-  await until(() => exec(paseocli, ["daemon", "status"], options).catch(() => null), Boolean, "the daemon");
+  await waitForDaemon(daemon, exec, paseocli, options);
   await exec(paseocli, ["daemon", "config", "set", "pluginsEnabled", "true"], options);
   await exec(paseocli, ["daemon", "reload"], options);
   await exec(paseocli, ["plugin", "install", pluginDir], options);
