@@ -60,29 +60,92 @@ export type NewWorkspaceHost = {
 const unexpected = "The Ghost Kitchen CLI returned an unexpected result. Check that it supports this plugin.";
 const step = 25_000;
 
-/** Fixed words for a refused channel create. Raw CLI and relay text never reaches the client. */
-export function channelRefusal(stderr: string): string {
-  if (stderr.includes("relay_membership_required"))
-    return "Ask the Ghost Kitchen operator to admit your owner public key, then check access again. Nothing was created.";
-  if (stderr.includes("channel_name_taken"))
-    return "An open channel with this name already exists in this Ghost Kitchen community. Choose another name, or make the channel private. Nothing was created.";
-  if (stderr.includes("channel_create_refused") && stderr.includes("policy:"))
-    return "The invited person's channel-add settings refused the invitation. Ask them to allow it, then retry.";
-  if (stderr.includes("channel_create_refused"))
-    return "The relay does not let your owner key create channels. Ask the Ghost Kitchen operator, or use an existing channel. Nothing was created.";
-  if (stderr.includes("channel_id_taken"))
-    return "This plan's channel ID belongs to a channel you do not own. Discard this new workspace and start again.";
-  if (stderr.includes("channel_differs"))
-    return "An earlier attempt already created this channel with other settings than these, and nothing more was written. Discard this new workspace to keep that channel as it is, or change it in Ghost Kitchen to match these settings, then retry.";
-  if (stderr.includes("owner's direct signing key"))
-    return "Creating a channel needs this host's owner identity, not a delegated key.";
-  if (stderr.includes("unrecognized subcommand") || stderr.includes("unexpected argument"))
-    return "This Ghost Kitchen Setup bundle's CLI cannot create channels. Install the matching bundle.";
-  return "Ghost Kitchen did not confirm the channel. Retry: it uses the same channel ID, so it never creates a second channel.";
+const channelMessages = {
+  membership_required: "Ask the Ghost Kitchen operator to admit your owner public key, then check access again. Nothing was created.",
+  name_taken: "An open channel with this name already exists in this Ghost Kitchen community. Choose another name, or make the channel private. Nothing was created.",
+  policy: "The invited person's channel-add settings refused the invitation. Ask them to allow it, then retry.",
+  not_allowed: "The relay does not let your owner key create channels. Ask the Ghost Kitchen operator, or use an existing channel. Nothing was created.",
+  id_taken: "This plan's channel ID belongs to a channel you do not own. Discard this new workspace and start again.",
+  differs: "An earlier attempt already created this channel with other settings than these, and nothing more was written. Discard this new workspace to keep that channel as it is, or change it in Ghost Kitchen to match these settings, then retry.",
+  owner_key_required: "Creating a channel needs this host's owner identity, not a delegated key.",
+  incompatible: "This Ghost Kitchen Setup bundle's CLI cannot create channels. Install the matching bundle.",
+  unconfirmed: "Ghost Kitchen did not confirm the channel. Retry: it uses the same channel ID, so it never creates a second channel.",
+};
+type ChannelReason = keyof typeof channelMessages;
+const refusalCode = z.enum(["name_taken", "membership_required", "owner_key_required", "not_allowed", "policy"]);
+const channelOutcome = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("refused"), code: refusalCode }).strict(),
+  z.object({ outcome: z.literal("id_taken") }).strict(),
+  z.object({ outcome: z.literal("differs") }).strict(),
+  z.object({ outcome: z.literal("unconfirmed") }).strict(),
+]);
+const cliError = z.object({
+  error: z.string(), message: z.string(), retryable: z.boolean().optional(), channel_create: z.unknown().optional(),
+});
+
+function finalError(stderr: string) {
+  const text = stderr.trimEnd();
+  try {
+    const record = cliError.safeParse(JSON.parse(text.slice(text.lastIndexOf("\n") + 1)));
+    return record.success ? record.data : undefined;
+  } catch { return undefined; }
 }
 
-/** Refusals that mean the create was not applied, so the channel's settings may change. */
-const notCreated = ["relay_membership_required", "channel_name_taken", "channel_create_refused", "owner's direct signing key", "unrecognized subcommand", "unexpected argument"];
+// Older CLIs put the operation marker first. Detail can contain arbitrary
+// channel names and relay text, including another operation's marker.
+function legacyChannelReason(message: string): ChannelReason {
+  const detail = message.replace(/^conflict: /u, "");
+  if (detail.startsWith("channel_differs: ")) return "differs";
+  if (detail.startsWith("channel_id_taken: ")) return "id_taken";
+  if (detail.startsWith("channel_name_taken: an open channel named ")) return "name_taken";
+  const prefix = "channel_create_refused: the relay refused to create the channel: ";
+  if (message.startsWith(prefix)) {
+    const body = message.slice(prefix.length);
+    if (/^(?:restricted: )?relay_membership_required(?: |$)/u.test(body)) return "membership_required";
+    return body.startsWith("policy:") ? "policy" : "not_allowed";
+  }
+  if (/^(?:auth error: )?Paseo pairing and setup require the owner's direct signing key\b/u.test(message)) return "owner_key_required";
+  if (/^(?:relay error 403: )?relay_membership_required$/u.test(message)) return "membership_required";
+  if (/^error: (?:unrecognized subcommand|unexpected argument) /u.test(message)) return "incompatible";
+  return "unconfirmed";
+}
+
+/** Fixed guidance for the read-only name check. */
+export function channelRefusal(stderr: string): string {
+  return channelMessages[legacyChannelReason(finalError(stderr)?.message ?? stderr)];
+}
+
+function createFailure({ code, stdout, stderr }: Result): ChannelReason {
+  if (!code || stdout.trim()) return "unconfirmed";
+  const record = finalError(stderr);
+  if (!record) {
+    return code === 2 && legacyChannelReason(stderr) === "incompatible" && /^Usage: buzz paseo(?: channel(?: create)?)? /mu.test(stderr)
+      ? "incompatible" : "unconfirmed";
+  }
+  let reason: ChannelReason;
+  if ("channel_create" in record) {
+    const result = channelOutcome.safeParse(record.channel_create);
+    if (!result.success || record.retryable !== false) return "unconfirmed";
+    reason = result.data.outcome === "refused" ? result.data.code : result.data.outcome;
+  } else {
+    if (record.retryable) return "unconfirmed";
+    reason = legacyChannelReason(record.message);
+    // Older CLIs can retry a POST after losing its reply. Even a name
+    // conflict can come from that second POST. Only local checks prove
+    // this invocation never sent the create.
+    if (reason !== "owner_key_required" && refusalCode.safeParse(reason).success) return "unconfirmed";
+  }
+  const matches = (exit: number, category: string) => code === exit && record.error === category;
+  switch (reason) {
+    case "name_taken": case "id_taken": case "differs":
+      return matches(5, "conflict") ? reason : "unconfirmed";
+    case "owner_key_required": return matches(3, "auth_error") ? reason : "unconfirmed";
+    case "membership_required": return matches(3, "auth_error") || matches(4, "error") ? reason : "unconfirmed";
+    case "not_allowed": case "policy": return matches(4, "error") ? reason : "unconfirmed";
+    case "incompatible": return matches(1, "user_error") ? reason : "unconfirmed";
+    case "unconfirmed": return reason;
+  }
+}
 
 const channelReport = z.object({
   channel_id: channelId,
@@ -260,7 +323,7 @@ export function registerNewWorkspace(server: PluginServerContext, host: NewWorks
         let taken;
         try { taken = z.object({ taken: z.boolean().nullable() }).parse(JSON.parse(stdout)).taken; }
         catch { throw new Error(unexpected); }
-        if (taken) return { refusal: channelRefusal("channel_name_taken").replace(" Nothing was created.", "") };
+        if (taken) return { refusal: channelMessages.name_taken.replace(" Nothing was created.", "") };
       }
       return { refusal: null };
     } finally {
@@ -454,6 +517,7 @@ export function registerNewWorkspace(server: PluginServerContext, host: NewWorks
           const description = plan.channel.description.trim();
           progress("channel", `creating #${canonicalChannelName(plan.channel.name)}…`);
           // From here until a refusal says otherwise, the create may land.
+          const wasSent = pending.channel_sent;
           pending.channel_sent = true;
           await save();
           const { code, stdout, stderr } = await host.run(
@@ -468,8 +532,14 @@ export function registerNewWorkspace(server: PluginServerContext, host: NewWorks
             step,
           );
           if (code !== 0) {
-            if (notCreated.some((marker) => stderr.includes(marker))) pending.channel_sent = false;
-            throw new Error(channelRefusal(stderr));
+            const reason = createFailure({ code, stdout, stderr });
+            // A refusal only describes this invocation. Never unlock an earlier
+            // send or claim it wrote nothing until the relay confirms its ID.
+            if (reason === "incompatible" || refusalCode.safeParse(reason).success) {
+              pending.channel_sent = wasSent;
+              if (wasSent) throw new Error(channelMessages.unconfirmed);
+            }
+            throw new Error(channelMessages[reason]);
           }
           let report;
           try { report = channelReport.parse(JSON.parse(stdout)); }

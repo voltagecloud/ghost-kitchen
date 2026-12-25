@@ -16,14 +16,15 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::channels::Channel;
-use crate::{client::BuzzClient, error::CliError};
+use crate::client::BuzzClient;
+use crate::error::{ChannelCreateFailure, ChannelRefusal, CliError};
 
 /// Channel metadata reads fail visibly above this many events.
 const READ_BOUND: u32 = 2_000;
 /// The relay's limit on a channel description, in characters.
 const MAX_DESCRIPTION_CHARS: usize = 1_000;
 
-/// Fixed refusal markers. Callers match these, never relay text.
+/// Preserve the message prefixes used by older Setup bundles.
 pub(super) const NAME_TAKEN: &str = "channel_name_taken";
 pub(super) const CREATE_REFUSED: &str = "channel_create_refused";
 pub(super) const ID_TAKEN: &str = "channel_id_taken";
@@ -85,7 +86,7 @@ pub(super) async fn dispatch(command: ChannelCmd, client: &BuzzClient) -> Result
     };
     let request = Request::new(&name, &visibility, description.as_deref())?;
     let report = match id {
-        Some(id) if !check => create(client, id, &request).await?,
+        Some(id) if !check => create(client, id, &request).await.map_err(create_error)?,
         _ => json!({
             "name": request.name,
             "visibility": request.visibility(),
@@ -199,14 +200,15 @@ pub(super) enum Submitted {
 pub(super) fn classify(result: Result<String, CliError>) -> Result<Submitted, CliError> {
     let (accepted, message) = match result {
         Ok(raw) => {
-            let reply: Value = serde_json::from_str(&raw)
-                .map_err(|e| CliError::Other(format!("relay response is not JSON: {e}")))?;
-            (
-                reply["accepted"].as_bool().unwrap_or(false),
-                reply["message"].as_str().unwrap_or_default().to_owned(),
-            )
+            let reply = buzz_core::RelayWriteAck::parse_strict(&raw).map_err(|e| {
+                CliError::Other(format!("invalid channel create acknowledgement: {e}"))
+            })?;
+            (reply.accepted, reply.message)
         }
-        Err(CliError::Relay { status, body }) if (400..500).contains(&status) => (false, body),
+        Err(CliError::Relay {
+            status: 400 | 401 | 403 | 409 | 422,
+            body,
+        }) => (false, body),
         Err(error) => return Err(error),
     };
     Ok(
@@ -215,7 +217,9 @@ pub(super) fn classify(result: Result<String, CliError>) -> Result<Submitted, Cl
             Submitted::IdTaken
         } else if accepted {
             Submitted::Created
-        } else if message.starts_with("invalid:") && message.contains("already exists") {
+        } else if message.starts_with("invalid: an open channel named ")
+            && message.ends_with(" already exists")
+        {
             Submitted::NameTaken
         } else if message.starts_with("rate-limited:") || message.starts_with("error:") {
             Submitted::Transient(message)
@@ -225,12 +229,45 @@ pub(super) fn classify(result: Result<String, CliError>) -> Result<Submitted, Cl
     )
 }
 
+// A readback error can look just like a preflight refusal. Never infer
+// whether the write happened from the error type or message at this boundary.
+fn create_error(error: CliError) -> CliError {
+    match error {
+        CliError::ChannelCreate { .. } => error,
+        _ => error.channel_create(ChannelCreateFailure::Unconfirmed),
+    }
+}
+
+fn preflight_error(error: CliError) -> CliError {
+    match &error {
+        CliError::Relay { status: 403, body } if body == "relay_membership_required" => error
+            .channel_create(ChannelCreateFailure::Refused(
+                ChannelRefusal::MembershipRequired,
+            )),
+        _ => error,
+    }
+}
+
+fn relay_refusal(message: &str) -> CliError {
+    let reason = match message {
+        "relay_membership_required" | "restricted: relay_membership_required" => {
+            ChannelRefusal::MembershipRequired
+        }
+        _ if message.starts_with("policy:") => ChannelRefusal::Policy,
+        _ => ChannelRefusal::NotAllowed,
+    };
+    CliError::Other(format!(
+        "{CREATE_REFUSED}: the relay refused to create the channel: {message}"
+    ))
+    .channel_create(ChannelCreateFailure::Refused(reason))
+}
+
 async fn create(client: &BuzzClient, id: Uuid, request: &Request) -> Result<Value, CliError> {
     // A lost reply may have created it already: create only when absent.
-    let created = if read(client, id).await?.is_some() {
+    let created = if read(client, id).await.map_err(preflight_error)?.is_some() {
         false
     } else {
-        if name_taken(client, request).await? == Some(true) {
+        if name_taken(client, request).await.map_err(preflight_error)? == Some(true) {
             return Err(name_refusal(&request.name));
         }
         let builder = buzz_sdk::build_create_channel(
@@ -247,15 +284,15 @@ async fn create(client: &BuzzClient, id: Uuid, request: &Request) -> Result<Valu
             false,
         )
         .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?;
-        match classify(client.submit_event(client.sign_event(builder)?).await)? {
+        match classify(
+            client
+                .submit_channel_create_once(client.sign_event(builder)?)
+                .await,
+        )? {
             Submitted::Created => true,
             Submitted::IdTaken => false,
             Submitted::NameTaken => return Err(name_refusal(&request.name)),
-            Submitted::Refused(message) => {
-                return Err(CliError::Other(format!(
-                    "{CREATE_REFUSED}: the relay refused to create the channel: {message}"
-                )))
-            }
+            Submitted::Refused(message) => return Err(relay_refusal(&message)),
             Submitted::Transient(message) => {
                 return Err(CliError::Other(format!(
                     "the relay did not create the channel now; retry with the same --id: {message}"
@@ -267,6 +304,7 @@ async fn create(client: &BuzzClient, id: Uuid, request: &Request) -> Result<Valu
         CliError::Conflict(format!(
             "{ID_TAKEN}: channel {id} exists and you are not its owner; choose a new --id"
         ))
+        .channel_create(ChannelCreateFailure::IdTaken)
     };
     let found = match read(client, id).await? {
         Some(found) => found,
@@ -288,7 +326,7 @@ async fn create(client: &BuzzClient, id: Uuid, request: &Request) -> Result<Valu
             "{DIFFERS}: channel {id} already exists as the {} channel {:?}, which differs from this request; retry with its settings or choose a new --id",
             if found.channel.private { "private" } else { "open" },
             found.channel.name
-        )));
+        )).channel_create(ChannelCreateFailure::Differs));
     }
     Ok(json!({
         "channel_id": id,
@@ -304,7 +342,7 @@ async fn create(client: &BuzzClient, id: Uuid, request: &Request) -> Result<Valu
 fn name_refusal(name: &str) -> CliError {
     CliError::Conflict(format!(
         "{NAME_TAKEN}: an open channel named {name:?} already exists; choose another name or make it private"
-    ))
+    )).channel_create(ChannelCreateFailure::Refused(ChannelRefusal::NameTaken))
 }
 
 /// Whether an existing channel's name, visibility or description differs

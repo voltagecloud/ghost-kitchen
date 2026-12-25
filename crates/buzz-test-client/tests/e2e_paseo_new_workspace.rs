@@ -101,6 +101,13 @@ async fn buzz(keys: &Keys, args: &[&str]) -> (i32, Value, String) {
     buzz_as(keys, None, args, "").await
 }
 
+fn assert_channel_failure(stderr: &str, outcome: Value) {
+    let record: Value = serde_json::from_str(stderr.lines().last().expect("CLI error record"))
+        .expect("final error is JSON");
+    assert_eq!(record["channel_create"], outcome, "{record}");
+    assert_eq!(record["retryable"], false);
+}
+
 /// Run a command that must succeed and return its JSON.
 async fn ok(keys: &Keys, args: &[&str]) -> Value {
     let (code, value, stderr) = buzz(keys, args).await;
@@ -356,6 +363,7 @@ async fn a_failure_after_the_channel_retries_with_the_same_channel() {
     let (code, value, stderr) = create_channel(&owner, &id, &name, "open").await;
     assert_eq!(code, 5, "{value} {stderr}");
     assert!(stderr.contains("channel_differs"), "{stderr}");
+    assert_channel_failure(&stderr, json!({"outcome":"differs"}));
     assert_eq!(member_channels_named(&owner, &name).await, vec![id.clone()]);
 
     // Step 2: the workspace, with the gateway added and confirmed.
@@ -466,6 +474,7 @@ async fn channel_names_follow_the_relay_rule_and_refusals_write_nothing() {
     let (code, value, stderr) = create_channel(&owner, &id, &upper, "open").await;
     assert_eq!(code, 5, "{value} {stderr}");
     assert!(stderr.contains("channel_name_taken"), "{stderr}");
+    assert_channel_failure(&stderr, json!({"outcome":"refused","code":"name_taken"}));
     assert!(member_channels_named(&owner, &upper).await.is_empty());
     assert_eq!(role(&owner, &id, &owner.public_key()).await, None);
 
@@ -509,6 +518,7 @@ async fn channel_names_follow_the_relay_rule_and_refusals_write_nothing() {
     let (code, value, stderr) = create_channel(&owner, &foreign, &foreign_name, "open").await;
     assert_ne!(code, 0, "{value}");
     assert!(stderr.contains("channel_id_taken"), "{stderr}");
+    assert_channel_failure(&stderr, json!({"outcome":"id_taken"}));
 
     // A delegated key cannot create the owner's channel.
     let agent = Keys::generate();
@@ -530,5 +540,9 @@ async fn channel_names_follow_the_relay_rule_and_refusals_write_nothing() {
     .await;
     assert_eq!(code, 3, "{value} {stderr}");
     assert!(stderr.contains("owner's direct signing key"), "{stderr}");
+    assert_channel_failure(
+        &stderr,
+        json!({"outcome":"refused","code":"owner_key_required"}),
+    );
     assert_eq!(role(&owner, &delegated, &agent.public_key()).await, None);
 }

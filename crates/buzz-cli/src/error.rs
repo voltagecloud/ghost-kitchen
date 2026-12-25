@@ -35,6 +35,28 @@ pub enum AddRefusal {
     InvalidManager,
 }
 
+/// Evidence for one direct channel create. Only a refusal rules out a write
+/// by this attempt. A prior attempt may still have created the channel.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "outcome", content = "code", rename_all = "snake_case")]
+pub enum ChannelCreateFailure {
+    Refused(ChannelRefusal),
+    IdTaken,
+    Differs,
+    Unconfirmed,
+}
+
+/// Fixed reasons for a definite channel refusal, independent of relay detail.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelRefusal {
+    NameTaken,
+    MembershipRequired,
+    OwnerKeyRequired,
+    Policy,
+    NotAllowed,
+}
+
 #[derive(Debug, Error)]
 pub enum CliError {
     /// Invalid argument or flag value — user error
@@ -86,12 +108,25 @@ pub enum CliError {
         source: Box<CliError>,
     },
 
+    #[error("{source}")]
+    ChannelCreate {
+        failure: ChannelCreateFailure,
+        source: Box<CliError>,
+    },
+
     /// Catch-all for unexpected failures
     #[error("{0}")]
     Other(String),
 }
 
 impl CliError {
+    pub(crate) fn channel_create(self, failure: ChannelCreateFailure) -> Self {
+        Self::ChannelCreate {
+            failure,
+            source: Box::new(self),
+        }
+    }
+
     pub(crate) fn before_agent_write(self, code: AddRefusal) -> Self {
         Self::AgentAdd {
             failure: AgentAddFailure::BeforeWrite(code),
@@ -157,7 +192,9 @@ pub fn is_retryable_error(e: &CliError) -> bool {
 /// 4=other, 5=write conflict (NIP-33 dominated head).
 pub fn exit_code(e: &CliError) -> i32 {
     match e {
-        CliError::AgentAdd { source, .. } => exit_code(source),
+        CliError::AgentAdd { source, .. } | CliError::ChannelCreate { source, .. } => {
+            exit_code(source)
+        }
         CliError::Usage(_) => 1,
         CliError::Relay { status, .. } => {
             if *status == 401 || *status == 403 {
@@ -184,6 +221,12 @@ pub fn print_error(e: &CliError) {
 
 pub(crate) fn error_json(e: &CliError) -> serde_json::Value {
     let category = match e {
+        CliError::ChannelCreate { failure, source } => {
+            let mut record = error_json(source);
+            record["channel_create"] = serde_json::json!(failure);
+            record["retryable"] = false.into();
+            return record;
+        }
         CliError::AgentAdd { failure, source } => {
             let mut record = error_json(source);
             record["agent_add"] = serde_json::json!(failure);

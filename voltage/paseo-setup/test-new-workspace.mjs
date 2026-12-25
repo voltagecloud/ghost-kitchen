@@ -98,13 +98,16 @@ function fakeRelay() {
       const failure = relay.fail.channel;
       delete relay.fail.channel;
       if (failure === "timeout") throw new Error("Ghost Kitchen timed out. Check your daemon before retrying.");
+      if (relay.fail.createResult) return relay.fail.createResult;
       const existing = relay.channels.get(id);
       if (!existing) {
         if (relay.takenNames.has(value("name").toLowerCase()))
-          return { code: 5, stdout: "", stderr: '{"error":"conflict","message":"conflict: channel_name_taken: an open channel named \\"x\\" already exists SECRET_RELAY_TEXT"}' };
-        if (failure) return { code: 1, stdout: "", stderr: failure };
+          return createError(5, "conflict", 'conflict: channel_name_taken: an open channel named "x" already exists SECRET_RELAY_TEXT',
+            { outcome: "refused", code: "name_taken" });
+        if (failure && failure !== "truncated") return { code: 1, stdout: "", stderr: failure };
         relay.channels.set(id, { name: value("name"), visibility: value("visibility") });
         // The create landed, but its reply was lost.
+        if (failure === "truncated") return createError(2, "network_error", "response body lost", { outcome: "unconfirmed" });
         if (relay.fail.landed) { delete relay.fail.landed; throw new Error("Ghost Kitchen timed out. Check your daemon before retrying."); }
       }
       const channel = relay.channels.get(id);
@@ -336,6 +339,126 @@ test("a create whose reply was lost is retried with the same channel ID and conf
   assert.deepEqual(relay.creates, [pending.channel_id, pending.channel_id]);
   assert.equal(relay.channels.size, 1);
   assert.match(p.state.job.message, /confirmed the private channel #Payments that an earlier attempt created, which you own/);
+});
+
+const createError = (code, error, message, channel_create) => ({
+  code, stdout: "", stderr: JSON.stringify({ error, message, retryable: false, channel_create }),
+});
+
+test("channel create keeps a lost reply locked after a refused retry and restart", async () => {
+  const relay = fakeRelay();
+  const directory = join(root, "lost-then-refused");
+  const first = plugin(relay, directory);
+  relay.fail.landed = true;
+  await first.rpc("apply", { plan: newPlan() });
+  await first.settle();
+  const { pending } = await first.rpc("read");
+  assert.equal(pending.channel_sent, true);
+  assert.equal(relay.channels.size, 1);
+
+  const retry = plugin(relay, directory);
+  relay.fail.createResult = createError(3, "auth_error", "relay error 403: relay_membership_required",
+    { outcome: "refused", code: "membership_required" });
+  await retry.rpc("apply", { plan: pending.plan });
+  await retry.settle();
+  const restarted = plugin(relay, directory);
+  const saved = (await restarted.rpc("read")).pending;
+  assert.equal(saved.channel_sent, true);
+  assert.equal(saved.channel_id, pending.channel_id);
+  assert.equal(rules.channelEditable(saved), false);
+  assert.doesNotMatch(retry.state.job.message, /Nothing was created/);
+  const changed = { ...saved.plan, channel: { ...saved.plan.channel, visibility: "open" } };
+  await assert.rejects(restarted.rpc("apply", { plan: changed }), /cannot change now/);
+  assert.deepEqual(relay.creates, [pending.channel_id, pending.channel_id]);
+  delete relay.fail.createResult;
+  await restarted.rpc("apply", { plan: saved.plan });
+  await restarted.settle();
+  assert.equal(restarted.state.job.phase, "done");
+  assert.deepEqual(relay.creates, Array(3).fill(pending.channel_id));
+  assert.equal(relay.channels.size, 1);
+});
+
+test("channel create keeps a truncated POST locked until an explicit retry after restart", async () => {
+  const relay = fakeRelay();
+  const directory = join(root, "truncated-post");
+  const first = plugin(relay, directory);
+  relay.fail.channel = "truncated";
+  await first.rpc("apply", { plan: newPlan() });
+  await first.settle();
+  assert.match(first.state.job.message, /did not confirm the channel/);
+  const [id] = relay.creates;
+  assert.ok(relay.channels.has(id));
+  const restarted = plugin(relay, directory);
+  const { pending } = await restarted.rpc("read");
+  assert.equal(pending.channel_sent, true);
+  assert.equal(pending.channel_id, id);
+  assert.equal(rules.channelEditable(pending), false);
+  const changed = { ...pending.plan, channel: { ...pending.plan.channel, name: "Renamed" } };
+  await assert.rejects(restarted.rpc("apply", { plan: changed }), /cannot change now/);
+  assert.deepEqual(relay.creates, [id], "restart and refused edits send nothing");
+  await restarted.rpc("apply", { plan: pending.plan });
+  await restarted.settle();
+  assert.equal(restarted.state.job.phase, "done");
+  assert.deepEqual(relay.creates, [id, id]);
+  assert.equal(relay.channels.size, 1);
+});
+
+const misleading = 'conflict: channel_differs: channel already exists as the open channel "channel_name_taken", SECRET_RELAY_TEXT';
+const marker = 'conflict: channel_name_taken: an open channel named "SECRET_RELAY_TEXT" already exists';
+const taken = { outcome: "refused", code: "name_taken" };
+for (const [name, result, guidance] of [
+  ["different", createError(5, "conflict", misleading, { outcome: "differs" }), /already created this channel/],
+  ["legacy-different", createError(5, "conflict", misleading), /already created this channel/],
+  ["readback", createError(3, "auth_error", "relay error 403: relay_membership_required", { outcome: "unconfirmed" })],
+  ["legacy-name", createError(5, "conflict", marker)],
+  ["legacy-refusal", createError(4, "error", "channel_create_refused: the relay refused to create the channel: restricted: relay_membership_required")],
+  ["legacy-readback", createError(3, "auth_error", "relay error 403: relay_membership_required")],
+  ["unknown", createError(5, "conflict", marker, { outcome: "refused", code: "future_code" })],
+  ["malformed", createError(5, "conflict", marker, null)],
+  ["conflicting", createError(5, "conflict", marker, { ...taken, extra: true })],
+  ["wrong-exit", createError(4, "conflict", marker, taken)],
+  ["wrong-category", createError(5, "error", marker, taken)],
+  ["signal", createError(null, "conflict", marker, taken)],
+  ["partial", { ...createError(5, "conflict", marker, taken), stdout: "{" }],
+  ["progress", { code: 5, stdout: "", stderr: marker + "\n{broken" }],
+  ["legacy-detail", createError(4, "error", "readback failed: " + marker)],
+]) {
+  test("channel create keeps uncertain settings locked: " + name, async () => {
+    const relay = fakeRelay();
+    const directory = join(root, "locked-" + name);
+    const p = plugin(relay, directory);
+    relay.fail.createResult = result;
+    await p.rpc("apply", { plan: newPlan() });
+    await p.settle();
+    const { pending } = await plugin(relay, directory).rpc("read");
+    assert.equal(pending.channel_sent, true);
+    assert.equal(rules.channelEditable(pending), false);
+    assert.deepEqual(relay.creates, [pending.channel_id]);
+    assert.match(p.state.job.message, guidance ?? /did not confirm the channel/);
+    assert.doesNotMatch(p.state.job.message, /SECRET_RELAY_TEXT|Nothing was created/);
+  });
+}
+
+test("channel create permits edits after the first definite refusal despite misleading detail", async () => {
+  const relay = fakeRelay();
+  const directory = join(root, "initial-refusal");
+  const p = plugin(relay, directory);
+  const result = createError(5, "conflict", "conflict: channel_differs: SECRET_RELAY_TEXT", taken);
+  relay.fail.createResult = { ...result, stderr: "relay_membership_required\n" + result.stderr };
+  await p.rpc("apply", { plan: newPlan() });
+  await p.settle();
+  assert.match(p.state.job.message, /An open channel with this name already exists/);
+  assert.doesNotMatch(p.state.job.message, /SECRET_RELAY_TEXT/);
+  const next = plugin(relay, directory);
+  const { pending } = await next.rpc("read");
+  assert.equal(rules.channelEditable(pending), true);
+  assert.deepEqual(relay.creates, [pending.channel_id]);
+  delete relay.fail.createResult;
+  const channel = { ...pending.plan.channel, name: "Renamed" };
+  await next.rpc("apply", { plan: { ...pending.plan, channel } });
+  await next.settle();
+  assert.equal(next.state.job.phase, "done");
+  assert.deepEqual(relay.creates, [pending.channel_id, pending.channel_id]);
 });
 
 test("a taken open name is refused before writing, and an edited name retries with the same channel ID", async () => {
