@@ -745,7 +745,7 @@ It is phase 1 of [Ghost Kitchen shared channels in Paseo](../../paseo-shared-cha
 | **Ghost Kitchen mentions** screen | The standard view combines mentions from the inbox CLI with threads where an agent of yours, the daemon owner, waits on a decision by a fresh progress summary (24 hours). Another owner's agent waits on that owner, not on you. Those threads show under **Needs your attention** as `Sam's agent Scout is waiting on a decision`, with **Needs you** and **Open thread**, which opens the thread in the native thread view. They leave once the agents report another state. A mention of such a thread is one card with both lines. Progress summaries come only from public owners, so a private workspace's agents add no card; Paseo's own session attention still shows them |
 | **Mention a channel member** composer item | In a `buzz-threads` session with a recorded channel: a searchable member list. On 0.21+, matching pills appear above the agent composer as you type. See [Mention suggestions](#mention-suggestions) |
 
-The plugin has no channel list screen or work board. A thread is a session in its workspace, opened from Ghost Kitchen mentions or the workspace row. OrderUp owns the work-status board.
+The plugin also provides a top-level **Board** (`buzz-board`) catch-up screen grouping authorized channel threads into `Needs you`, `Ready to check`, `In progress`, and `Done today` with viewer-scoped `✓ Checked` state in `$PASEO_HOME/buzz-catchup-state.json`. A thread opens as a session in its workspace from Board, Ghost Kitchen mentions, or the workspace row. OrderUp continues to own engineering deep-dives (Builder, Health, Evals, Providers).
 
 ### Share an assistant chat
 

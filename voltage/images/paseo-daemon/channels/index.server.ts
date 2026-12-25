@@ -28,8 +28,9 @@ import { lificAccess, lificDraft, lificFixture, lificIntake } from "./shared/con
 import { createLificIntake, intakeConfig } from "./server/lific-intake.mjs";
 import { createDelegatedWatch } from "./server/delegated-watch.mjs";
 import { createSwarmWatch } from "./server/swarm-watch.mjs";
-import { chatShare, chatShareState } from "./shared/contracts";
+import { chatShare, chatShareState, catchupCheck, catchupState, catchupUncheck } from "./shared/contracts";
 import { createSharedChats, parsePeople } from "./server/shared-chats.mjs";
+import { createCatchupStore } from "./server/catchup.mjs";
 
 const log = (message = "") => console.error(`buzz-channels: ${message}`);
 
@@ -133,6 +134,10 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true as const };
   });
   server.handle(inboxAssist, (input) => actions.assist(input));
+  const catchup = createCatchupStore({ owner, currentActivity: () => feed.current() });
+  server.handle(catchupState, () => catchup.state());
+  server.handle(catchupCheck, (input) => catchup.check(input));
+  server.handle(catchupUncheck, (input) => catchup.uncheck(input));
   server.handle(activity, (_input, context) => {
     chats.attach(context.paseo);
     watch.attach(context.paseo);

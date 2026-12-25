@@ -41,6 +41,8 @@ export const threadSummary = z.object({
   /** Whether the thread-mode bridge can load the thread: a kind 9 chat thread. */
   openable: z.boolean(),
   lastAt: z.number().int(),
+  /** Stable revision across all event IDs observed at `lastAt` before `recentReplies` truncation. */
+  lastAtRevision: z.string().max(64).nullable().optional(),
   /** When the root was posted, or null when it is older than the window. */
   startedAt: z.number().int().nullable().optional(),
   /** When the newest reply was posted, or null when no reply is in the window. */
@@ -475,5 +477,53 @@ export const preview = defineRpc({
   output: z.object({
     author: uuid, caption: z.string(), question: z.string(), answered: z.boolean(),
     expires: z.number(), kind: z.enum(["pair", "report"]), content: z.array(z.string()).min(1).max(2),
+  }),
+});
+
+export const catchupStateSnapshot = z.object({
+  checked: z.record(z.string().max(180), z.number().int().nonnegative()),
+  watermarks: z.record(z.string().max(180), z.string().max(160)).default({}),
+  updatedAt: z.number().int().nonnegative(),
+  orderUp: z.object({
+    reachable: z.boolean(),
+    webUrl: z.string().nullable(),
+    summary: z.object({
+      needsYouCount: z.number().int().nonnegative(),
+      hostAlias: z.string().nullable(),
+      fleetEnabled: z.boolean(),
+    }).nullable(),
+  }).nullable(),
+});
+export type CatchupStateSnapshot = z.infer<typeof catchupStateSnapshot>;
+
+export const catchupState = defineRpc({
+  name: "channels.catchup.state",
+  input: z.object({}),
+  output: catchupStateSnapshot,
+});
+
+export const catchupCheck = defineRpc({
+  name: "channels.catchup.check",
+  input: z.object({
+    channel: uuid,
+    root: hexKey,
+    checkedAtMs: z.number().int().nonnegative().optional(),
+    watermarkId: z.string().max(160).nullable().optional(),
+  }),
+  output: z.object({
+    key: z.string(),
+    checkedAtMs: z.number().int().nonnegative(),
+    watermarkId: z.string().max(160).nullable(),
+  }),
+});
+
+export const catchupUncheck = defineRpc({
+  name: "channels.catchup.uncheck",
+  input: z.object({
+    channel: uuid,
+    root: hexKey,
+  }),
+  output: z.object({
+    key: z.string(),
   }),
 });
