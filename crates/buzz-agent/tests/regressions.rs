@@ -5,6 +5,8 @@
 //!   - cancellation leaves history valid for the next prompt
 //!   - empty-content assistant turn doesn't poison OpenAI history
 
+pub mod binaries;
+
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -119,7 +121,7 @@ async fn mcp_init_timeout_kills_child() {
     let llm = spawn_capturing_llm(vec![]).await;
     let mut h = Harness::spawn(&llm.url).await;
 
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     h.send(
         "initialize",
         json!({"protocolVersion":1,"clientCapabilities":{}}),
@@ -166,7 +168,7 @@ async fn tool_metadata_caps_enforced() {
     let llm = spawn_capturing_llm(vec![openai_text("done")]).await;
     let mut h = Harness::spawn(&llm.url).await;
 
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     h.send(
         "initialize",
         json!({"protocolVersion":1,"clientCapabilities":{}}),
@@ -240,7 +242,7 @@ async fn mcp_server_count_cap() {
     .await;
     let _ = h.recv().await;
 
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     let servers: Vec<Value> = (0..17)
         .map(|i| {
             json!({
@@ -420,7 +422,7 @@ async fn per_turn_tool_call_cap_enforced() {
     let llm = spawn_capturing_llm(vec![openai_n_tool_calls(100), openai_text("done")]).await;
     let mut h = Harness::spawn(&llm.url).await;
 
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     h.send(
         "initialize",
         json!({"protocolVersion":1,"clientCapabilities":{}}),
@@ -489,7 +491,7 @@ async fn description_clamping_enforced() {
     let llm = spawn_capturing_llm(vec![openai_text("done")]).await;
     let mut h = Harness::spawn(&llm.url).await;
 
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     h.send(
         "initialize",
         json!({"protocolVersion":1,"clientCapabilities":{}}),
@@ -551,7 +553,7 @@ async fn description_clamping_enforced() {
 /// Helper: spawn a session with a fake MCP server exposing one regular tool
 /// plus an optional `_Stop` hook controlled by env vars.
 async fn init_session_with_fake_mcp(h: &mut Harness, extra_mcp_env: &[(&str, &str)]) -> String {
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     let env: Vec<Value> = extra_mcp_env
         .iter()
         .map(|(k, v)| json!({ "name": k, "value": v }))
@@ -1380,7 +1382,7 @@ async fn hook_stop_timeout_failopen() {
 async fn cancel_kills_inflight_tool_via_mcp_notification() {
     // buzz-dev-mcp is a separate crate; locate its binary relative to
     // the buzz-agent test binary (they share the same target dir).
-    let self_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_buzz-agent"));
+    let self_bin = binaries::agent();
     let dev_mcp_bin = self_bin.parent().unwrap().join("buzz-dev-mcp");
     let dev_mcp_is_executable = std::fs::metadata(&dev_mcp_bin)
         .map(|metadata| {
@@ -1534,7 +1536,7 @@ async fn cancel_sends_notifications_cancelled_to_any_mcp_server() {
     let call_received_marker = format!("{cancel_log}.call_received");
     let _ = std::fs::remove_file(&call_received_marker);
 
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
 
     // LLM returns a tool call; fake_mcp will delay 999s (never responds).
     let llm = spawn_capturing_llm(vec![
@@ -2067,7 +2069,7 @@ async fn reply_guard_combines_with_stop_hook_objection() {
 /// field would have rejected the documented `1`.
 #[test]
 fn reply_guard_rejects_unparseable_toggle() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buzz-agent"))
+    let out = std::process::Command::new(binaries::agent())
         .env("BUZZ_AGENT_PROVIDER", "openai")
         .env("OPENAI_COMPAT_API_KEY", "test")
         .env("OPENAI_COMPAT_MODEL", "fake-model")
@@ -2089,7 +2091,7 @@ fn reply_guard_rejects_unparseable_toggle() {
 
 #[test]
 fn max_token_recoveries_rejects_unparseable_value() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buzz-agent"))
+    let out = std::process::Command::new(binaries::agent())
         .env("BUZZ_AGENT_PROVIDER", "openai")
         .env("OPENAI_COMPAT_API_KEY", "test")
         .env("OPENAI_COMPAT_MODEL", "fake-model")
@@ -3348,7 +3350,7 @@ async fn handoff_cap_binds_within_a_single_turn() {
     //         turn 2 round 1 preflight     → 950 >= 900 AND attempts=1 >= max=1
     //                                         → WARN, skip (cap exhausted for this turn)
     //  req 4: turn 2 round 1 complete()    → end_turn (steer text folded into messages)
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     // Build a tool-call response that also carries usage so the gate re-arms
     // on round 1's preflight (without usage, last_request_input_tokens is None
     // after the handoff clears it, and the byte-fallback won't fire on tiny history).
@@ -3524,7 +3526,7 @@ async fn failed_summarize_burns_handoff_attempt_budget() {
     //  req 3: turn 2 round 0 complete()   → tool_call + usage=950 (re-arms gate)
     //  req 4: turn 2 round 1 preflight    → cap reached: WARN (attempts=1 >= max=1)
     //  req 5: turn 2 round 1 complete()   → end_turn
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     let bad_summary_response = json!({ "error": "upstream unavailable" }); // no `choices`
     let tool_call_with_usage = {
         let mut v = openai_tool_call("tc-2", "test_tool", json!({}));

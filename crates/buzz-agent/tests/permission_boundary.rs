@@ -16,6 +16,8 @@
 //! The subprocess `Harness`, capturing LLM, and `approve_permission` helper are
 //! shared with the other integration suites via `mod common`.
 
+pub mod binaries;
+
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -169,7 +171,7 @@ async fn init(
     cwd: &str,
     mcp_env: &[(&str, &str)],
 ) -> String {
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     let env: Vec<Value> = mcp_env
         .iter()
         .map(|(k, v)| json!({ "name": k, "value": v }))

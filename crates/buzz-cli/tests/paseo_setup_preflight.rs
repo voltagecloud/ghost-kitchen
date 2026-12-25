@@ -1,6 +1,9 @@
 //! The actual executable must reject malformed structured input locally.
 //! Valid-shaped semantic input is covered at the command's consumed prepare()
 //! boundary using the synthetic manager transport; production still requires WSS.
+
+pub mod binaries;
+
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -22,7 +25,7 @@ async fn malformed_structured_setup_never_contacts_the_manager() {
         })
     };
     for input in [r#"{"codex_login":1}"#, "malformed-json"] {
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_buzz"))
+        let mut child = tokio::process::Command::new(binaries::buzz())
             .env_clear()
             .env("BUZZ_PRIVATE_KEY", owner.secret_key().to_secret_hex())
             .env("BUZZ_RELAY_URL", format!("https://{address}"))

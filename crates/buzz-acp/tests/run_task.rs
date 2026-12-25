@@ -1,5 +1,8 @@
 //! Exercise the shipped entrypoint, not a second task runner in test code.
 #![cfg(unix)]
+
+mod binaries;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -22,7 +25,7 @@ impl Fixture {
         Self { dir }
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz-acp"));
+        let mut command = Command::new(binaries::acp());
         for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("BUZZ_")) {
             command.env_remove(key);
         }

@@ -1,4 +1,7 @@
 //! The actual command must warn on stderr without changing its JSON output.
+
+pub mod binaries;
+
 use axum::{extract::State, routing::post, Json, Router};
 use buzz_sdk::gateway::Delegation;
 use nostr::{Event, Keys, Timestamp};
@@ -45,7 +48,7 @@ async fn gateway_list_reports_disabled_head_pressure_on_stderr() {
             .collect();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_buzz"))
+            tokio::process::Command::new(binaries::buzz())
                 .args(["gateway", "list"])
                 .env("HOME", home.path())
                 .env("BUZZ_RELAY_URL", &relay)

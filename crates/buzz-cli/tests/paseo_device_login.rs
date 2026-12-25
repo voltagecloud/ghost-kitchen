@@ -1,4 +1,7 @@
 //! Real CLI boundary with a synthetic helper; no provider or relay traffic.
+
+pub mod binaries;
+
 #[cfg(unix)]
 #[test]
 fn approved_websocket_target_reaches_isolated_helper_after_cli_normalization() {
@@ -11,7 +14,7 @@ fn approved_websocket_target_reaches_isolated_helper_after_cli_normalization() {
 printf '%s' '{"auth_mode":"chatgpt","tokens":{"id_token":"SYNTHETIC_ID","access_token":"SYNTHETIC_ACCESS","refresh_token":"SYNTHETIC_REFRESH","account_id":"SYNTHETIC_ACCOUNT"}}' > "$CODEX_HOME/auth.json"
 "#).unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_buzz"))
+    let output = std::process::Command::new(binaries::buzz())
         .env_clear()
         .env("BUZZ_PRIVATE_KEY", "01".repeat(32))
         .env("BUZZ_RELAY_URL", "wss://relay.example.invalid")
@@ -47,7 +50,7 @@ fn structured_via_paths_wait_for_manager_preflight() {
     )
     .unwrap();
     for inline in [false, true] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz"));
+        let mut command = Command::new(binaries::buzz());
         command
             .env_clear()
             .env("BUZZ_PRIVATE_KEY", "01".repeat(32))

@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+pub mod binaries;
+
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 use serde_json::{json, Value};
@@ -33,7 +35,7 @@ exit {gh_exit}
     .expect("write gh fixture");
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).expect("fixture is executable");
 
-    Command::new(env!("CARGO_BIN_EXE_buzz"))
+    Command::new(binaries::buzz())
         .env(
             "PATH",
             format!("{}:{SYSTEM_PATH}", fixture.path().display()),
@@ -368,7 +370,7 @@ fn direct_signals_and_sandbox_group_kill_stop_gh() {
         )
         .expect("write stalled gh fixture");
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz"))
+        let mut command = Command::new(binaries::buzz())
             .current_dir(fixture.path())
             .env(
                 "PATH",

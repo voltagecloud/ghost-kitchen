@@ -1,4 +1,6 @@
 //! Native replay must remain consistent with the real ACP loop's recovery limits.
+
+pub mod binaries;
 mod common;
 
 use common::{spawn_capturing_llm, Harness};
@@ -16,7 +18,7 @@ async fn session(h: &mut Harness) -> String {
         .send(
             "session/new",
             json!({"cwd":"/tmp","mcpServers":[{
-                "name":"probe", "command":env!("CARGO_BIN_EXE_fake-mcp"), "args":[], "env":[]
+                "name":"probe", "command":binaries::fake_mcp(), "args":[], "env":[]
             }]}),
         )
         .await;

@@ -13,7 +13,8 @@ use nostr::{Keys, ToBech32};
 /// `env_vars` are added on top of the inherited environment.
 /// `NOSTR_PRIVATE_KEY` is always cleared first to prevent test pollution.
 fn run_helper(input: &str, env_vars: &[(&str, &str)]) -> std::process::Output {
-    let bin = env!("CARGO_BIN_EXE_git-credential-nostr");
+    let bin = std::env::var_os("NEXTEST_BIN_EXE_git_credential_nostr")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_git-credential-nostr").into());
     let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())

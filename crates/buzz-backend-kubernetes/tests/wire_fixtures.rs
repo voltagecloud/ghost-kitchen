@@ -21,7 +21,9 @@ fn run(request: &str) -> (String, i32) {
 }
 
 fn run_with_args(request: &str, args: &[&str]) -> (String, i32) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_buzz-backend-kubernetes"))
+    let bin = std::env::var_os("NEXTEST_BIN_EXE_buzz_backend_kubernetes")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_buzz-backend-kubernetes").into());
+    let mut child = Command::new(bin)
         .args(args)
         // A kubeconfig that does not exist, so a fixture that accidentally
         // reaches the cluster fails loudly here instead of depending on

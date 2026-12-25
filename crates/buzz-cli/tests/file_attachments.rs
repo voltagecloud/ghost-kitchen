@@ -1,4 +1,7 @@
 //! Exercise the built CLI against an HTTP boundary, including byte-exact downloads.
+
+pub mod binaries;
+
 use axum::{
     body::Bytes,
     extract::State,
@@ -56,7 +59,7 @@ async fn query(State(relay): State<Relay>, Json(filters): Json<Value>) -> Json<V
 async fn invoke(relay: &str, keys: &Keys, args: &[&str]) -> std::process::Output {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_buzz"))
+        tokio::process::Command::new(binaries::buzz())
             .kill_on_drop(true)
             .args(args)
             .env("BUZZ_RELAY_URL", relay)

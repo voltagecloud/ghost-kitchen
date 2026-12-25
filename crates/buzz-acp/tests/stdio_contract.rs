@@ -1,8 +1,10 @@
+mod binaries;
+
 use std::process::Command;
 
 #[test]
 fn startup_and_failure_diagnostics_never_enter_acp_stdout() {
-    let output = Command::new(env!("CARGO_BIN_EXE_buzz-acp"))
+    let output = Command::new(binaries::acp())
         .env("BUZZ_RELAY_URL", "ws://127.0.0.1:1")
         .env(
             "BUZZ_PRIVATE_KEY",

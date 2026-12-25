@@ -1,5 +1,8 @@
 //! The executable routes knowledge operations through the enrolled provider.
 #![cfg(unix)]
+
+pub mod binaries;
+
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
@@ -9,7 +12,7 @@ fn knowledge_uses_provider_without_relay_credentials_and_preserves_arguments() {
     let provider = directory.path().join("via");
     std::fs::write(&provider, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_buzz"))
+    let output = Command::new(binaries::buzz())
         .env_clear()
         .env("PATH", directory.path())
         .args([
@@ -33,7 +36,7 @@ fn knowledge_uses_provider_without_relay_credentials_and_preserves_arguments() {
         "silverbullet\npilot\nread\n--space\nteam\n--page\nNotes/$(literal).md\n"
     );
     std::fs::write(&provider, "#!/bin/sh\nexit 1\n").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_buzz"))
+    let output = Command::new(binaries::buzz())
         .env_clear()
         .env("PATH", directory.path())
         .args(["knowledge", "list", "--space", "team"])

@@ -2,6 +2,8 @@
 //!
 //! Uses the same subprocess + capturing-LLM pattern as `regressions.rs`.
 
+pub mod binaries;
+
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -90,7 +92,7 @@ struct Harness {
 
 impl Harness {
     async fn spawn_with_env(base_url: &str, extra: &[(&str, &str)]) -> Self {
-        let bin = env!("CARGO_BIN_EXE_buzz-agent");
+        let bin = binaries::agent();
         let mut cmd = tokio::process::Command::new(bin);
         cmd.env("BUZZ_AGENT_PROVIDER", "openai")
             .env("OPENAI_COMPAT_API_KEY", "test")
