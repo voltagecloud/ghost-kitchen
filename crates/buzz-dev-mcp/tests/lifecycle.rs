@@ -1,4 +1,7 @@
 //! Exercise both MCP lifecycles against the shipped stdio server, without an LLM.
+
+mod binaries;
+
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
@@ -22,7 +25,7 @@ impl Server {
     fn start_with(meta: Option<Value>, configure: impl FnOnce(&mut Command)) -> Self {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("fixture.txt"), "sunflower\n").unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz-dev-mcp"));
+        let mut command = Command::new(binaries::dev_mcp());
         configure(&mut command);
         let mut child = command
             .current_dir(work.path())
@@ -203,7 +206,7 @@ async fn isolated_mcp_names_refuse_local_startup_when_the_bridge_is_absent() {
     std::fs::write(&request, format!("{initialize}\n")).unwrap();
     for name in ["buzz-dev-mcp", "buzz-mcp"] {
         let link = dir.path().join(name);
-        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_buzz-dev-mcp"), &link).unwrap();
+        std::os::unix::fs::symlink(binaries::dev_mcp(), &link).unwrap();
         let mut command = Command::new(link);
         command
             .current_dir(dir.path())
@@ -296,7 +299,7 @@ async fn malformed_env_file_stops_startup_without_quoting_it() {
     let dir = tempfile::tempdir().unwrap();
     let env_file = dir.path().join("env.json");
     std::fs::write(&env_file, "synthetic-secret-content").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_buzz-dev-mcp"))
+    let output = Command::new(binaries::dev_mcp())
         .env("BUZZ_ACP_MCP_ENV_FILE", &env_file)
         .stdin(Stdio::null())
         .output();

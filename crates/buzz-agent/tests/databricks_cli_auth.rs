@@ -2,6 +2,8 @@
 //! No ACP, browser, external network, or user cache. Every child has a fresh root.
 #![cfg(unix)]
 
+pub mod binaries;
+
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -18,7 +20,7 @@ async fn cli_signin_aliases_reuse_legacy_cache_without_runtime_configuration() {
         std::fs::write(&cache, &content).unwrap();
         let output = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_buzz-agent"))
+            tokio::process::Command::new(binaries::agent())
                 .args(["auth", provider])
                 .env_clear()
                 .env("BUZZ_AGENT_CONFIG_DIR", root.path())

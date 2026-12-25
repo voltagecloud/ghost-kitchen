@@ -2,6 +2,8 @@
 //! `buzz-agent-checkpoint` on PATH, on shutdown and startup failure paths.
 #![cfg(unix)]
 
+mod binaries;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -210,7 +212,7 @@ async fn stop_with_relay(path: Stop, fail: bool, mode: Offline) -> Stopped {
     search_path.push(std::env::var_os("PATH").unwrap_or_default());
     let log = std::fs::File::create(dir.join("harness.log")).unwrap();
     let keys = nostr::Keys::generate();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_buzz-acp"))
+    let mut child = tokio::process::Command::new(binaries::acp())
         .env_clear()
         .env("PATH", search_path)
         .env("PROBE_DIR", dir)

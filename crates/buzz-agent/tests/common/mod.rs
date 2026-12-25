@@ -123,7 +123,7 @@ impl Harness {
         extra: &[(&str, &str)],
         stderr_gate: Option<oneshot::Receiver<()>>,
     ) -> Self {
-        let bin = env!("CARGO_BIN_EXE_buzz-agent");
+        let bin = crate::binaries::agent();
         let mut cmd = tokio::process::Command::new(bin);
         cmd.env("BUZZ_AGENT_PROVIDER", "openai")
             .env("OPENAI_COMPAT_API_KEY", "test")

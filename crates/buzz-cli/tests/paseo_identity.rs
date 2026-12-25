@@ -1,7 +1,9 @@
 //! `buzz paseo identity` derives the owner public key locally, without a relay.
 
+pub mod binaries;
+
 fn identity_with(key: &str, auth_tag: Option<&str>) -> std::process::Output {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_buzz"));
+    let mut command = std::process::Command::new(binaries::buzz());
     command
         .args(["paseo", "identity"])
         // Nothing listens here: the command must not need the relay.

@@ -1,6 +1,9 @@
 //! Both commands use a synthetic home, throwaway signer and unused loopback
 //! endpoint. No prompt, live relay or daemon is involved.
 #![cfg(unix)]
+
+pub mod binaries;
+
 use std::{
     fs::OpenOptions,
     process::{Command, Stdio},
@@ -11,7 +14,7 @@ use std::{
 fn worker_and_thread_share_the_last_slot_across_processes_and_restarts() {
     let home = tempfile::tempdir().unwrap();
     // Default capacity is high (uncapped for practical workloads) without creating slot files eagerly.
-    let default_report = Command::new(env!("CARGO_BIN_EXE_buzz"))
+    let default_report = Command::new(binaries::buzz())
         .env_clear()
         .env("HOME", home.path())
         .env("TOKIO_WORKER_THREADS", "1")
@@ -24,7 +27,7 @@ fn worker_and_thread_share_the_last_slot_across_processes_and_restarts() {
     assert_eq!(default_cap["free"], default_cap["limit"]);
 
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_buzz"));
+        let mut cmd = Command::new(binaries::buzz());
         cmd.env_clear()
             .env("HOME", home.path())
             .env("TOKIO_WORKER_THREADS", "1")

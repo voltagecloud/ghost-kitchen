@@ -11,6 +11,8 @@
 //! protocol, and verifies the prompt completes with `stopReason=end_turn`
 //! — which can only happen if the second (Responses) request succeeded.
 
+pub mod binaries;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Stdio;
@@ -127,7 +129,7 @@ fn spawn_fake_provider() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 async fn openai_auto_upgrades_chat_to_responses_on_databricks_signal() {
     let (base_url, chat_hits, resp_hits) = spawn_fake_provider();
 
-    let bin = env!("CARGO_BIN_EXE_buzz-agent");
+    let bin = binaries::agent();
     let mut cmd = Command::new(bin);
     cmd.env("BUZZ_AGENT_PROVIDER", "openai")
         .env("OPENAI_COMPAT_API_KEY", "test")

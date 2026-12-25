@@ -1,11 +1,14 @@
 //! Capturing the CLI requires opting in and holding the direct owner key.
+
+pub mod binaries;
+
 #[test]
 fn pairing_refuses_noninteractive_capture_and_delegated_auth() {
     let owner = nostr::Keys::generate();
     let agent = nostr::Keys::generate();
     let auth = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
     for (delegated, link_stdout) in [(false, false), (true, false), (true, true)] {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_buzz"));
+        let mut command = std::process::Command::new(binaries::buzz());
         command
             .args([
                 "paseo",

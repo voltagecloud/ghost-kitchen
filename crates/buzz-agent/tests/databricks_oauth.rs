@@ -10,6 +10,8 @@
 //! `DATABRICKS_TOKEN` set and a stub HTTP server, then asserts the wire
 //! shape we send to Databricks.
 
+pub mod binaries;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -512,7 +514,7 @@ impl AgentHarness {
         max_sessions: usize,
         token: Option<&str>,
     ) -> Self {
-        let bin = env!("CARGO_BIN_EXE_buzz-agent");
+        let bin = binaries::agent();
         let home = token
             .is_none()
             .then(|| TempDir::new().expect("create isolated OAuth home"));
@@ -1277,7 +1279,7 @@ async fn rejected_static_token_does_not_consume_capacity_or_spawn_mcp() {
 
     let pid_dir = TempDir::new().unwrap();
     let pid_file = pid_dir.path().join("mcp.pid");
-    let fake_mcp = env!("CARGO_BIN_EXE_fake-mcp");
+    let fake_mcp = binaries::fake_mcp();
     let mcp_servers = json!([{
         "name": "must-not-spawn",
         "command": fake_mcp,

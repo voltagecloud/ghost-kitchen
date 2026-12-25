@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+pub mod binaries;
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -140,7 +142,7 @@ esac
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
     let auth = buzz_sdk::nip_oa::compute_auth_tag(&human, &worker.public_key(), "").unwrap();
     let run = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz"));
+        let mut command = Command::new(binaries::buzz());
         command
             .env_clear()
             .env(

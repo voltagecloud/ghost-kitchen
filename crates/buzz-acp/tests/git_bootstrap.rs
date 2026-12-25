@@ -1,6 +1,8 @@
 //! Run the installed harness/helper personalities across a real process boundary.
 #![cfg(unix)]
 
+mod binaries;
+
 use base64::Engine;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -50,7 +52,7 @@ exec sleep 60
     std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
     let keys = nostr::Keys::generate();
     let log = std::fs::File::create(workspace.join("harness.log")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_buzz-acp"));
+    let mut command = Command::new(binaries::acp());
     if task {
         let path = workspace.join("task.json");
         std::fs::write(
@@ -191,7 +193,7 @@ fn check_keyfile_removed_after_adapter_failure(task: bool) {
     let temp = tempfile::tempdir().unwrap();
     let keys = nostr::Keys::generate();
     let input = tempfile::NamedTempFile::new().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_buzz-acp"));
+    let mut command = Command::new(binaries::acp());
     if task {
         std::fs::write(
             input.path(),

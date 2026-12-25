@@ -6,6 +6,8 @@
 //! container isolation require separate runtime verification.
 #![cfg(unix)]
 
+mod binaries;
+
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -14,7 +16,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const EXE: &str = env!("CARGO_BIN_EXE_buzz-dev-mcp");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
 // Keep the fixture PATH isolated, including the system tools on NixOS.
@@ -81,7 +82,7 @@ impl Rig {
             "buzz-tools-shell",
             "buzz-tools-selfcheck",
         ] {
-            symlink(EXE, bin.join(name)).unwrap();
+            symlink(binaries::dev_mcp(), bin.join(name)).unwrap();
         }
         let probe = bin.join("buzz-tools-probe");
         std::fs::copy(Path::new(FIXTURES).join("selfcheck_probe.py"), &probe).unwrap();
@@ -192,7 +193,7 @@ impl Rig {
     /// Codex route (and Claude MCP route): a tool call to the real MCP server
     /// through the real connector.
     fn mcp_shell(&self, command: &str) -> String {
-        let mut cmd = Command::new(EXE);
+        let mut cmd = Command::new(binaries::dev_mcp());
         self.provider_env(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -424,7 +425,7 @@ fn self_check_fails_closed_when_tools_share_uid_and_pid_namespace() {
 fn self_check_fails_closed_with_no_bridge() {
     let dir = tempfile::tempdir().unwrap();
     let link = dir.path().join("buzz-tools-selfcheck");
-    symlink(EXE, &link).unwrap();
+    symlink(binaries::dev_mcp(), &link).unwrap();
     let out = Command::new(&link)
         .env_clear()
         .env("BUZZ_TOOLS_SOCKET", dir.path().join("absent.sock"))

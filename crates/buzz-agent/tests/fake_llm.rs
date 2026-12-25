@@ -6,6 +6,8 @@
 //!   - session/prompt response with stopReason=end_turn
 //!   - concurrent prompt rejection
 
+pub mod binaries;
+
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -215,7 +217,7 @@ struct Harness {
 
 impl Harness {
     async fn spawn(base_url: &str) -> Self {
-        let bin = env!("CARGO_BIN_EXE_buzz-agent");
+        let bin = binaries::agent();
         let mut cmd = tokio::process::Command::new(bin);
         cmd.env("BUZZ_AGENT_PROVIDER", "openai")
             .env("OPENAI_COMPAT_API_KEY", "test")
@@ -416,7 +418,7 @@ async fn unsupported_image_response_recovers_without_replaying_image() {
                 "cwd": "/tmp",
                 "mcpServers": [{
                     "name": "fake",
-                    "command": env!("CARGO_BIN_EXE_fake-mcp"),
+                    "command": binaries::fake_mcp(),
                     "args": [],
                     "env": [{ "name": "FAKE_MCP_IMAGE_RESULT", "value": "1" }],
                 }],
@@ -607,7 +609,7 @@ async fn rejects_oversized_line() {
     // Set a tiny max line and send something larger; agent must abort with an
     // io error and not OOM.
     let url = spawn_fake_llm(vec![]).await;
-    let bin = env!("CARGO_BIN_EXE_buzz-agent");
+    let bin = binaries::agent();
     let mut cmd = tokio::process::Command::new(bin);
     cmd.env("BUZZ_AGENT_PROVIDER", "openai")
         .env("OPENAI_COMPAT_API_KEY", "test")

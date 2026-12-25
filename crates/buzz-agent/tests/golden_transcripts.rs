@@ -1,3 +1,5 @@
+pub mod binaries;
+
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ struct Harness {
 
 impl Harness {
     async fn spawn(extra: &[(&str, &str)]) -> Self {
-        let bin = env!("CARGO_BIN_EXE_buzz-agent");
+        let bin = binaries::agent();
         let mut cmd = tokio::process::Command::new(bin);
         cmd.env("BUZZ_AGENT_PROVIDER", "openai")
             .env("OPENAI_COMPAT_API_KEY", "test")
@@ -470,7 +472,7 @@ async fn test_concurrent_prompt_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_oversized_line_kills_agent() {
     let url = spawn_fake_llm(vec![]).await;
-    let bin = env!("CARGO_BIN_EXE_buzz-agent");
+    let bin = binaries::agent();
     let mut cmd = tokio::process::Command::new(bin);
     cmd.env("BUZZ_AGENT_PROVIDER", "openai")
         .env("OPENAI_COMPAT_API_KEY", "test")

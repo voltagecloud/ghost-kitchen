@@ -19,6 +19,8 @@
 //! lock file and cache. The lock-primitive and lock-timeout edges live in the
 //! in-crate `auth::tests` module where the private helpers are reachable.
 
+pub mod binaries;
+
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2566,7 +2568,7 @@ async fn test_crossprocess_lock_holder_blocks_then_crash_release_lets_successor_
     let ready_marker = cache.path().join("holder.ready");
 
     // A real second process grabs the lock and holds it.
-    let mut holder = tokio::process::Command::new(env!("CARGO_BIN_EXE_lock-holder"))
+    let mut holder = tokio::process::Command::new(binaries::lock_holder())
         .env("LOCK_HELPER_PATH", &lock_path)
         .env("LOCK_HELPER_READY", &ready_marker)
         .kill_on_drop(true)
@@ -2664,7 +2666,7 @@ fn spawn_worker(
     extra: &[(&str, &std::path::Path)],
 ) -> Worker {
     let result_path = cache_dir.join(format!("{tag}.result.json"));
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_auth-worker"));
+    let mut cmd = tokio::process::Command::new(binaries::auth_worker());
     cmd.env("AUTH_WORKER_DISCOVERY_URL", &cfg.discovery_url)
         .env("AUTH_WORKER_CACHE_DIR", cache_dir)
         .env("AUTH_WORKER_NAMESPACE", &cfg.cache_namespace)
@@ -3240,7 +3242,7 @@ async fn test_crossprocess_waiter_with_different_rejected_does_not_adopt_leaders
 
     // ---- Phase 1: spawn A. A will acquire the lock and immediately call the
     //              stub's refresh endpoint; the stub holds the response.
-    let mut cmd_a = tokio::process::Command::new(env!("CARGO_BIN_EXE_auth-worker"));
+    let mut cmd_a = tokio::process::Command::new(binaries::auth_worker());
     cmd_a
         .env("AUTH_WORKER_DISCOVERY_URL", &cfg.discovery_url)
         .env("AUTH_WORKER_CACHE_DIR", cache.path())
@@ -3261,7 +3263,7 @@ async fn test_crossprocess_waiter_with_different_rejected_does_not_adopt_leaders
     gate.wait_for_request().await;
 
     // ---- Phase 3: spawn B with SNAPSHOT_MARKER.
-    let mut cmd_b = tokio::process::Command::new(env!("CARGO_BIN_EXE_auth-worker"));
+    let mut cmd_b = tokio::process::Command::new(binaries::auth_worker());
     cmd_b
         .env("AUTH_WORKER_DISCOVERY_URL", &cfg.discovery_url)
         .env("AUTH_WORKER_CACHE_DIR", cache.path())
