@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { reconcileManagedConfig, configuredOwnedAgents, preserveOmittedManagedProfiles } from "./managed-config.mjs";
-import { patchNativeProfiles, patchPackageRoots } from "./patch-native-profiles.mjs";
+import { patchAssistantRoutingSources, patchNativeProfiles, patchPackageRoots } from "./patch-native-profiles.mjs";
 import { withAgents } from "./providers.mjs";
 
 const owner = "a".repeat(64);
@@ -60,6 +60,15 @@ test("stock adapter fails closed on changed seam or repeated patch", () => {
   assert.match(patched.persisted, /defaultName: z\.string\(\), notesSeeded: z\.boolean\(\)\.optional\(\),/);
   assert.throws(() => patchNativeProfiles(patched.store, patched.persisted), /already applied/);
   assert.throws(() => patchNativeProfiles("changed", persisted), /Review Paseo/);
+  const createStock = "export async function createAgentCommand(dependencies, input) {\n    return input;\n}";
+  const managerStock = "    async respondToPermission(agentId, requestId, response) {\n        const agent = this.requireAgent(agentId);\n            this.trackPendingSubmittedPrompt(options, effectivePrompt);";
+  const routing = patchAssistantRoutingSources(createStock, managerStock);
+  assert.match(routing.create, /assistantRouter\.create/);
+  assert.match(routing.manager, /assistantRouter\.prepareTurn/);
+  assert.throws(() => patchAssistantRoutingSources(routing.create, managerStock), /already applied/);
+  assert.throws(() => patchAssistantRoutingSources(createStock, routing.manager), /already applied/);
+  assert.throws(() => patchAssistantRoutingSources("changed", managerStock), /Review Paseo/);
+  assert.throws(() => patchAssistantRoutingSources(createStock, "changed"), /Review Paseo/);
 });
 
 

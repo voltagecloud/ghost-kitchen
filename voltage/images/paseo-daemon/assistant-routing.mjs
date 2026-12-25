@@ -3,17 +3,26 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  buildContinuationContext, clearHandoff, clearPendingPermissions,
+  refreshSubmissionCheck, readHandoff, recoverHandoff, snapshotPendingPermissions,
+  stageSessionSubscription, wrapSessionWithContext, writeHandoff,
+} from "./assistant-continuation.mjs";
 import { ASSISTANT_PROVIDER, personalAssistantProviders } from "./channels/shared/threads.mjs";
 import { run } from "./channels/server/activity.mjs";
 import { createHostedClaudeUsageSource } from "./usage/server/claude.mjs";
 import { createHostedUsageSource } from "./usage/server/usage.mjs";
 import {
-  isSharedCodexLaunch, launchedAccount, providerIdFor, readWorkAccounts, workAccountsFile,
+  isSharedCodexLaunch, isWorkAccountProviderId, launchedAccount, providerIdFor, readWorkAccounts,
+  sameWorkAccountCredential, workAccountsFile,
 } from "./usage/server/work-accounts.mjs";
 
-const PIN = "buzz.assistant";
+export const PIN = "buzz.assistant";
 const key = /^[a-f0-9]{64}$/;
 const unavailable = () => new Error("Could not verify Personal Assistant subscriptions. Refresh accounts and retry.");
+const pinUnavailable = () => new Error("This chat's subscription is unavailable. Start a new Personal Assistant chat.");
+const credentialsRejected = () =>
+  new Error("This chat's subscription credentials were rejected. Reconnect the account or start a new Personal Assistant chat.");
 
 // Same gateway read as hosted Setup. BUZZ_MANAGER_PUBKEY in the daemon
 // names a chat agent, so never use it to address the Sandbox manager.
@@ -60,12 +69,15 @@ function tiersFor({ roster, providers, mounted, owner }, now) {
   }));
 }
 
-// A depleted subscription window is a stop even when paid credits exist.
-// As in the manager, unreported windows do not imply exhaustion. A window
-// whose reset passed is no longer a reason to block the account.
-export function limit(report, now) {
-  if (report?.problem?.kind === "rejected") return Infinity;
-  if (report?.status !== "available") return null;
+/**
+ * Classify a usage report without conflating credential rejection with quota
+ * exhaustion. Only genuine depleted windows (with future or unknown reset) or
+ * explicit `:limit-reached` details count as confirmed subscription exhaustion.
+ * Unreported windows, network errors, and `no_quota` never imply exhaustion.
+ */
+export function usageStatus(report, now) {
+  if (report?.problem?.kind === "rejected") return { kind: "rejected" };
+  if (report?.status !== "available") return { kind: "ok" };
   let reset = null;
   for (const window of report.windows ?? []) {
     if (!(window.remainingPct === 0 || window.usedPct >= 100)) continue;
@@ -73,8 +85,17 @@ export function limit(report, now) {
     if (at <= now) continue;
     reset = Math.max(reset ?? 0, Number.isFinite(at) ? at : Infinity);
   }
-  if (reset === null && report.details?.some(item => item.id.endsWith(":limit-reached"))) return Infinity;
-  return reset;
+  if (reset === null && report.details?.some(item => typeof item?.id === "string" && item.id.endsWith(":limit-reached"))) {
+    reset = Infinity;
+  }
+  return reset !== null ? { kind: "exhausted", reset } : { kind: "ok" };
+}
+
+// A depleted subscription window is a stop even when paid credits exist.
+// Rejected credentials are authentication failures, never quota limits.
+export function limit(report, now) {
+  const status = usageStatus(report, now);
+  return status.kind === "exhausted" ? status.reset : null;
 }
 
 // Reuse the installed subscription collectors, including brokered Codex
@@ -111,22 +132,204 @@ function spread(seed, count) {
   return Number(digest.readBigUInt64BE() % BigInt(count));
 }
 
-export function createRouter({ env = process.env, snapshot = () => current(env), usage = usageReader(env), now = Date.now } = {}) {
-  // One daemon per owner. Reserve before awaiting a probe and release even
-  // when the native adapter refuses or creation is cancelled.
+function mountedSecrets(mounted = []) {
+  const secrets = [];
+  for (const entry of mounted) {
+    if (typeof entry?.token === "string" && entry.token.length >= 6) secrets.push(entry.token);
+    if (typeof entry?.grant?.refresh_token === "string" && entry.grant.refresh_token.length >= 6) {
+      secrets.push(entry.grant.refresh_token);
+    }
+    if (typeof entry?.login === "string" && entry.login.length >= 6) secrets.push(entry.login);
+  }
+  return secrets;
+}
+
+function modelTarget(roster, kind) {
+  const policy = roster?.model_policy;
+  return policy?.levels?.[policy.default_level]?.[kind];
+}
+
+function quotaExhaustedError(earliest) {
+  if (Number.isFinite(earliest) && earliest <= 8.64e15) {
+    return new Error("Personal Assistant quota exhausted. Earliest reset " + new Date(earliest).toISOString());
+  }
+  return new Error("Personal Assistant quota exhausted and no other eligible subscription is available. Retry after reset or add an account.");
+}
+
+// A turn is already pending, so we cannot use the idle-only provider switch.
+// Keep the existing agent registered and use the manager's normal launch path.
+// Persist the new binding through AgentStorage before retiring the old session.
+async function replaceSession(manager, agent, config, labels, { stage, validate, checkCanceled }) {
+  if (!manager.registry || agent.internal) throw new Error("Agent storage unavailable");
+  const { id, session: oldSession, unsubscribeSession: unsubscribeOld } = agent;
+  const policies = manager.paseoToolPolicies;
+  const oldPolicy = policies.get(id);
+  const hadToken = manager.mcpTokenRegistry?.get(id);
+  await manager.launchAgent(id, async () => {
+    manager.requireEnabledProvider(config.provider);
+    const client = await manager.requireAvailableClient({ provider: config.provider });
+    const { storedConfig, launchConfig, paseoToolPolicy } = await manager.prepareSessionConfig(config);
+    let session, unsubscribeSession;
+    try {
+      policies.set(id, paseoToolPolicy);
+      const { launchContext, paseoToolsDelivery } = await manager.buildLaunchContext(
+        id, client, storedConfig, paseoToolPolicy, undefined, {
+          reason: "create", purpose: "interactive", workspaceId: agent.workspaceId ?? null,
+          title: agent.title, background: agent.background, labels, metadata: agent.metadata,
+          approveProjectResources: true, internal: false,
+        },
+      );
+      const providerConfig = manager.resolveProviderLaunchConfig(launchConfig, launchContext, paseoToolsDelivery);
+      const effectiveOptions = manager.launchOptionsFor({ client, own: storedConfig.providerOptions });
+      checkCanceled();
+      const opened = await client.createSession(providerConfig, launchContext);
+      // The manager closes an unsupported session itself.
+      await manager.requireExternalMcpSupport(opened, providerConfig, launchContext);
+      session = opened;
+      checkCanceled();
+      const persistence = manager.normalizeAssistantPersistence(session.describePersistence(), storedConfig);
+      if (persistence !== null && (typeof persistence.provider !== "string" || !persistence.provider ||
+          typeof persistence.sessionId !== "string" || !persistence.sessionId)) {
+        throw new Error("Invalid replacement persistence handle");
+      }
+      unsubscribeSession = stageSessionSubscription(manager, agent, session);
+      await stage(session);
+      await validate();
+      checkCanceled();
+      if (agent.session !== oldSession || agent.inFlightPermissionResponses?.size || agent.policyAnsweredPermissions?.size) {
+        throw new Error("The active session or a permission response changed during continuation.");
+      }
+
+      const update = {
+        session, unsubscribeSession, persistence, provider: config.provider, config: storedConfig, labels,
+        effectiveOptions, launchEnv: undefined, runtimeInfo: undefined, lastModeId: undefined, lastError: null,
+        currentModeId: null, availableModes: [], controls: [], attention: { requiresAttention: false },
+      };
+      agent.assistantSwitching = true;
+      await manager.persistSnapshot({ ...agent, ...update });
+      clearPendingPermissions(manager, agent);
+      Object.assign(agent, update);
+    } catch (error) {
+      if (oldPolicy === undefined) policies.delete(id);
+      else policies.set(id, oldPolicy);
+      if (!hadToken) manager.mcpTokenRegistry?.revoke(id);
+      try { unsubscribeSession?.(); } finally {
+        await Promise.resolve(session?.close?.()).catch(() => {});
+      }
+      throw error;
+    } finally {
+      delete agent.assistantSwitching;
+    }
+    manager.pluginSessions?.sessionLaunched(id);
+  });
+  try { unsubscribeOld?.(); } finally {
+    if (oldSession && oldSession !== agent.session) await Promise.resolve(oldSession.close?.()).catch(() => {});
+  }
+}
+
+function awaitCancelable(promise, isCanceled, signal, createCanceledError) {
+  if (isCanceled()) return Promise.reject(createCanceledError());
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (fn, value) => {
+      if (done) return;
+      done = true;
+      clearInterval(poll);
+      signal?.removeEventListener("abort", onAbort);
+      fn(value);
+    };
+    const onAbort = () => finish(reject, createCanceledError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // A flag-only cancellation may be the only event able to release this
+    // waiter. Keep the timer referenced until finish clears it on either path.
+    const poll = setInterval(() => {
+      if (isCanceled()) finish(reject, createCanceledError());
+    }, 25);
+    promise.then(
+      () => finish(resolve, undefined),
+      () => finish(resolve, undefined),
+    );
+  });
+}
+
+export function createRouter({
+  env = process.env,
+  snapshot = () => current(env),
+  usage = usageReader(env),
+  now = Date.now,
+  paseoHome = undefined,
+  readHistory = null,
+  readRelayThread = null,
+  exec = run,
+} = {}) {
+  // One daemon per owner. Reserve logins before awaiting a probe or session
+  // creation and release even when the native adapter refuses or cancels.
   const pending = new Set();
-  async function admit(pin, seed, start) {
+  // Serialize turn admission and continuation per chat id so concurrent turns
+  // on one exhausted chat never spawn duplicate replacement sessions.
+  const activeChats = new Map();
+
+  const homeDir = () => paseoHome !== undefined ? paseoHome : env?.PASEO_HOME;
+
+  async function serializeChat(agentId, { isCanceled = () => false, signal, createCanceledError }, work) {
+    if (!agentId) return work();
+    while (activeChats.has(agentId)) {
+      await awaitCancelable(activeChats.get(agentId), isCanceled, signal, createCanceledError);
+      if (isCanceled()) throw createCanceledError();
+    }
+    if (isCanceled()) throw createCanceledError();
+    const gate = Promise.withResolvers();
+    activeChats.set(agentId, gate.promise);
+    try {
+      return await work();
+    } finally {
+      if (activeChats.get(agentId) === gate.promise) activeChats.delete(agentId);
+      gate.resolve();
+    }
+  }
+
+  function bindHandoff(session, home, handoff, checkCanceled) {
+    const { owner, agentId, handoffId } = handoff;
+    // Serialize journal updates with switches, never the native turn itself.
+    const recordDelivery = delivered => serializeChat(agentId, {}, async () => {
+      const current = await readHandoff(home, owner, agentId);
+      if (current?.handoffId !== handoffId || current.stage !== "switched" || current.contextDelivered) {
+        if (delivered) return; // Late completion must not erase a newer switch.
+        throw new Error("Continuation handoff is no longer current.");
+      }
+      if (!delivered) {
+        await writeHandoff(home, { ...current, previous: undefined, deliveryUncertain: true });
+        return;
+      }
+      // A failed unlink must leave an acknowledged record. A failed write
+      // leaves uncertainty on disk, but cannot turn native success into a retry.
+      await writeHandoff(home, {
+        ...current, context: undefined, contextDelivered: true, deliveryUncertain: false,
+      });
+      await clearHandoff(home, owner, agentId);
+    });
+    wrapSessionWithContext(session, handoff, home ? async delivered => {
+      if (!delivered) return recordDelivery(false);
+      try {
+        await recordDelivery(true);
+      } catch {
+        process.emitWarning("Could not finalize an accepted continuation handoff. Recovery will use the last journal state.");
+      }
+    } : undefined, checkCanceled);
+  }
+
+  async function admitNew(seed, start) {
     let state, tiers;
     try {
       state = await snapshot();
       tiers = tiersFor(state, now());
     } catch { throw unavailable(); }
-    let earliest = Infinity, busy = false;
+    let earliest = Infinity, sawExhausted = false, busy = false;
     for (const tier of tiers) {
-      const free = tier.filter(({ provider, reset }) => {
-        if (pin && (provider !== pin.provider || pin.binding !== binding(state.owner, provider))) return false;
+      const free = tier.filter(({ reset }) => {
         if (reset > now()) {
           earliest = Math.min(earliest, reset);
+          sawExhausted = true;
           return false;
         }
         return true;
@@ -138,38 +341,252 @@ export function createRouter({ env = process.env, snapshot = () => current(env),
         // as two independent subscriptions when launching concurrently.
         const login = state.mounted.find(account => providerIdFor(account.id) === provider);
         const reservation = binding(state.owner, login?.token ?? provider);
-        if (!pin && pending.has(reservation)) { busy = true; continue; }
-        if (!pin) pending.add(reservation);
+        if (pending.has(reservation)) { busy = true; continue; }
+        pending.add(reservation);
         try {
           let report;
           try { report = await usage(route, state.providers[provider]); }
           catch { throw unavailable(); }
-          const reset = limit(report, now());
-          if (reset !== null) {
-            earliest = Math.min(earliest, reset);
+          const status = usageStatus(report, now());
+          if (status.kind === "rejected") continue;
+          if (status.kind === "exhausted") {
+            earliest = Math.min(earliest, status.reset);
+            sawExhausted = true;
             continue;
           }
-          const policy = state.roster.model_policy;
-          const target = policy?.levels[policy.default_level]?.[kind];
+          const target = modelTarget(state.roster, kind);
           return await start({ provider, model: target?.model, thinkingOptionId: target?.effort }, binding(state.owner, provider));
         } finally {
-          if (!pin) pending.delete(reservation);
+          pending.delete(reservation);
         }
       }
     }
     if (busy) throw new Error("Personal Assistant subscriptions are busy. Retry shortly.");
-    if (Number.isFinite(earliest) && earliest <= 8.64e15) {
+    if (sawExhausted && Number.isFinite(earliest) && earliest <= 8.64e15) {
       throw new Error("Personal Assistant quota exhausted. Earliest reset " + new Date(earliest).toISOString());
     }
-    throw new Error(pin ? "This chat's subscription is unavailable. Start a new Personal Assistant chat." :
-      "No eligible Personal Assistant subscription. Check account status and limits.");
+    throw new Error("No eligible Personal Assistant subscription. Check account status and limits.");
+  }
+
+  async function prepareTurn(manager, agent, ctx = {}) {
+    const pin = agent?.labels?.[PIN];
+    if (pin === undefined) return;
+    const isCanceled = () => Boolean(ctx?.isCanceled?.() || ctx?.signal?.aborted);
+    const createCanceledError = () =>
+      typeof ctx?.createCanceledError === "function" ? ctx.createCanceledError() : new Error("Personal Assistant turn start canceled.");
+    const checkCanceled = () => { if (isCanceled()) throw createCanceledError(); };
+
+    return serializeChat(agent.id, { isCanceled, signal: ctx?.signal, createCanceledError }, async () => {
+      checkCanceled();
+      const currentPin = agent?.labels?.[PIN];
+      if (currentPin === undefined) return;
+      let state, tiers;
+      try {
+        state = await snapshot();
+        tiers = tiersFor(state, now());
+      } catch { throw unavailable(); }
+      checkCanceled();
+
+      if (currentPin !== binding(state.owner, agent.provider)) throw pinUnavailable();
+      const currentRoute = tiers.flat().find(route => route.provider === agent.provider);
+      if (!currentRoute) throw pinUnavailable();
+
+      // Revalidate current subscription: distinguish confirmed depletion from
+      // rejected credentials, revoked accounts, and transient probe failures.
+      let confirmedReset = null;
+      if (currentRoute.reset > now()) {
+        confirmedReset = currentRoute.reset;
+      } else {
+        let report;
+        try { report = await usage(currentRoute, state.providers[agent.provider]); }
+        catch { throw unavailable(); }
+        checkCanceled();
+        const status = usageStatus(report, now());
+        if (status.kind === "rejected") throw credentialsRejected();
+        if (status.kind === "exhausted") confirmedReset = status.reset;
+      }
+
+      const home = homeDir();
+      const existingHandoff = await recoverHandoff(home, state.owner, agent.id, agent.provider, currentPin);
+      checkCanceled();
+
+      if (confirmedReset === null) {
+        refreshSubmissionCheck(agent.session, checkCanceled);
+        if (existingHandoff) {
+          bindHandoff(agent.session, home, existingHandoff, checkCanceled);
+          return { action: "continued_after_restart", provider: agent.provider, context: existingHandoff.context };
+        }
+        return { action: "keep", provider: agent.provider };
+      }
+
+      // Confirmed subscription limit on the pinned account.
+      if (!manager) {
+        throw quotaExhaustedError(confirmedReset);
+      }
+
+      const currentLogin = state.mounted.find(account => providerIdFor(account.id) === agent.provider);
+      const extraSecrets = mountedSecrets(state.mounted);
+      const generation = (existingHandoff?.generation ?? 0) + 1;
+      const seed = `${agent.id ?? randomUUID()}:handoff:${generation}`;
+      let earliest = confirmedReset;
+      let busy = false;
+
+      for (const tier of tiers) {
+        const free = tier.filter(({ provider, reset }) => {
+          if (provider === agent.provider) return false;
+          const login = state.mounted.find(account => providerIdFor(account.id) === provider);
+          if (currentLogin?.token && login?.token === currentLogin.token) return false;
+          if (reset > now()) {
+            earliest = Math.min(earliest, reset);
+            return false;
+          }
+          return true;
+        });
+        while (free.length) {
+          checkCanceled();
+          const [route] = free.splice(spread(seed, free.length), 1);
+          const { provider, kind } = route;
+          const login = state.mounted.find(account => providerIdFor(account.id) === provider);
+          const reservation = binding(state.owner, login?.token ?? provider);
+          if (pending.has(reservation)) { busy = true; continue; }
+          pending.add(reservation);
+          try {
+            let report;
+            try { report = await usage(route, state.providers[provider]); }
+            catch { throw unavailable(); }
+            checkCanceled();
+            const status = usageStatus(report, now());
+            if (status.kind === "rejected") continue;
+            if (status.kind === "exhausted") {
+              earliest = Math.min(earliest, status.reset);
+              continue;
+            }
+
+            const approvalsSnapshot = snapshotPendingPermissions(agent, { env, extraSecrets });
+            const context = await buildContinuationContext({
+              agent,
+              manager,
+              env,
+              paseoHome: home,
+              extraSecrets,
+              readHistory,
+              readRelayThread,
+              exec,
+              pendingApprovalsSnapshot: approvalsSnapshot,
+              previousHandoff: existingHandoff,
+            });
+            checkCanceled();
+
+            const target = modelTarget(state.roster, kind);
+            const nextRoute = { provider, kind, model: target?.model, thinkingOptionId: target?.effort };
+            const nextPin = binding(state.owner, provider);
+            // Never carry another adapter's mode, model, feature values or
+            // environment into the replacement harness. Preserve identity and tool policy.
+            const nextConfig = {
+              ...agent.config,
+              provider: nextRoute.provider,
+              model: nextRoute.model,
+              thinkingOptionId: nextRoute.thinkingOptionId,
+              cwd: agent.config?.cwd ?? agent.cwd,
+              title: agent.config?.title ?? agent.title,
+              providerOptions: undefined,
+              featureValues: undefined,
+              modeId: undefined,
+              env: undefined,
+            };
+            const nextLabels = { ...agent.labels, [PIN]: nextPin };
+            const handoffRecord = {
+              version: 1,
+              agentId: agent.id,
+              owner: state.owner,
+              handoffId: randomUUID(),
+              generation,
+              stage: "preparing",
+              fromProvider: agent.provider,
+              toProvider: nextRoute.provider,
+              toKind: nextRoute.kind,
+              toModel: nextRoute.model ?? null,
+              toThinkingOptionId: nextRoute.thinkingOptionId ?? null,
+              toPin: nextPin,
+              createdAt: now(),
+              context,
+              contextDelivered: false,
+              deliveryUncertain: existingHandoff?.deliveryUncertain === true,
+              // Both pre-commit renames must leave the source handoff recoverable.
+              previous: existingHandoff ?? undefined,
+            };
+            const restoreOrClearHandoff = async () => {
+              if (existingHandoff) {
+                await writeHandoff(home, existingHandoff);
+              } else {
+                await clearHandoff(home, state.owner, agent.id);
+              }
+            };
+            await writeHandoff(home, handoffRecord);
+            if (isCanceled()) {
+              await restoreOrClearHandoff();
+              throw createCanceledError();
+            }
+
+            const fromProvider = agent.provider;
+            const switched = { ...handoffRecord, stage: "switched" };
+            try {
+              await replaceSession(manager, agent, nextConfig, nextLabels, {
+                checkCanceled,
+                async stage(session) {
+                  bindHandoff(session, home, switched, checkCanceled);
+                  await writeHandoff(home, switched);
+                },
+                async validate() {
+                  // Context recovery and provider startup can both outlive
+                  // the authorization that selected the replacement.
+                  const latest = await snapshot();
+                  const eligible = tiersFor(latest, now()).flat();
+                  const target = eligible.find(item => item.provider === provider && item.kind === kind);
+                  const source = eligible.find(item => item.provider === fromProvider && item.kind === currentRoute.kind);
+                  const unchanged = (id, before) => {
+                    // Profile-only installations have no account mounts.
+                    if (!isWorkAccountProviderId(id)) return true;
+                    const after = latest.mounted.find(item => providerIdFor(item.id) === id);
+                    return sameWorkAccountCredential(before, after);
+                  };
+                  if (!source || !target || target.reset > now() || latest.owner !== state.owner ||
+                      agent.labels?.[PIN] !== currentPin || agent.provider !== fromProvider ||
+                      !unchanged(provider, login) || !unchanged(fromProvider, currentLogin)) {
+                    throw pinUnavailable();
+                  }
+                },
+              });
+            } catch (error) {
+              if (agent.provider === fromProvider) await restoreOrClearHandoff();
+              throw error;
+            }
+
+            return {
+              action: "continued",
+              fromProvider,
+              toProvider: nextRoute.provider,
+              kind: nextRoute.kind,
+              model: nextRoute.model,
+              thinkingOptionId: nextRoute.thinkingOptionId,
+              context,
+            };
+          } finally {
+            pending.delete(reservation);
+          }
+        }
+      }
+
+      if (busy) throw new Error("Personal Assistant subscriptions are busy. Retry shortly.");
+      throw quotaExhaustedError(earliest);
+    });
   }
 
   return {
     async create(input, launch) {
       const requested = input.kind === "session" ? input.config.provider : input.provider?.split("/")[0];
       if (requested !== ASSISTANT_PROVIDER) return launch(input);
-      return admit(null, input.agentId ?? randomUUID(), async (route, pin) => {
+      return admitNew(input.agentId ?? randomUUID(), async (route, pin) => {
         // Never carry another adapter's mode, model, feature values or
         // environment into the selected native harness. Preserve tool policy.
         const config = { ...input.config, ...route, providerOptions: undefined, featureValues: undefined, modeId: undefined };
@@ -177,11 +594,9 @@ export function createRouter({ env = process.env, snapshot = () => current(env),
           providerOptions: undefined, env: undefined, labels: { ...input.labels, [PIN]: pin } });
       });
     },
-    async checkTurn(agent) {
-      const pin = agent.labels?.[PIN];
-      if (pin === undefined) return;
-      // Never change a running session's native provider in place.
-      await admit({ provider: agent.provider, binding: pin }, agent.id, () => undefined);
+    prepareTurn,
+    async checkTurn(agent, ctx) {
+      return prepareTurn(ctx?.manager ?? null, agent, ctx);
     },
   };
 }

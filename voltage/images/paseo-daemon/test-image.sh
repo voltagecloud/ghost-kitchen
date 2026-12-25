@@ -1135,6 +1135,16 @@ docker run --rm --network none --tmpfs /tmp \
   /tmp/profile-tests/test-native-profile-store.mjs
 node "$(dirname "$0")/test-managed-config.mjs"
 node --test "$(dirname "$0")/test-assistant-routing.mjs"
+docker run --rm --network none --entrypoint node "$IMAGE" --input-type=module -e \
+  'await import("/usr/local/lib/paseo-buzz/assistant-routing.mjs"); await import("/usr/local/lib/paseo-buzz/assistant-continuation.mjs");'
+docker run --rm "${HARDENED[@]}" -e TMPDIR=/test-work \
+  -v "$stubs/records:/test-work" \
+  -v "$(cd "$(dirname "$0")" && pwd):/tmp/assistant-tests:ro" --entrypoint node "$IMAGE" \
+  /tmp/assistant-tests/test-assistant-storage.mjs /usr/local/lib/node_modules/@getpaseo/server
+docker run --rm "${HARDENED[@]}" -e TMPDIR=/test-work \
+  -v "$stubs/records:/test-work" \
+  -v "$(cd "$(dirname "$0")" && pwd):/tmp/assistant-tests:ro" --entrypoint node "$IMAGE" \
+  /tmp/assistant-tests/test-assistant-continuation-daemon.mjs /usr/local/lib/node_modules/@getpaseo/server
 node "$(dirname "$0")/test-work-accounts.mjs"
 docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
   -v "$(cd "$(dirname "$0")" && pwd):/tmp/shared-tests:ro" --entrypoint node "$IMAGE" /tmp/shared-tests/test-shared-login.mjs

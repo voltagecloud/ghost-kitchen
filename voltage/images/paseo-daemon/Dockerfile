@@ -204,7 +204,7 @@ COPY voltage/images/paseo-daemon/usage /opt/paseo-buzz/usage
 COPY voltage/images/paseo-daemon/channels/server/record-source.mjs /usr/local/lib/paseo-buzz/channels/server/record-source.mjs
 COPY voltage/images/paseo-daemon/channels /opt/paseo-buzz/channels
 COPY voltage/images/paseo-daemon/channels/shared/threads.mjs /usr/local/lib/paseo-buzz/channels/shared/threads.mjs
-COPY voltage/images/paseo-daemon/channels/server/workspace-roster.mjs voltage/images/paseo-daemon/channels/server/activity.mjs voltage/images/paseo-daemon/channels/server/lific-intake.mjs voltage/images/paseo-daemon/channels/server/previews.mjs /usr/local/lib/paseo-buzz/channels/server/
+COPY voltage/images/paseo-daemon/channels/server/workspace-roster.mjs voltage/images/paseo-daemon/channels/server/activity.mjs voltage/images/paseo-daemon/channels/server/lific-intake.mjs voltage/images/paseo-daemon/channels/server/previews.mjs voltage/images/paseo-daemon/channels/server/scrub.mjs /usr/local/lib/paseo-buzz/channels/server/
 COPY voltage/images/paseo-daemon/channels/shared/progress.mjs /usr/local/lib/paseo-buzz/channels/shared/
 COPY voltage/images/paseo-daemon/channels/server/bridge-capacity.mjs voltage/images/paseo-daemon/channels/server/agent-records.mjs /usr/local/lib/paseo-buzz/channels/server/
 COPY voltage/paseo-setup /opt/paseo-buzz/setup
@@ -223,7 +223,7 @@ COPY --chmod=0644 voltage/images/paseo-daemon/providers.mjs voltage/images/paseo
 # outside its directory; the helpers above import this copy. No --chmod, so
 # the new parent directories stay traversable.
 COPY voltage/images/paseo-daemon/usage/server/work-accounts.mjs voltage/images/paseo-daemon/usage/server/usage.mjs voltage/images/paseo-daemon/usage/server/claude.mjs /usr/local/lib/paseo-buzz/usage/server/
-COPY voltage/images/paseo-daemon/assistant-routing.mjs /usr/local/lib/paseo-buzz/
+COPY voltage/images/paseo-daemon/assistant-routing.mjs voltage/images/paseo-daemon/assistant-continuation.mjs /usr/local/lib/paseo-buzz/
 # Relay-only and TLS-only. The listener is loopback, for the in-container
 # CLI, the agent MCP server, and the health check. Clients, including the web
 # app at app.paseo.sh, reach the daemon only through the relay. The daemon's

@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  ACCOUNT_ID, WORK_ACCOUNT_PROVIDERS, decodeGeminiLogin, readWorkAccounts, workAccountsFile,
+  ACCOUNT_ID, WORK_ACCOUNT_PROVIDERS, decodeGeminiLogin, readWorkAccounts, sameWorkAccountCredential, workAccountsFile,
 } from "./usage/server/work-accounts.mjs";
 import { bootstrap, launchCodexWithGrant } from "./shared-login.mjs";
 
@@ -70,13 +70,6 @@ export function accountEnv(env, account) {
   return next;
 }
 
-function sameGrant(a, b) {
-  return Boolean(a && b) &&
-    a.url === b.url &&
-    a.ca_certificate === b.ca_certificate &&
-    a.refresh_token === b.refresh_token;
-}
-
 /**
  * Run the CLI for `argv` (`[id, provider, ...cliArgs]`). Resolves
  * `{code}` or `{signal}` for the caller to exit with. Options exist for
@@ -117,7 +110,7 @@ export async function runWorkAccount(argv, {
       unavailableMessage: `work account ${id} (codex) broker login is unavailable; reconnect it in Ghost Kitchen Setup`,
       check: async () => {
         const current = await findAccount(file, id, provider);
-        if (!sameGrant(current.grant, account.grant)) {
+        if (!sameWorkAccountCredential(current, account)) {
           throw new Error("its login grant was replaced; start a new conversation");
         }
       },
@@ -135,7 +128,7 @@ export async function runWorkAccount(argv, {
     label: `work account ${id}`, provider, file,
     check: async () => {
       const current = await findAccount(file, id, provider);
-      if (current.token !== account.token) throw new Error("its token was replaced; start a new conversation");
+      if (!sameWorkAccountCredential(current, account)) throw new Error("its token was replaced; start a new conversation");
     },
   });
 }
@@ -179,7 +172,7 @@ async function launchGeminiAccount({
 
     const check = async () => {
       const current = await findAccount(file, account.id, "gemini");
-      if (current.login !== account.login) {
+      if (!sameWorkAccountCredential(current, account)) {
         throw new Error("its sign-in was replaced; start a new conversation");
       }
     };
