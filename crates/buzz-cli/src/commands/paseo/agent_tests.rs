@@ -1,5 +1,6 @@
 use super::*;
 use crate::commands::paseo::team::tests::{channel_rows, serve, snapshot, tag_value, Fake, Shared};
+use crate::error::{error_json, exit_code};
 use nostr::Keys;
 use std::sync::{Arc, Mutex};
 
@@ -29,7 +30,18 @@ fn plans_are_validated_before_any_read() {
         parse_plan(&input("a", "buzz-agent")).unwrap().harness,
         "buzz-agent"
     );
-    let refused = |text: String| parse_plan(&text).unwrap_err().to_string();
+    let refused = |text: String| {
+        let error = parse_plan(&text).unwrap_err();
+        assert_eq!(exit_code(&error), 1);
+        assert_eq!(
+            error_json(&error),
+            json!({
+                "error": "user_error", "message": error.to_string(), "retryable": false,
+                "agent_add": {"outcome": "before_write", "code": "invalid_agent_plan"}
+            })
+        );
+        error.to_string()
+    };
     for bad in [
         input("", "codex"),
         input("   ", "codex"),
@@ -277,6 +289,10 @@ async fn add_seats_one_agent_without_a_team_channel_and_retries_the_same_identit
         .await
         .unwrap_err();
     assert!(again.to_string().contains("WSS relay"), "{again}");
+    assert_eq!(
+        error_json(&again)["agent_add"],
+        json!({"outcome":"before_write","code":"invalid_manager"})
+    );
     let fresh = add(
         &client,
         &manager_hex,
@@ -296,6 +312,10 @@ async fn add_seats_one_agent_without_a_team_channel_and_retries_the_same_identit
         .await
         .unwrap_err();
     assert!(error.to_string().contains("agent_add_differs"), "{error}");
+    assert_eq!(
+        error_json(&error)["agent_add"],
+        json!({"outcome":"before_write","code":"agent_add_differs"})
+    );
     assert!(earlier(Some(&journal), &renamed)
         .unwrap_err()
         .to_string()
@@ -306,10 +326,18 @@ async fn add_seats_one_agent_without_a_team_channel_and_retries_the_same_identit
         .await
         .unwrap_err();
     assert!(error.to_string().contains("agent_add_differs"), "{error}");
-    assert!(earlier(Some(&journal), &moved)
-        .unwrap_err()
-        .to_string()
-        .contains("agent_add_differs"));
+    // The importer checks this after the profile/listing phase. Only the
+    // earlier journal check proves that this invocation has not written.
+    assert_eq!(
+        error_json(&error)["agent_add"],
+        json!({"outcome":"unconfirmed"})
+    );
+    let early = earlier(Some(&journal), &moved).unwrap_err();
+    assert!(early.to_string().contains("agent_add_differs"));
+    assert_eq!(
+        error_json(&early)["agent_add"],
+        json!({"outcome":"before_write","code":"agent_add_differs"})
+    );
     assert_eq!(fake.lock().unwrap().deploys.len(), deploys);
     assert_eq!(fake.lock().unwrap().events.len(), events);
     assert_eq!(Journal::load(&path).unwrap().unwrap().members.len(), 1);

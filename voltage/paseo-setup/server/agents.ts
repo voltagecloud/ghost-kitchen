@@ -54,41 +54,85 @@ const unexpected = "The Ghost Kitchen CLI returned an unexpected result. Check t
 const addTimeout = 15 * 60_000;
 const step = 25_000;
 
-/** Markers of a refusal made before the CLI wrote anything in this attempt. */
-const beforeWrite = [
-  "invalid_agent_plan",
-  "agent_name_taken",
-  "agent_names_unknown",
-  "agent_channel_ineligible",
-  "agent_channel_unknown",
-  "agent_channel_limit",
-  "agent_add_differs",
-  "owner's direct signing key",
-  "WSS relay",
-  "unrecognized subcommand",
-];
+const unconfirmed = "Ghost Kitchen did not confirm the add. Retry: it reuses the same agent key, welcome thread and start request, so it never creates a second agent.";
+const differs = "This host already holds this add's agent with another name or channel. Discard this add to start again.";
+const readFailed = "Your channel or agents could not be read to check this add, so this attempt wrote nothing. Retry.";
+const refusals = new Map<string, { exit: number; message: string }>([
+  ["agent_channel_limit", { exit: 1, message: "A worker can receive mentions in up to 64 channels. Discard this add and turn off Add to all my channels." }],
+  ["agent_name_taken", { exit: 1, message: "Another of your unarchived agents already has this name. Discard this add and choose another name, or archive that agent first, then retry." }],
+  ["agent_channel_ineligible", { exit: 1, message: "The chosen channel is not an active stream or forum channel you can post in. Discard this add and choose another channel." }],
+  ["agent_channel_unknown", { exit: 4, message: readFailed }],
+  ["agent_names_unknown", { exit: 4, message: readFailed }],
+  ["agent_add_differs", { exit: 1, message: differs }],
+  ["invalid_agent_plan", { exit: 1, message: "The Ghost Kitchen CLI refused the name, instructions or harness. Discard this add and check them." }],
+  ["owner_key_required", { exit: 3, message: "Paseo setup requires the owner's direct signing key." }],
+  ["invalid_manager", { exit: 1, message: "Check the Sandbox manager public key and WSS relay before retrying." }],
+]);
+const addError = z.object({
+  error: z.string(),
+  message: z.string(),
+  retryable: z.literal(false),
+  agent_add: z.unknown().optional(),
+});
+const addOutcome = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("before_write"), code: z.string().min(1) }).strict(),
+  z.object({ outcome: z.literal("unconfirmed") }).strict(),
+]);
+const uncertain = { beforeWrite: false, message: unconfirmed };
 
-/** Fixed words for a failed add. Raw CLI, manager and relay text never reaches the client. */
-export function addFailure(stderr: string, fallback: (stderr: string) => string): string {
-  if (stderr.includes("agent_channel_limit")) return "A worker can receive mentions in up to 64 channels. Discard this add and turn off Add to all my channels.";
-  if (stderr.includes("agent_name_taken"))
-    return "Another of your unarchived agents already has this name. Discard this add and choose another name, or archive that agent first, then retry.";
-  if (stderr.includes("agent_channel_ineligible"))
-    return "The chosen channel is not an active stream or forum channel you can post in. Discard this add and choose another channel.";
-  if (stderr.includes("agent_channel_unknown") || stderr.includes("agent_names_unknown"))
-    return "Your channel or agents could not be read to check this add, so this attempt wrote nothing. Retry.";
-  if (stderr.includes("agent_add_differs"))
-    return "This host already holds this add's agent with another name or channel. Discard this add to start again.";
-  if (stderr.includes("invalid_agent_plan"))
-    return "The Ghost Kitchen CLI refused the name, instructions or harness. Discard this add and check them.";
-  if (stderr.includes("unrecognized subcommand") || stderr.includes("unexpected argument"))
-    return "This Ghost Kitchen Setup bundle's CLI cannot add agents. Install the matching bundle.";
-  if (stderr.includes("journal") || stderr.includes("another import"))
-    return "The local agent journal on this host is unavailable or busy. Keep it and retry from this host.";
-  const shared = fallback(stderr);
-  return shared.startsWith("Ghost Kitchen did not complete")
-    ? "Ghost Kitchen did not confirm the add. Retry: it reuses the same agent key, welcome thread and start request, so it never creates a second agent."
-    : shared;
+// Old CLIs put the code first. The same agent_add_differs prefix was also
+// emitted after profile publication, so only the two early forms qualify.
+function legacyRefusal(message: string): string | undefined {
+  if (message === "auth error: Paseo pairing and setup require the owner's direct signing key") return "owner_key_required";
+  if (message.startsWith("pairing requires a WSS relay, but the relay is ")) return "invalid_manager";
+  if (message === "agent_add_differs: this add ID already belongs to an agent with another name or channel" ||
+      message === "agent_add_differs: this add already created an agent with another name") return "agent_add_differs";
+  return /^(invalid_agent_plan|agent_name_taken|agent_names_unknown|agent_channel_ineligible|agent_channel_unknown|agent_channel_limit): .+$/u.exec(message)?.[1];
+}
+
+// Only the final error can speak for this invocation. A structured outcome
+// takes precedence over human text, even when the outcome is unfamiliar.
+function addFailure({ code, stderr }: Result, fallback: AgentsHost["failure"]) {
+  if (!code) return uncertain;
+  const text = stderr.trimEnd();
+  const line = text.slice(text.lastIndexOf("\n") + 1).trimStart();
+  let message = line;
+  let refusal: string | undefined;
+  if (line.startsWith("{")) {
+    let record: unknown;
+    try { record = JSON.parse(line); } catch { return uncertain; }
+    const parsed = addError.safeParse(record);
+    if (!parsed.success) return uncertain;
+    const error = parsed.data;
+    message = error.message;
+    if ("agent_add" in error) {
+      const detail = addOutcome.safeParse(error.agent_add);
+      if (!detail.success) return uncertain;
+      if (detail.data.outcome === "before_write") refusal = detail.data.code;
+    } else {
+      refusal = legacyRefusal(message);
+    }
+    if (refusal && error.error !== (code === 1 ? "user_error" : code === 3 ? "auth_error" : "error")) return uncertain;
+  } else {
+    if (/^error: (unrecognized subcommand|unexpected argument) /u.test(text)) {
+      const usage = /^Usage: buzz paseo(?: agent(?: add)?)? /mu.test(text);
+      return { beforeWrite: code === 2 && usage, message: "This Ghost Kitchen Setup bundle's CLI cannot add agents. Install the matching bundle." };
+    }
+    if (line !== text || /[{"\[]/u.test(line)) return uncertain;
+    refusal = legacyRefusal(line);
+  }
+  if (refusal) {
+    const known = refusals.get(refusal);
+    return known?.exit === code ? { beforeWrite: true, message: known.message } : uncertain;
+  }
+  // Guidance alone must never change the saved sent state.
+  if (message === "agent_add_differs: this add already uses another channel")
+    return { beforeWrite: false, message: differs };
+  if (message.includes("journal") || message.includes("another import"))
+    return { beforeWrite: false, message: "The local agent journal on this host is unavailable or busy. Keep it and retry from this host." };
+  if (message.includes("agent_channel_limit")) return uncertain; // Shared guidance here is for team import.
+  const shared = fallback(message);
+  return shared.startsWith("Ghost Kitchen did not complete") ? uncertain : { beforeWrite: false, message: shared };
 }
 
 /** Fixed words for a failed archive or unarchive. */
@@ -263,13 +307,13 @@ export function registerAgents(server: PluginServerContext, host: AgentsHost, st
           );
         } catch {
           // A timeout or lost process: the add may have landed.
-          throw new Error(addFailure("", host.failure));
+          throw new Error(unconfirmed);
         }
-        const { code, stdout, stderr } = result;
+        const { code, stdout } = result;
         if (!stdout) {
-          // This attempt wrote nothing; an earlier one may have.
-          if (beforeWrite.some((marker) => stderr.includes(marker))) sent = pending.sent;
-          throw new Error(addFailure(stderr, host.failure));
+          const failure = addFailure(result, host.failure);
+          if (failure.beforeWrite) sent = pending.sent;
+          throw new Error(failure.message);
         }
         let report;
         try { report = addReport.parse(JSON.parse(stdout)); }

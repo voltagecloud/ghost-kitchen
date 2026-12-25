@@ -12,6 +12,29 @@ pub enum WorkAccountFailure {
     InvalidReply,
 }
 
+/// Evidence for this attempt only. A previous attempt with the same ID may
+/// already have created an agent, even if this one failed validation.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "outcome", content = "code", rename_all = "snake_case")]
+pub enum AgentAddFailure {
+    BeforeWrite(AddRefusal),
+    Unconfirmed,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddRefusal {
+    InvalidAgentPlan,
+    AgentNameTaken,
+    AgentNamesUnknown,
+    AgentChannelIneligible,
+    AgentChannelUnknown,
+    AgentChannelLimit,
+    AgentAddDiffers,
+    OwnerKeyRequired,
+    InvalidManager,
+}
+
 #[derive(Debug, Error)]
 pub enum CliError {
     /// Invalid argument or flag value — user error
@@ -57,9 +80,36 @@ pub enum CliError {
         message: String,
     },
 
+    #[error("{source}")]
+    AgentAdd {
+        failure: AgentAddFailure,
+        source: Box<CliError>,
+    },
+
     /// Catch-all for unexpected failures
     #[error("{0}")]
     Other(String),
+}
+
+impl CliError {
+    pub(crate) fn before_agent_write(self, code: AddRefusal) -> Self {
+        Self::AgentAdd {
+            failure: AgentAddFailure::BeforeWrite(code),
+            source: Box::new(self),
+        }
+    }
+
+    /// The importer can fail after publishing a profile or listing. Only
+    /// explicit preflight refusals from inside its journal lock are safe.
+    pub(crate) fn unconfirmed_agent_add(self) -> Self {
+        match self {
+            Self::AgentAdd { .. } => self,
+            source => Self::AgentAdd {
+                failure: AgentAddFailure::Unconfirmed,
+                source: Box::new(source),
+            },
+        }
+    }
 }
 
 /// Walk the full `std::error::Error::source()` chain on a `reqwest::Error`
@@ -107,6 +157,7 @@ pub fn is_retryable_error(e: &CliError) -> bool {
 /// 4=other, 5=write conflict (NIP-33 dominated head).
 pub fn exit_code(e: &CliError) -> i32 {
     match e {
+        CliError::AgentAdd { source, .. } => exit_code(source),
         CliError::Usage(_) => 1,
         CliError::Relay { status, .. } => {
             if *status == 401 || *status == 403 {
@@ -133,6 +184,12 @@ pub fn print_error(e: &CliError) {
 
 pub(crate) fn error_json(e: &CliError) -> serde_json::Value {
     let category = match e {
+        CliError::AgentAdd { failure, source } => {
+            let mut record = error_json(source);
+            record["agent_add"] = serde_json::json!(failure);
+            record["retryable"] = false.into();
+            return record;
+        }
         CliError::Usage(_) => "user_error",
         CliError::Relay { status, .. } => {
             if *status == 401 || *status == 403 {

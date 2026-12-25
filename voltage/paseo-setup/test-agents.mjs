@@ -123,6 +123,7 @@ function fakeCli() {
       const body = JSON.parse(input);
       const failure = cli.fail.add;
       delete cli.fail.add;
+      if (failure && typeof failure === "object") return failure;
       if (failure === "lost") {
         // The add landed, but its reply was lost.
         cli.adds.set(id, { ...body, deployed: true });
@@ -141,7 +142,7 @@ function fakeCli() {
         warnings: [],
       };
       if (deployed && !known) cli.agents.push(record(NEW, body.name));
-      return { code: deployed && failure !== "channel" ? 0 : 4, stdout: JSON.stringify(report), stderr: deployed ? "" : "SECRET_RELAY_TEXT" };
+      return { code: deployed && failure !== "channel" ? 0 : 4, stdout: JSON.stringify(report), stderr: deployed ? "" : refusal("agent_names_unknown", "error") };
     }
     if (action === "archive" || action === "unarchive") {
       const failure = cli.fail.archive;
@@ -224,6 +225,8 @@ test("secondary membership refusal keeps a running agent retryable", async () =>
   assert.doesNotMatch(p.state.job.message, /SECRET|did not confirm its first start/);
   const { pending } = await p.rpc("read");
   assert.equal(pending.agent, NEW);
+  assert.equal(pending.sent, true);
+  assert.equal(adds(cli).length, 1);
   await p.rpc("add", { plan: pending.plan });
   await p.settle();
   assert.equal(p.state.job.phase, "done");
@@ -283,6 +286,98 @@ test("a refusal before any write keeps the add unsent, and discard says nothing 
   assert.equal(pending.agent, null);
   assert.deepEqual(await p.rpc("discard"), { message: "Ghost Kitchen Setup forgot this add. Nothing was created." });
   assert.equal((await p.rpc("read")).pending, null);
+});
+
+function refusal(code, error = "user_error") {
+  return JSON.stringify({
+    error, retryable: false, message: "agent_channel_unknown: SECRET_RELAY_TEXT",
+    agent_add: { outcome: "before_write", code },
+  });
+}
+
+test("only a confirmed refusal for this attempt clears sent, using the final code for guidance", async () => {
+  const cli = fakeCli();
+  const p = plugin(cli, join(root, "adds-typed"));
+  cli.fail.add = { code: 1, stdout: "", stderr: "agent_channel_limit: progress\n" + refusal("agent_name_taken") };
+  await p.rpc("add", { plan: plan() });
+  await p.settle();
+  const { pending } = await p.rpc("read");
+  assert.equal(pending.sent, false);
+  assert.match(pending.error, /already has this name/);
+  assert.doesNotMatch(pending.error, /SECRET|mentions|could not be read/);
+  assert.deepEqual(adds(cli).map(call => call.args[3]), ["--id=" + pending.id]);
+});
+
+test("older CLI final errors retain preflight and journal guidance", async () => {
+  for (const [label, code, stderr, sent, guidance] of [
+    ["legacy-json", 1, JSON.stringify({ error: "user_error", retryable: false, message: "agent_name_taken: SECRET_RELAY_TEXT" }), false, /already has this name/],
+    ["old-bundle", 2, "error: unrecognized subcommand 'agent'\n\nUsage: buzz paseo <COMMAND>", false, /Install the matching bundle/],
+    ["busy", 4, JSON.stringify({ error: "error", retryable: false, message: "could not open journal lock" }), true, /unavailable or busy/],
+  ]) {
+    const cli = fakeCli();
+    const p = plugin(cli, join(root, "adds-" + label));
+    cli.fail.add = { code, stderr, stdout: "" };
+    await p.rpc("add", { plan: plan() });
+    await p.settle();
+    const { pending } = await p.rpc("read");
+    assert.equal(pending.sent, sent);
+    assert.match(pending.error, guidance);
+    assert.doesNotMatch(pending.error, /SECRET/);
+  }
+});
+
+test("a lost result survives a restart and a later pre-write refusal under the same ID", async () => {
+  const cli = fakeCli();
+  const directory = join(root, "adds-lost-refused");
+  const p = plugin(cli, directory);
+  cli.fail.add = "lost";
+  await p.rpc("add", { plan: plan() });
+  await p.settle();
+  const restarted = plugin(cli, directory);
+  const { pending } = await restarted.rpc("read");
+  assert.equal(pending.sent, true);
+  assert.equal(adds(cli).length, 1);
+  cli.fail.add = { code: 4, stdout: "", stderr: refusal("agent_names_unknown", "error") };
+  await restarted.rpc("add", { plan: pending.plan });
+  await restarted.settle();
+  const { pending: saved } = await restarted.rpc("read");
+  assert.equal(saved.sent, true);
+  assert.equal(saved.id, pending.id);
+  assert.match(saved.error, /this attempt wrote nothing/);
+  assert.deepEqual(adds(cli).map(call => call.args[3]), Array(2).fill("--id=" + pending.id));
+  assert.match((await restarted.rpc("discard")).message, /may have created/);
+});
+
+test("ambiguous results cannot turn a possibly sent add into a safe discard or trigger replay", async () => {
+  const name = refusal("agent_name_taken");
+  const legacy = { error: "user_error", message: "agent_name_taken: SECRET_RELAY_TEXT", retryable: false };
+  for (const [label, code, stderr, stdout = ""] of [
+    ["progress", 1, "agent_channel_limit: progress\nrelay rejected the request"],
+    ["progress-usage", 2, "error: unexpected argument ignored\nrelay disconnected"],
+    ["nested", 1, JSON.stringify({ ...legacy, message: "remote error: agent_name_taken: SECRET_RELAY_TEXT" })],
+    ["after-publication", 1, JSON.stringify({ ...legacy, message: "agent_add_differs: this add already uses another channel" })],
+    ["uncertain", 1, JSON.stringify({ ...legacy, agent_add: { outcome: "unconfirmed" } })],
+    ["unknown", 1, refusal("not_a_known_code")],
+    ["invalid", 1, JSON.stringify({ ...legacy, agent_add: null })],
+    ["truncated", 1, name.slice(0, -2)],
+    ["retryable", 1, JSON.stringify({ ...JSON.parse(name), retryable: true })],
+    ["wrong-error", 1, refusal("agent_name_taken", "error")],
+    ["wrong-exit", 4, name],
+    ["signal", null, name],
+    ["empty-success", 0, name],
+    ["partial-output", 1, name, '{"agents":'],
+  ]) {
+    const cli = fakeCli();
+    const p = plugin(cli, join(root, "adds-" + label));
+    cli.fail.add = { code, stderr, stdout };
+    await p.rpc("add", { plan: plan() });
+    await p.settle();
+    const { pending } = await p.rpc("read");
+    assert.equal(pending.sent, true, label);
+    assert.doesNotMatch(pending.error, /SECRET|wrote nothing|already has this name|64 channels/, label);
+    assert.equal(adds(cli).length, 1, label);
+    assert.match((await p.rpc("discard")).message, /may have created/, label);
+  }
 });
 
 test("an agent created but not started is named by key, and discard says it stays", async () => {
