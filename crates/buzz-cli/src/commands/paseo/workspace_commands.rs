@@ -101,7 +101,7 @@ pub(crate) enum WorkspaceCmd {
         owner: PublicKey,
     },
     /// List verified, active agents of this owner with posting membership
-    /// in the exact owner workspace. A failed roster read is never an empty list.
+    /// in the exact owned or shared workspace. A failed roster read is never an empty list.
     Workers {
         #[arg(long)]
         owner: PublicKey,
@@ -572,12 +572,22 @@ async fn execute(command: WorkspaceCmd, client: &BuzzClient) -> Result<Value, Cl
     }
 }
 
-async fn workspace_workers(
+async fn worker_channel(
     client: &BuzzClient,
     owner: PublicKey,
     directory: &str,
-) -> Result<Value, CliError> {
+) -> Result<Uuid, CliError> {
     let selection = workspaces::load(client, owner).await?;
+    if let Some(channel) = super::shared_workspaces::channel_of_directory(directory) {
+        let owned = selection.workspaces.iter().map(|w| w.channel).collect();
+        let shared = super::shared_workspaces::load_shared(client, owner, &owned).await?;
+        return shared
+            .shared
+            .into_iter()
+            .find(|w| w.channel == channel && w.can_post)
+            .map(|w| w.channel)
+            .ok_or_else(|| CliError::Auth("shared workspace access is unverified".into()));
+    }
     let mut matches = selection
         .workspaces
         .iter()
@@ -587,7 +597,23 @@ async fn workspace_workers(
             "expected one active owner workspace".into(),
         ));
     };
-    let members = super::delegated::read_members(client, workspace.channel)
+    Ok(workspace.channel)
+}
+
+async fn workspace_workers(
+    client: &BuzzClient,
+    owner: PublicKey,
+    directory: &str,
+) -> Result<Value, CliError> {
+    let channel = worker_channel(client, owner, directory).await?;
+    let mut excluded = Vec::new();
+    let owned =
+        super::channel_agents::owned(client, owner, Timestamp::now().as_secs(), &mut excluded)
+            .await?;
+    let archived = crate::commands::agents::fetch_archived_snapshot_with(client, true).await?;
+    // Discovery can be stale by now. Authorize both parties from the same
+    // strongly consistent, relay-signed roster after the other reads.
+    let members = super::delegated::read_members(client, channel)
         .await
         .ok_or_else(|| CliError::Other("workspace roster is unverified".into()))?;
     let can_post = |key| members.iter().any(|(k, role)| *k == key && role.can_post());
@@ -596,18 +622,13 @@ async fn workspace_workers(
             "workspace posting access is unverified".into(),
         ));
     }
-    let mut excluded = Vec::new();
-    let owned =
-        super::channel_agents::owned(client, owner, Timestamp::now().as_secs(), &mut excluded)
-            .await?;
-    let archived = crate::commands::agents::fetch_archived_snapshot_with(client, true).await?;
     let agents: Vec<_> = owned
         .agents
         .iter()
         .filter(|agent| can_post(agent.pubkey) && !archived.contains(&agent.pubkey.to_hex()))
         .map(|agent| json!({"pubkey": agent.pubkey, "name": agent.name}))
         .collect();
-    Ok(json!({"directory": directory, "channel": workspace.channel, "agents": agents}))
+    Ok(json!({"directory": directory, "channel": channel, "agents": agents}))
 }
 
 // Only ASCII letters are case-folded: Unicode names must not transliterate into ASCII.

@@ -1106,6 +1106,9 @@ node "$(dirname "$0")/test-thread-view.mjs"
 node --test "$(dirname "$0")/test-thread-status.mjs"
 node --test "$(dirname "$0")/test-workspace-create.mjs"
 node --test "$(dirname "$0")/test-workspace-roster.mjs"
+node --test "$(dirname "$0")/test-picker.mjs"
+docker run --rm --network none --entrypoint node "$IMAGE" --input-type=module -e \
+  'await import("/usr/local/lib/paseo-buzz/channels/server/picker.mjs");'
 node "$(dirname "$0")/test-threads.mjs"
 node --test "$(dirname "$0")/test-thread-watch.mjs"
 node "$(dirname "$0")/test-speakers.mjs"

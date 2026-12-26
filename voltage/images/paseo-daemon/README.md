@@ -46,7 +46,7 @@ sessions with a saved handle become eligible after five idle minutes, subject
 to the usual pending work, permission, child agent and provider checks.
 Work-account providers and remote bridges retain the upstream timeout.
 
-To choose a specific subscription, start a new conversation and select the account in the provider picker.
+Manage subscriptions in **Ghost Kitchen Setup**. Use **Personal Assistant** in the [hosted chat picker](#hosted-chat-picker) for automatic selection.
 Native conversation histories belong to their respective harnesses. Both assistants use the same owner-scoped relay memory and Ghost Kitchen delegation tools.
 Hosted deployments retain Claude and Codex history in the persistent home; their backup policy covers both harnesses.
 Both hosted assistants can search and open public web pages with their native web tools.
@@ -431,7 +431,7 @@ An agent entry cannot use the id `buzz-threads`.
 | Action in Paseo | Result in Ghost Kitchen |
 | --- | --- |
 | **Import session → Show all**, provider **Ghost Kitchen threads** | Lists every thread of your workspace channels. Opening one replays it with each author labelled. |
-| New agent with **Ghost Kitchen threads** in a workspace | Its first message starts a thread in that workspace's channel. No agent is mentioned. |
+| Explicit **Ghost Kitchen threads** launch in a workspace | Its first message starts a thread in that workspace's channel. No agent is mentioned. |
 | A message without `@Name` | In a thread you or your gateway started with one of your agents, follow-ups keep addressing that agent after it replies. If anyone else has joined the conversation or been addressed, mention the agent explicitly. A plain post then ends with a reminder. |
 | A message with `@Name` of an agent | Wakes that agent, including a teammate's shared agent. The turn stays open until it replies. |
 | A message with a name that matches no member, or several | Fails. Nothing is posted. |
@@ -995,6 +995,35 @@ It checks identity, TLS refusal, Claude-only selection, tool policy, runtime inv
 Separate runtime evidence covers same-Secret replacement and real relay session list/load.
 A developer must still perform the staging acceptance steps in the shared runbook.
 
+## Hosted chat picker
+
+On desktop and mobile, open a workspace and start a chat. Choose
+**Personal Assistant** for automatic routing or select a named Buzz worker.
+Paseo 0.22.4 requires a first selection on a fresh client and can remember
+the last selection. Check the displayed recipient before sending. If a saved
+account is unavailable, choose again from the current catalog.
+Workers need verified posting access in that workspace. Duplicate names
+start with a stable identifier so they remain distinct on narrow screens.
+Account labels, model choices and usage belong in Setup and diagnostics.
+
+The pinned Paseo adapter projects browser and mobile provider snapshots
+through `channels/server/picker.mjs`. It suppresses underlying provider
+updates on those sockets. Reopening or refreshing the picker can fetch a
+new roster. The session resolves the selection again at send time against
+the actual workspace, live grants and the daemon's applied bindings. If
+access changed, refresh and select again. An unavailable roster omits
+workers. A failed workspace check stops the launch. A subscription limit
+follows the existing [assistant policy](#native-agent-profiles).
+
+The catalog is presentation only. Explicit CLI and MCP launches, credentials,
+legacy chats and the provider registry keep their existing permissions and
+identities. The synthetic `buzz.chat.*` catalog ID changes when the set
+of recipients changes. A stale draft must be reselected so a missing worker
+cannot quietly fall back to Personal Assistant.
+To roll out, update the hosted daemon image and reconnect the clients.
+To roll back, restore the previous image and reopen any unsent drafts.
+No new service, storage migration or relay change is required.
+
 ## Native Agent Profiles
 
 The stock Agent Profiles screen shows **Personal Assistant** when the daemon has an enrolled owner and at least one enabled personal provider.
@@ -1010,7 +1039,7 @@ Existing conversations, usage records and delegated worker links keep their orig
 
 Each configured owned Ghost Kitchen worker has a separate managed profile using its existing provider ID and the `buzz` model.
 The `buzz-threads` bridge has no managed profile.
-Profile selection uses the stock desktop and mobile picker; the selected workspace still determines channel routing.
+The selected workspace determines channel routing. Native profiles remain stored independently of the hosted chat choices.
 
 Startup copies only native profiles and their ownership ledger from the retained home into the new hosted configuration.
 It does not restore old provider overrides or tool policies.

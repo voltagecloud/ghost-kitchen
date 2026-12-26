@@ -4,6 +4,8 @@
 // Usage: node test-assistant-continuation-daemon.mjs [@getpaseo/server directory]
 import assert from "node:assert/strict";
 import { drainTurn } from "./test-assistant-stream.mjs";
+import { createRequire } from "node:module";
+import { buzzProviders } from "./providers.mjs";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -23,10 +25,25 @@ const b = `wa_${"b".repeat(26)}`;
 const waA = providerIdFor(a);
 const waB = providerIdFor(b);
 
+const workspace = path.join(work, "workspaces", "docs");
+const worker = { id: "reviewer", agent: "e".repeat(64), label: "Ada" };
+const membersFile = path.join(work, "members.json");
+const membership = agents => writeFile(membersFile, JSON.stringify({
+  directory: "docs", channel: "11111111-2222-4333-8444-555555555555", agents,
+}));
+await mkdir(workspace, { recursive: true });
+await membership([{ pubkey: worker.agent, name: worker.label }]);
+process.env.BUZZ_PASEO_AGENTS_FILE = path.join(work, "agents.json");
+await writeFile(process.env.BUZZ_PASEO_AGENTS_FILE, JSON.stringify([worker]));
+
 await mkdir(binDir, { recursive: true });
 const buzzStub = path.join(binDir, "buzz");
 await writeFile(buzzStub, `#!/bin/sh
 set -eu
+if [ "$*" = "paseo workspace workers --owner ${owner} --directory docs" ]; then
+  cat ${JSON.stringify(membersFile)}
+  exit 0
+fi
 if [ "$*" = "--format json paseo work-accounts roster" ]; then
   cat ${JSON.stringify(rosterFile)}
   exit 0
@@ -73,6 +90,7 @@ await writeFile(path.join(work, "config.json"), JSON.stringify({
   },
   agents: {
     providers: {
+      ...buzzProviders([worker], owner, []),
       "buzz-assistant": {
         extends: "acp", enabled: true, label: "Personal Assistant",
         command: [NODE, "--version"],
@@ -114,8 +132,11 @@ const logger = createRootLogger({ level: "silent" });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const textOf = (prompt) => typeof prompt === "string" ? prompt : prompt.map((block) => block.text ?? "").join("\n");
 
-const prompts = { [waA]: [], [waB]: [], claude: [] };
-const completed = { [waA]: 0, [waB]: 0, claude: 0 };
+const prompts = { reviewer: [], [waA]: [], [waB]: [], claude: [] };
+const completed = { reviewer: 0, [waA]: 0, [waB]: 0, claude: 0 };
+// Workspace naming can use the same provider and include the user's first message.
+// Count foreground sends across all sessions so a second launch also fails the test.
+const foreground = [];
 const closedProviders = [];
 
 class ScriptedSession extends MockLoadTestAgentSession {
@@ -126,13 +147,18 @@ class ScriptedSession extends MockLoadTestAgentSession {
     const provider = this.providerId;
     const text = textOf(prompt);
     const turnId = randomUUID();
-    prompts[provider].push(text);
+    const turn = { sessionId: this.id, provider, turnId, text, completed: false };
+    if (!this.internal) {
+      foreground.push(turn);
+      prompts[provider].push(text);
+    }
     void (async () => {
       await sleep(5);
       this.emit({ type: "turn_started", provider, turnId });
       this.emit({ type: "timeline", provider, turnId, item: { type: "assistant_message", text: `${provider} reply`, messageId: randomUUID() } });
       this.emit({ type: "turn_completed", provider, turnId });
-      completed[provider] += 1;
+      turn.completed = true;
+      if (!this.internal) completed[provider] += 1;
     })();
     return { turnId };
   }
@@ -151,6 +177,7 @@ class ScriptedClient extends MockLoadTestAgentClient {
   async createSession(config) {
     const session = new ScriptedSession({ config, sessionId: randomUUID(), history: [], logger });
     session.providerId = this.providerId;
+    session.internal = config.internal === true;
     return session;
   }
 }
@@ -175,6 +202,7 @@ try {
     agentClients: {
       [waA]: new ScriptedClient(waA),
       [waB]: new ScriptedClient(waB),
+      reviewer: new ScriptedClient("reviewer"),
       claude: new ScriptedClient("claude"),
     },
   }, logger, { lazyTerminalWorker: true });
@@ -203,7 +231,7 @@ try {
     cwd: work,
   });
   const agentId = created.agentId;
-  await until("initial turn on waA", () => completed[waA] >= 1 && agentManager.getAgent(agentId)?.status !== "running");
+  await until("initial turn on waA", () => completed[waA] >= 1 && agentManager.getAgent(agentId)?.lifecycle === "idle");
   assert.equal(agentManager.getAgent(agentId).provider, waA);
   assert.equal(prompts[waA].length, 1);
 
@@ -213,7 +241,7 @@ try {
     { id: b, provider: "claude", alias: "Claude B", status: "ready", token: true },
   ]);
   await drainTurn("first B turn", () => agentManager.streamAgent(agentId, "Continue on backup subscription"), waB);
-  await until("continuation turn on waB", () => completed[waB] >= 1 && agentManager.getAgent(agentId)?.status !== "running");
+  await until("continuation turn on waB", () => completed[waB] >= 1 && agentManager.getAgent(agentId)?.lifecycle === "idle");
   assert.equal(agentManager.getAgent(agentId).provider, waB, "same visible chat moved to waB");
   assert.equal(prompts[waA].length, 1, "original prompt was never replayed on waA");
   assert.equal(prompts[waB].length, 1, "continuation turn ran once on waB");
@@ -242,14 +270,112 @@ try {
   assert.equal(prompts[waB].length, 2, "revocation cannot submit to B");
   assert.equal(completed[waB], 2);
 
-  // 5. Explicit provider chat without buzz.assistant label bypasses router even when roster fails.
+  // Check both real client handshakes, not a plugin-only RPC or a parallel launcher.
+  const require = createRequire(path.resolve(root, "package.json"));
+  const { DaemonClient } = await import(pathToFileURL(require.resolve("@getpaseo/client/internal/daemon-client")));
+  for (const clientType of ["browser", "mobile"]) {
+    const client = new DaemonClient({
+      url: `ws://127.0.0.1:${port}/ws`, clientType, clientId: "picker-" + clientType,
+      appVersion: "0.22.4", password: "test",
+    });
+    try {
+      await client.connect();
+      const { entries } = await client.getProvidersSnapshot({ cwd: workspace });
+      assert.equal(entries.length, 1);
+      assert.match(entries[0].provider, /^buzz\.chat\.[a-f0-9]{32}$/);
+      const [personal, ada] = entries[0].models;
+      assert.deepEqual(entries[0].models.map(m => m.label), ["Personal Assistant", "Ada"]);
+      assert.deepEqual(entries[0].models.map(m => m.description), ["", ""]);
+      assert.doesNotMatch(JSON.stringify(entries), /wa-|Gem A|Claude B|ten-second-stream|reviewer/);
+      for (const provider of [waA, "reviewer"]) {
+        const before = foreground.length;
+        await assert.rejects(() => client.createAgent({
+          config: { cwd: workspace, provider, model: "buzz" },
+          initialPrompt: "Stale saved recipient",
+        }), /Choose Personal Assistant/);
+        assert.equal(foreground.length, before);
+      }
+      for (const choice of [personal, ada]) {
+        const expected = choice === personal ? waA : "reviewer";
+        const before = foreground.length;
+        const first = "First " + clientType + " message to " + choice.label;
+        const send = () => client.createAgent({
+          config: { cwd: workspace, provider: choice.provider, model: choice.id },
+          initialPrompt: first,
+        });
+        if (choice === ada) {
+          // Reuse the same ID between catalog resolution and native acquisition.
+          const acquire = agentManager.requireAvailableClient;
+          const original = agentManager.clients.get("reviewer");
+          let rebound = false;
+          try {
+            agentManager.requireAvailableClient = function (options) {
+              if (options.provider === "reviewer") {
+                rebound = true;
+                this.registerClient("reviewer", new ScriptedClient("reviewer"));
+              }
+              return acquire.call(this, options);
+            };
+            await assert.rejects(send, /changed during launch/);
+            assert.equal(rebound, true);
+            assert.equal(foreground.length, before);
+          } finally {
+            agentManager.requireAvailableClient = acquire;
+            agentManager.registerClient("reviewer", original);
+          }
+        }
+        const chat = await send();
+        assert.equal(chat.provider, expected);
+        await until(clientType + " first reply", () => foreground[before]?.completed &&
+          agentManager.getAgent(chat.id)?.lifecycle === "idle");
+        const turn = foreground[before];
+        assert.equal(turn.sessionId, agentManager.getAgent(chat.id).session.id);
+        assert.equal(turn.provider, expected);
+        assert.ok(turn.text.includes(first));
+        const history = await client.fetchAgentTimeline(chat.id);
+        assert.equal(history.error, null);
+        assert.equal(history.agentId, chat.id);
+        const sent = history.entries.filter(entry => entry.item.type === "user_message");
+        assert.deepEqual(sent.map(entry => entry.item.text), [first]);
+        const replies = history.entries.filter(entry => entry.item.type === "assistant_message");
+        assert.equal(replies.length, 1);
+        assert.equal(replies[0].turnId, turn.turnId);
+        assert.equal(replies[0].item.text, expected + " reply");
+        assert.equal(foreground.length, before + 1, "exactly one foreground send");
+        if (choice === ada) {
+          await membership([]);
+          await assert.rejects(send, /no longer available/);
+          const refreshed = await client.getProvidersSnapshot({ cwd: workspace });
+          assert.deepEqual(refreshed.entries[0].models.map(m => m.label), ["Personal Assistant"]);
+          assert.notEqual(refreshed.entries[0].provider, personal.provider);
+          await assert.rejects(() => client.createAgent({
+            config: { cwd: workspace, provider: personal.provider, model: "auto" },
+            initialPrompt: "Stale catalog default",
+          }), /no longer available/);
+          assert.equal(prompts.reviewer.length, clientType === "browser" ? 1 : 2);
+          assert.equal(foreground.length, before + 1, "a revoked choice cannot send on any provider");
+        }
+      }
+      await membership([{ pubkey: worker.agent, name: worker.label }]);
+    } finally {
+      await client.close();
+    }
+  }
+  console.log("PASS: stock browser and mobile picker, automatic and named first replies, revoked draft blocked");
+
+  // 5. Legacy / explicit diagnostic chat without buzz.assistant label preserves
+  // its own history and bypasses router even when the subscription roster fails.
   await rm(rosterFile, { force: true });
   const explicit = await agentManager.createAgent({ provider: "claude", cwd: work, title: "Explicit chat" }, randomUUID(), {});
-  await drainTurn("explicit bypass", () => agentManager.streamAgent(explicit.id, "Explicit turn"), "claude");
-  await until("explicit claude turn", () => completed.claude >= 1);
-  assert.equal(prompts.claude.length, 1);
+  await drainTurn("explicit bypass", () => agentManager.streamAgent(explicit.id, "Explicit turn 1"), "claude");
+  await until("explicit claude turn 1", () => completed.claude >= 1);
+  await drainTurn("explicit follow-up", () => agentManager.streamAgent(explicit.id, "Explicit turn 2"), "claude");
+  await until("explicit claude turn 2", () => completed.claude >= 2);
+  assert.deepEqual(prompts.claude, ["Explicit turn 1", "Explicit turn 2"]);
+  assert.equal(agentManager.getAgent(explicit.id).provider, "claude", "legacy/explicit chat stays pinned to its explicit provider");
+  assert.equal(agentManager.getAgent(agentId).id, agentId, "Personal Assistant conversation identity stayed subscription-independent");
 
-  console.log("PASS: real Paseo 0.22.4 daemon Personal Assistant continuation, revocation guard, and explicit bypass");
+  console.log("PASS: real Paseo 0.22.4 daemon Personal Assistant continuation, revocation guard, legacy history, and explicit bypass");
 } finally {
   await Promise.race([daemon?.stop().catch(() => {}), sleep(5000)]);
   await rm(work, { recursive: true, force: true });

@@ -954,9 +954,7 @@ async fn targeted_create_does_not_admit_another_live_gateway() {
     server.abort();
 }
 
-#[tokio::test]
-async fn list_with_shared_adds_a_shared_array_and_plain_list_is_unchanged() {
-    let (client, state, server) = fixture().await;
+fn shared_workspace(client: &BuzzClient, state: &Arc<Mutex<Relay>>) -> Uuid {
     let mate = Keys::generate();
     let shared = Uuid::from_u128(7);
     let reader = client.keys().public_key();
@@ -990,6 +988,72 @@ async fn list_with_shared_adds_a_shared_array_and_plain_list_is_unchanged() {
             .unwrap();
         state.heads.push(record);
     }
+    shared
+}
+
+#[tokio::test]
+async fn shared_workers_require_explicit_posting_roles_for_both_parties() {
+    let (client, state, server) = fixture().await;
+    let shared = shared_workspace(&client, &state);
+    let owner = client.keys().public_key();
+    let worker = Keys::generate();
+    let key = worker.public_key();
+    let lookup = || {
+        execute(
+            WorkspaceCmd::Workers {
+                owner,
+                directory: format!("@{shared}"),
+            },
+            &client,
+        )
+    };
+    {
+        let mut relay = state.lock().unwrap();
+        let auth = buzz_sdk::nip_oa::compute_auth_tag(client.keys(), &key, "").unwrap();
+        relay.heads.push(
+            EventBuilder::new(nostr::Kind::Custom(30177), "{}")
+                .tag(Tag::parse(["d", &key.to_hex()]).unwrap())
+                .sign_with_keys(client.keys())
+                .unwrap(),
+        );
+        relay.heads.push(
+            EventBuilder::new(nostr::Kind::Metadata, r#"{"name":"Casey"}"#)
+                .tag(buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap())
+                .sign_with_keys(&worker)
+                .unwrap(),
+        );
+        relay.rosters[1]["tags"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["p", key.to_hex(), "", "member"]));
+    }
+    assert!(lookup().await.is_err(), "guest viewer");
+    state.lock().unwrap().rosters[1]["tags"][1][3] = json!("member");
+    let result = lookup().await.unwrap();
+    assert_eq!(result["channel"], json!(shared));
+    assert_eq!(result["agents"], json!([{"pubkey":key,"name":"Casey"}]));
+    state.lock().unwrap().rosters[1]["tags"][3][3] = json!("guest");
+    assert_eq!(lookup().await.unwrap()["agents"], json!([]));
+    state.lock().unwrap().rosters[1]["tags"][3] = json!(["p", key.to_hex()]);
+    assert!(lookup().await.is_err(), "missing worker role");
+    state.lock().unwrap().rosters[1]["tags"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert_eq!(lookup().await.unwrap()["agents"], json!([]));
+    state.lock().unwrap().rosters[1]["tags"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    assert!(lookup().await.is_err(), "revoked viewer");
+    assert!(state.lock().unwrap().writes.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn list_with_shared_adds_a_shared_array_and_plain_list_is_unchanged() {
+    let (client, state, server) = fixture().await;
+    let shared = shared_workspace(&client, &state);
     let list = |with_shared| WorkspaceCmd::List {
         owner: None,
         with_archived: false,
