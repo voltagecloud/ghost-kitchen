@@ -5,6 +5,7 @@ use crate::{
     relay, resolve_agent_owner, PromptContext,
 };
 use anyhow::Result;
+use buzz_persona::runtime::AgentCommand;
 use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
@@ -215,7 +216,9 @@ fn make_prompt_context(
         coder_parent: None,
         transcript_secrets: std::sync::Arc::new(transcript_secrets),
         transcript_tasks: Default::default(),
-        harness_name: crate::config::normalize_agent_command_identity(&config.agent_command),
+        harness_name: AgentCommand::new(&config.agent_command)
+            .identity()
+            .to_owned(),
         relay_url: config.relay_url.clone(),
     })
 }

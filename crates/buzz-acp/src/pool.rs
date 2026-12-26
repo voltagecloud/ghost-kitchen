@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use buzz_persona::runtime::{AgentRuntime, ReportedSystemPrompt};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
@@ -33,7 +34,7 @@ use crate::acp::{
     extract_fast_mode_config_id, extract_model_config_options, extract_model_state,
     extract_thought_level_config_id, model_in_catalog, parse_fast_mode,
     resolve_model_switch_method, AcpClient, AcpError, EnvVar, McpServer, ModelSwitchMethod,
-    StopReason, SystemPromptTransport, BUZZ_PI_ACP_NAME,
+    StopReason, SystemPromptTransport,
 };
 use crate::config::{compose_scoped_session_title, DedupMode, PermissionMode};
 use crate::observer;
@@ -444,24 +445,25 @@ pub struct OwnedAgent {
     pub protocol_version: u32,
 }
 
-/// Package name reported by `claude-agent-acp` in its `initialize` response.
-/// Any adapter reporting this name supports `_meta.systemPrompt: {append: ...}`
-/// on `session/new` — the feature landed in v0.6.0 (Oct 2025), before the
-/// `@zed-industries/claude-code-acp` → `@agentclientprotocol/claude-agent-acp`
-/// rename, so the new name is a reliable capability gate.
-const CLAUDE_AGENT_ACP_NAME: &str = "@agentclientprotocol/claude-agent-acp";
+/// How the agent that reported `agent_name` accepts a system prompt.
+///
+/// The name an adapter reports in `initialize` is a package name it chose, so
+/// it is parsed on its own alias list — never against the spawn command.
+fn reported_system_prompt(agent_name: &str) -> ReportedSystemPrompt {
+    AgentRuntime::from_reported_name(agent_name).reported_system_prompt()
+}
 
 fn has_system_prompt_support(
     protocol_version: u32,
     agent_name: &str,
     goose_system_prompt_supported: Option<bool>,
 ) -> bool {
-    if agent_name == "goose" {
-        goose_system_prompt_supported == Some(true)
-    } else if agent_name == BUZZ_PI_ACP_NAME || agent_name == CLAUDE_AGENT_ACP_NAME {
-        true
-    } else {
-        protocol_version >= 2
+    match reported_system_prompt(agent_name) {
+        // Goose carries it over its own method, which is probed per process.
+        ReportedSystemPrompt::GooseExtension => goose_system_prompt_supported == Some(true),
+        // `_meta` transports predate protocol v2, so no version gate applies.
+        ReportedSystemPrompt::PiMeta | ReportedSystemPrompt::ClaudeMeta => true,
+        ReportedSystemPrompt::ProtocolField => protocol_version >= 2,
     }
 }
 
@@ -472,15 +474,19 @@ fn session_new_system_prompt<'a>(
     prompt: Option<&'a str>,
 ) -> Option<SystemPromptTransport<'a>> {
     if is_goose {
-        None
-    } else if agent_name == BUZZ_PI_ACP_NAME {
-        prompt.map(SystemPromptTransport::PiMeta)
-    } else if protocol_version < 2 && agent_name != CLAUDE_AGENT_ACP_NAME {
-        None
-    } else if agent_name == CLAUDE_AGENT_ACP_NAME {
-        prompt.map(SystemPromptTransport::ClaudeMeta)
-    } else {
-        prompt.map(SystemPromptTransport::Field)
+        return None;
+    }
+    match reported_system_prompt(agent_name) {
+        ReportedSystemPrompt::PiMeta => prompt.map(SystemPromptTransport::PiMeta),
+        ReportedSystemPrompt::ClaudeMeta => prompt.map(SystemPromptTransport::ClaudeMeta),
+        // Legacy agents take the same content as user-message sections instead.
+        ReportedSystemPrompt::GooseExtension | ReportedSystemPrompt::ProtocolField => {
+            if protocol_version >= 2 {
+                prompt.map(SystemPromptTransport::Field)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1866,7 +1872,7 @@ async fn create_session_and_apply_model(
     // its own `<core-memory>` boundary, shared memory carries `<shared-memory>`,
     // and canvas carries its own `<channel-canvas>` boundary; all are appended
     // with a blank-line separator.
-    let is_goose = agent.agent_name == "goose";
+    let is_goose = AgentRuntime::from_reported_name(&agent.agent_name).is_goose();
     let combined_system_prompt = with_canvas(
         with_huddle_instructions(
             with_shared_memory(

@@ -339,19 +339,25 @@ fn validation_catches_unknown_behavioral_keys() {
 #[test]
 fn model_split_cases() {
     // provider:model
-    let (provider, model) = persona::split_model("anthropic:claude-sonnet-4-20250514");
-    assert_eq!(provider, Some("anthropic"));
-    assert_eq!(model, "claude-sonnet-4-20250514");
+    let parsed = persona::ModelRef::parse("anthropic:claude-sonnet-4-20250514");
+    assert_eq!(
+        parsed.provider.as_ref().map(persona::Provider::as_str),
+        Some("anthropic")
+    );
+    assert_eq!(parsed.model, "claude-sonnet-4-20250514");
 
     // no colon — entire string is model
-    let (provider, model) = persona::split_model("gpt-4o");
-    assert_eq!(provider, None);
-    assert_eq!(model, "gpt-4o");
+    let parsed = persona::ModelRef::parse("gpt-4o");
+    assert_eq!(parsed.provider, None);
+    assert_eq!(parsed.model, "gpt-4o");
 
     // multiple colons — split on first only
-    let (provider, model) = persona::split_model("custom:my:model:v2");
-    assert_eq!(provider, Some("custom"));
-    assert_eq!(model, "my:model:v2");
+    let parsed = persona::ModelRef::parse("custom:my:model:v2");
+    assert_eq!(
+        parsed.provider.as_ref().map(persona::Provider::as_str),
+        Some("custom")
+    );
+    assert_eq!(parsed.model, "my:model:v2");
 }
 
 #[test]

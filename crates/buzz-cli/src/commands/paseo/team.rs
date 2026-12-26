@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use buzz_persona::runtime::AgentRuntime;
 use buzz_session_control::Op;
 use nostr::nips::nip19::ToBech32;
 use nostr::{EventBuilder, Keys, Kind, PublicKey, Tag};
@@ -75,16 +76,15 @@ const BUZZ_AGENT: Harness = Harness {
 
 /// The harness for a snapshot runtime (`codex-voltage`, `claude`, ...), or
 /// Claude Code when the runtime names none of them.
+///
+/// The runtime set itself lives in [`AgentRuntime`]; this maps the one it
+/// resolves to onto the app's Remote workspace harness record.
 pub(super) fn harness(runtime: &str) -> Harness {
-    let runtime = runtime.to_ascii_lowercase();
-    if runtime.contains("codex") {
-        CODEX
-    } else if runtime.contains("buzz-agent") {
-        BUZZ_AGENT
-    } else if runtime.contains("gemini") {
-        GEMINI
-    } else {
-        CLAUDE
+    match AgentRuntime::from_runtime_hint(runtime) {
+        AgentRuntime::Codex(_) => CODEX,
+        AgentRuntime::BuzzAgent(_) => BUZZ_AGENT,
+        AgentRuntime::Agy(_) => GEMINI,
+        _ => CLAUDE,
     }
 }
 

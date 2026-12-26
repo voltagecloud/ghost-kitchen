@@ -270,6 +270,15 @@ pub(crate) enum StandardAdapterKind {
     Codex,
 }
 
+impl From<buzz_persona::runtime::StandardAdapter> for StandardAdapterKind {
+    fn from(adapter: buzz_persona::runtime::StandardAdapter) -> Self {
+        match adapter {
+            buzz_persona::runtime::StandardAdapter::Claude => Self::Claude,
+            buzz_persona::runtime::StandardAdapter::Codex => Self::Codex,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct StandardSessionState {
     published_seq: u64,

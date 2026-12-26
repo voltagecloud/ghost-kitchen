@@ -1,3 +1,6 @@
+use buzz_persona::runtime::CLAUDE_AGENT_ACP_PACKAGE as CLAUDE_AGENT_ACP_NAME;
+use buzz_persona::runtime::PI_ACP_NAME as BUZZ_PI_ACP_NAME;
+
 #[test]
 fn goose_uses_system_prompt_only_after_custom_method_succeeds() {
     assert!(!has_system_prompt_support(2, "goose", None));

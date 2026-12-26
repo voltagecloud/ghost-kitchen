@@ -322,13 +322,75 @@ pub fn split_frontmatter(content: &str) -> Result<(&str, &str), PersonaError> {
     Ok((fm_str, body))
 }
 
-/// Split `"provider:model-id"` into `(Some("provider"), "model-id")`.
+/// The provider half of a [`ModelRef`] — the name before the first colon.
 ///
-/// If there is no colon, returns `(None, full_string)`.
-pub fn split_model(model: &str) -> (Option<&str>, &str) {
-    match model.split_once(':') {
-        Some((provider, id)) => (Some(provider), id),
-        None => (None, model),
+/// A provider is whatever the persona wrote; this type carries it without
+/// interpreting it, so an unknown or future provider round-trips unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Provider(String);
+
+impl Provider {
+    /// Wrap a provider name.
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self(provider.into())
+    }
+
+    /// The provider name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A persona's `model:` value, parsed out of the `"provider:model-id"` grammar.
+///
+/// The first colon separates the two halves; later colons belong to the model
+/// id. A value with no colon is a bare model id with no provider.
+///
+/// ```
+/// use buzz_persona::persona::ModelRef;
+///
+/// let parsed = ModelRef::parse("databricks:gpt-5:preview");
+/// assert_eq!(parsed.provider.as_ref().map(|p| p.as_str()), Some("databricks"));
+/// assert_eq!(parsed.model, "gpt-5:preview");
+/// assert_eq!(parsed.to_string(), "databricks:gpt-5:preview");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelRef {
+    /// The provider, when the value named one.
+    pub provider: Option<Provider>,
+    /// The model id, with any provider prefix removed.
+    pub model: String,
+}
+
+impl ModelRef {
+    /// Parse the `"provider:model-id"` grammar. Never fails: a value with no
+    /// colon is a bare model id.
+    pub fn parse(model: &str) -> Self {
+        match model.split_once(':') {
+            Some((provider, id)) => Self {
+                provider: Some(Provider::new(provider)),
+                model: id.to_owned(),
+            },
+            None => Self {
+                provider: None,
+                model: model.to_owned(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.provider {
+            Some(provider) => write!(f, "{provider}:{}", self.model),
+            None => f.write_str(&self.model),
+        }
     }
 }
 
@@ -565,23 +627,92 @@ You are Full Bot.
 
     #[test]
     fn split_model_with_colon() {
-        let (provider, id) = split_model("openai:gpt-4o");
+        let parsed = ModelRef::parse("openai:gpt-4o");
+        let provider = parsed.provider.as_ref().map(Provider::as_str);
+        let id = parsed.model;
         assert_eq!(provider, Some("openai"));
         assert_eq!(id, "gpt-4o");
     }
 
     #[test]
     fn split_model_without_colon() {
-        let (provider, id) = split_model("gpt-4o");
+        let parsed = ModelRef::parse("gpt-4o");
+        let provider = parsed.provider.as_ref().map(Provider::as_str);
+        let id = parsed.model;
         assert_eq!(provider, None);
         assert_eq!(id, "gpt-4o");
     }
 
     #[test]
     fn split_model_multiple_colons_uses_first() {
-        let (provider, id) = split_model("databricks:gpt-5:preview");
+        let parsed = ModelRef::parse("databricks:gpt-5:preview");
+        let provider = parsed.provider.as_ref().map(Provider::as_str);
+        let id = parsed.model;
         assert_eq!(provider, Some("databricks"));
         assert_eq!(id, "gpt-5:preview");
+    }
+
+    /// `ModelRef::parse` must keep the exact `provider:model` grammar the
+    /// persona format shipped with.
+    #[test]
+    fn model_ref_parse_golden_cases() {
+        for (input, provider, model) in [
+            ("openai:gpt-4o", Some("openai"), "gpt-4o"),
+            ("gpt-4o", None, "gpt-4o"),
+            (
+                "databricks:gpt-5:preview",
+                Some("databricks"),
+                "gpt-5:preview",
+            ),
+            (
+                "anthropic:claude-sonnet-4-20250514",
+                Some("anthropic"),
+                "claude-sonnet-4-20250514",
+            ),
+            ("custom:my:model:v2", Some("custom"), "my:model:v2"),
+            // Degenerate halves are kept verbatim rather than rejected.
+            ("", None, ""),
+            (":", Some(""), ""),
+            (":gpt-4o", Some(""), "gpt-4o"),
+            ("openai:", Some("openai"), ""),
+            (" openai : gpt-4o ", Some(" openai "), " gpt-4o "),
+            ("OpenAI:GPT-4o", Some("OpenAI"), "GPT-4o"),
+            ("ꓘ:모델", Some("ꓘ"), "모델"),
+        ] {
+            let parsed = ModelRef::parse(input);
+            assert_eq!(
+                parsed.provider.as_ref().map(Provider::as_str),
+                provider,
+                "unexpected provider for {input:?}"
+            );
+            assert_eq!(parsed.model, model, "unexpected model for {input:?}");
+        }
+    }
+
+    #[test]
+    fn model_ref_display_round_trips_parse() {
+        for input in [
+            "openai:gpt-4o",
+            "gpt-4o",
+            "databricks:gpt-5:preview",
+            "",
+            ":",
+            ":gpt-4o",
+            "openai:",
+            "ꓘ:모델",
+        ] {
+            let parsed = ModelRef::parse(input);
+            assert_eq!(parsed.to_string(), input, "{input:?} must round-trip");
+            assert_eq!(ModelRef::parse(&parsed.to_string()), parsed);
+        }
+    }
+
+    #[test]
+    fn model_ref_without_provider_displays_the_bare_model() {
+        let parsed = ModelRef::parse("gpt-4o");
+        assert_eq!(parsed.provider, None);
+        assert_eq!(parsed.to_string(), "gpt-4o");
+        assert_eq!(Provider::new("openai").to_string(), "openai");
     }
 
     #[test]

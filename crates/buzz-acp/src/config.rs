@@ -10,6 +10,7 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_REMINDER,
     KIND_WORKFLOW_APPROVAL_REQUESTED,
 };
+use buzz_persona::runtime::AgentRuntime;
 use clap::Parser;
 use clap::ValueEnum;
 use nostr::{Keys, PublicKey};
@@ -1061,67 +1062,7 @@ fn validate_multiple_event_handling(
     Ok(())
 }
 
-pub(crate) fn normalize_agent_command_identity(command: &str) -> String {
-    let normalized = command.trim().replace('\\', "/");
-    let trimmed = normalized.trim_end_matches('/');
-    let basename = trimmed
-        .rsplit('/')
-        .next()
-        .expect("rsplit always yields at least one element");
-    let lower = basename.to_ascii_lowercase();
-    // Windows resolves commands through `.exe` binaries and npm's `.cmd`/`.bat`
-    // shims; all three name the same runtime identity.
-    let stem = [".exe", ".cmd", ".bat"]
-        .iter()
-        .find_map(|extension| lower.strip_suffix(extension))
-        .unwrap_or(&lower);
-    stem.chars()
-        .map(|character| match character {
-            ' ' | '_' => '-',
-            _ => character,
-        })
-        .collect()
-}
-
-fn default_agent_args(command: &str) -> Option<Vec<String>> {
-    match normalize_agent_command_identity(command).as_str() {
-        "goose" => Some(vec!["acp".to_string()]),
-        // Antigravity CLI: `agy acp` is its ACP server. Telemetry stays off in
-        // hosted Sandboxes; the account's model traffic is unaffected.
-        "agy" => Some(vec!["acp".to_string(), "--disable-telemetry".to_string()]),
-        "codex" | "codex-acp" | "claude-agent-acp" | "claude-code-acp" | "claude-code"
-        | "claudecode" | "buzz-agent" => Some(Vec::new()),
-        _ => None,
-    }
-}
-
-/// Per-runtime environment defaults applied when Buzz owns the agent process.
-///
-/// Mirrors [`default_agent_args`]: keyed on the normalized command identity,
-/// with the merge (in `AcpClient::spawn`) giving explicit persona env and
-/// inherited parent env precedence over these defaults.
-///
-/// Hermes: ACP hosts supply session MCP servers explicitly through
-/// `session/new`, but Hermes otherwise starts every profile-configured MCP
-/// server before it responds to `initialize` — which can exhaust the host's
-/// startup budget. Skip that unrelated global startup
-/// by default; an operator or persona can still opt back in by setting the
-/// variable explicitly.
-///
-/// Every runtime: `buzz` event reads (`messages get/thread/search`, `feed get`)
-/// default to the `agent` format, which drops signature material an agent
-/// would otherwise pay for on every history read.
-pub(crate) fn default_agent_env(command: &str) -> &'static [(&'static str, &'static str)] {
-    match normalize_agent_command_identity(command).as_str() {
-        "hermes" | "hermes-agent" | "hermes-acp" => &[
-            AGENT_OUTPUT_FORMAT_ENV,
-            ("HERMES_ACP_SKIP_CONFIGURED_MCP", "1"),
-        ],
-        _ => &[AGENT_OUTPUT_FORMAT_ENV],
-    }
-}
-
-const AGENT_OUTPUT_FORMAT_ENV: (&str, &str) = ("BUZZ_OUTPUT_FORMAT", "agent");
+const AGENT_OUTPUT_FORMAT_ENV: (&str, &str) = buzz_persona::runtime::AGENT_OUTPUT_FORMAT_ENV;
 
 /// Resolve the CLI format for MCP servers that filter inherited environment.
 /// Match `AcpClient::spawn`: parent env wins, then the last persona value,
@@ -1161,9 +1102,8 @@ pub(crate) fn agent_output_format(extra_env: &[(String, String)]) -> String {
 ///
 /// Handles `ws://`, `wss://`, `http://`, and `https://` schemes.
 pub fn codex_network_env(agent_command: &str, relay_url: &str) -> Option<(String, String)> {
-    match normalize_agent_command_identity(agent_command).as_str() {
-        "codex" | "codex-acp" => {}
-        _ => return None,
+    if !AgentRuntime::from_command(agent_command).needs_network_env() {
+        return None;
     }
 
     // Validate the relay URL before injecting broader network access. On parse failure,
@@ -1200,12 +1140,12 @@ pub fn normalize_agent_args(command: &str, agent_args: Vec<String>) -> Vec<Strin
         .filter(|arg| !arg.is_empty())
         .collect::<Vec<_>>();
 
-    let Some(default_args) = default_agent_args(command) else {
+    let Some(default_args) = AgentRuntime::from_command(command).default_args() else {
         return normalized;
     };
 
     if normalized.is_empty() {
-        return default_args;
+        return default_args.iter().copied().map(str::to_owned).collect();
     }
 
     // Older callers relied on the Goose-specific default even for runtimes like
@@ -1213,7 +1153,7 @@ pub fn normalize_agent_args(command: &str, agent_args: Vec<String>) -> Vec<Strin
     // providers so desktop- and env-based launches behave the same way.
     if normalized.len() == 1 && normalized[0].eq_ignore_ascii_case("acp") && default_args.is_empty()
     {
-        return default_args;
+        return Vec::new();
     }
 
     normalized
@@ -1966,6 +1906,7 @@ fn rule_applies_to_channel(rule: &SubscriptionRule, channel_id: Uuid) -> bool {
 mod tests {
     use super::*;
     use crate::filter::{ChannelScope, SubscriptionRule};
+    use buzz_persona::runtime::AgentCommand;
     use clap::{Parser, ValueEnum};
 
     #[test]
@@ -2465,43 +2406,34 @@ mod tests {
         );
     }
 
+    /// The harness publishes `AgentCommand::identity` as its `harness_name`,
+    /// so this golden test pins every case the old in-crate normalizer had.
     #[test]
     fn normalize_agent_command_identity_variants() {
-        assert_eq!(normalize_agent_command_identity("goose"), "goose");
-        assert_eq!(
-            normalize_agent_command_identity("C:\\Program Files\\Goose\\goose.exe"),
-            "goose"
-        );
-        assert_eq!(
-            normalize_agent_command_identity("/usr/local/bin/codex-acp"),
-            "codex-acp"
-        );
-        assert_eq!(normalize_agent_command_identity("/usr/local/bin/"), "bin");
-        assert_eq!(
-            normalize_agent_command_identity("Claude_Code"),
-            "claude-code"
-        );
-        assert_eq!(
-            normalize_agent_command_identity("Claude Code"),
-            "claude-code"
-        );
-        assert_eq!(normalize_agent_command_identity("Goose.EXE"), "goose");
+        let identity = |command: &str| AgentCommand::new(command).identity().to_owned();
+        assert_eq!(identity("goose"), "goose");
+        assert_eq!(identity("C:\\Program Files\\Goose\\goose.exe"), "goose");
+        assert_eq!(identity("/usr/local/bin/codex-acp"), "codex-acp");
+        assert_eq!(identity("/usr/local/bin/"), "bin");
+        assert_eq!(identity("Claude_Code"), "claude-code");
+        assert_eq!(identity("Claude Code"), "claude-code");
+        assert_eq!(identity("Goose.EXE"), "goose");
         // Windows npm shims resolve to `.cmd`/`.bat` wrappers.
         assert_eq!(
-            normalize_agent_command_identity(r"C:\Users\test\AppData\Roaming\npm\hermes-acp.cmd"),
+            identity(r"C:\Users\test\AppData\Roaming\npm\hermes-acp.cmd"),
             "hermes-acp"
         );
         assert_eq!(
-            normalize_agent_command_identity(r"C:\Tools\Hermes\HERMES-AGENT.BAT"),
+            identity(r"C:\Tools\Hermes\HERMES-AGENT.BAT"),
             "hermes-agent"
         );
         // Non-ASCII must not panic.
-        assert_eq!(normalize_agent_command_identity("my-agënt"), "my-agënt");
+        assert_eq!(identity("my-agënt"), "my-agënt");
         // Edge cases: empty, whitespace-only, bare separators.
-        assert_eq!(normalize_agent_command_identity(""), "");
-        assert_eq!(normalize_agent_command_identity("   "), "");
-        assert_eq!(normalize_agent_command_identity("/"), "");
-        assert_eq!(normalize_agent_command_identity("///"), "");
+        assert_eq!(identity(""), "");
+        assert_eq!(identity("   "), "");
+        assert_eq!(identity("/"), "");
+        assert_eq!(identity("///"), "");
     }
 
     #[test]
@@ -2515,7 +2447,7 @@ mod tests {
             r"C:\Users\test\AppData\Roaming\npm\hermes-acp.cmd",
         ] {
             assert_eq!(
-                default_agent_env(command),
+                AgentRuntime::from_command(command).default_env(),
                 &[
                     ("BUZZ_OUTPUT_FORMAT", "agent"),
                     ("HERMES_ACP_SKIP_CONFIGURED_MCP", "1"),
@@ -2525,7 +2457,7 @@ mod tests {
         }
         for command in ["goose", "codex-acp", "claude-agent-acp", "buzz-agent", ""] {
             assert_eq!(
-                default_agent_env(command),
+                AgentRuntime::from_command(command).default_env(),
                 &[("BUZZ_OUTPUT_FORMAT", "agent")],
                 "non-Hermes command must only get the shared env defaults: {command}"
             );

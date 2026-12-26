@@ -40,6 +40,13 @@ fn snapshot_parsing_and_harness_mapping() {
         ("gemini", "gemini"),
         ("goose", "claude"),
         ("", "claude"),
+        // Still the fuzzy `contains` match the snapshot runtimes rely on.
+        ("voltage-codex-acp", "codex"),
+        ("CODEX-Voltage", "codex"),
+        ("gemini-3-pro", "gemini"),
+        ("buzz-agent-nightly", "buzz-agent"),
+        ("claude-opus", "claude"),
+        ("hermes", "claude"),
     ] {
         assert_eq!(harness(runtime).id, expected, "{runtime}");
     }
@@ -74,6 +81,31 @@ fn snapshot_parsing_and_harness_mapping() {
         parse_snapshot(&value.to_string(), None).unwrap().members[0].name,
         "Frigg"
     );
+}
+
+/// Each harness record names the same runtime the shared table does, so the
+/// CLI-visible `id` and the spawn `command` cannot drift apart.
+#[test]
+fn harness_records_agree_with_the_shared_runtime_table() {
+    for record in [CLAUDE, CODEX, GEMINI, BUZZ_AGENT] {
+        let runtime = AgentRuntime::from_harness_label(record.id)
+            .unwrap_or_else(|| panic!("no runtime for harness {}", record.id));
+        assert_eq!(runtime.harness_label(), Some(record.id));
+        assert_eq!(
+            AgentRuntime::from_command(record.command),
+            runtime,
+            "{} command",
+            record.id
+        );
+        assert_eq!(harness(record.id), record, "{}", record.id);
+    }
+    // The ids the app sends, and nothing else.
+    for unknown in ["", "goose", "Claude", "claude-code", "agy", "hermes"] {
+        assert!(
+            AgentRuntime::from_harness_label(unknown).is_none(),
+            "{unknown}"
+        );
+    }
 }
 
 #[test]
@@ -1407,4 +1439,149 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
     .contains("original enrolled host"));
     assert!(!saved.to_string().contains("nsec"));
     assert!(!saved.to_string().contains("auth_tag"));
+}
+
+#[tokio::test]
+async fn saved_launch_aliases_and_paths_require_replace_unknown_confirmation() {
+    let owner = Keys::generate();
+    let manager_keys = Keys::generate();
+    let fake = Arc::new(Mutex::new(Fake {
+        manager: Some(manager_keys.clone()),
+        ..Fake::default()
+    }));
+    let address = serve(fake).await;
+    let client = BuzzClient::new(format!("http://{address}"), owner.clone(), None, None).unwrap();
+    let manager = Manager {
+        relay: format!("ws://{address}"),
+        owner: owner.clone(),
+        manager: manager_keys.public_key(),
+    };
+
+    for unknown_command in ["codex", "/opt/codex-acp", "claude-code"] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut team = parse_snapshot(&snapshot(), None).unwrap();
+        team.members.truncate(1);
+        import(
+            &client,
+            &manager,
+            &team,
+            Options {
+                adopt_journal_manager: false,
+                first_channel_only: false,
+                keep_private: true,
+                channel: None,
+                model: None,
+                journal_dir: directory.path().into(),
+                existing_channel: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let path = Journal::path(
+            directory.path(),
+            "Asgard",
+            client.relay_url(),
+            &owner.public_key().to_hex(),
+        );
+        let journal = Journal::load(&path).unwrap().unwrap();
+        let agent = PublicKey::from_hex(&journal.members[0].pubkey).unwrap();
+        let state_file = agent_settings::state_path(&path, &journal, &agent.to_hex());
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        record["state"]["last_launch"] = json!({
+            "command": unknown_command,
+            "args": [],
+            "env": {},
+            "policy_env": {},
+            "owner_pubkey": owner.public_key().to_hex(),
+        });
+        std::fs::write(&state_file, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let member_name = &journal.members[0].name;
+        assert_eq!(
+            agent_settings::confirmed_runtime(&path, &journal, member_name).unwrap(),
+            None,
+            "confirmed_runtime must return None for {unknown_command:?}"
+        );
+
+        let show = agent_settings::run(
+            &client,
+            &manager,
+            directory.path(),
+            &agent,
+            agent_settings::AgentSettingsAction::Show,
+        )
+        .await
+        .unwrap();
+        assert_eq!(show["known"], false, "Show known for {unknown_command:?}");
+        assert_eq!(
+            show["applied"],
+            Value::Null,
+            "Show applied for {unknown_command:?}"
+        );
+
+        let without_confirm = json!({
+            "revision": 0,
+            "replace_unknown": false,
+            "settings": {
+                "runtime": "codex",
+                "model": "model-fixture",
+                "effort": "high",
+                "fast": false,
+                "instructions": "Replacement instructions",
+                "environment": {}
+            }
+        })
+        .to_string();
+        let err = agent_settings::run(
+            &client,
+            &manager,
+            directory.path(),
+            &agent,
+            agent_settings::AgentSettingsAction::Save {
+                input: without_confirm,
+            },
+        )
+        .await
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("confirm replacement of unknown legacy settings"),
+            "Save without replace_unknown for {unknown_command:?}: {message}"
+        );
+
+        let with_confirm = json!({
+            "revision": 0,
+            "replace_unknown": true,
+            "settings": {
+                "runtime": "codex",
+                "model": "model-fixture",
+                "effort": "high",
+                "fast": false,
+                "instructions": "Replacement instructions",
+                "environment": {}
+            }
+        })
+        .to_string();
+        let saved = agent_settings::run(
+            &client,
+            &manager,
+            directory.path(),
+            &agent,
+            agent_settings::AgentSettingsAction::Save {
+                input: with_confirm,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            saved["revision"], 1,
+            "Save with replace_unknown for {unknown_command:?}"
+        );
+        assert_eq!(
+            saved["desired"]["runtime"], "codex",
+            "desired runtime for {unknown_command:?}"
+        );
+    }
 }
