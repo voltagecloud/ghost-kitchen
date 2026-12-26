@@ -233,12 +233,29 @@ size limits, tooling scripts).
    label, no duplicate screen-reader stops.
 8. **Every input modality is a first-class path.** Keyboard, pointer, and
    hotkey paths must not diverge; test the non-primary ones.
+9. **Preserve exact boundary decoders and wire output when unifying types.**
+   Keep strict exact-match decoders separate from permissive/normalized parsers
+   so unknown legacy inputs still trigger confirmation or fallback paths; parse
+   once at the boundary and preserve emitted field and env ordering.
 
 ---
 
 ## Key patterns
 
-**Wrapped enums and consuming typestates.** Prefer strong algebraic types over raw `serde_json::Value` probing, stringly-typed discriminants, option bags, or multi-boolean state flags. Model domain variants, commands, protocol messages, and runtime states as wrapped-struct enums (`Variant(VariantStruct)` or `Box<VariantStruct>`): each inner struct owns its variant-specific fields, invariants, and `impl` methods, while the outer enum owns shared logic, wire framing, and exhaustive `match` dispatch. For critical multi-step control flow, authorization proofs, outbox/queue retirement, and destructive lifecycle actions, use linear consuming typestates (`self -> NextState` with `compile_fail` doctests and validator-bound proofs) so illegal states and transitions cannot compile. Parse untrusted JSON and SQL rows once at the boundary while preserving wire compatibility and isolating malformed display fields from safety-critical decisions.
+**Wrapped enums and consuming typestates.** Prefer strong algebraic types over
+raw `serde_json::Value` probing, stringly-typed discriminants, option bags, or
+multi-boolean state flags. Model domain variants, commands, protocol messages,
+and runtime states as wrapped-struct enums (`Variant(VariantStruct)` or
+`Box<VariantStruct>`): each inner struct owns its variant-specific fields,
+invariants, and `impl` methods, while the outer enum owns shared logic, wire
+framing, and exhaustive `match` dispatch. For critical multi-step control flow,
+authorization proofs, outbox/queue retirement, and destructive lifecycle
+actions, use linear consuming typestates (`self -> NextState` with
+`compile_fail` doctests and validator-bound proofs) so illegal states and
+transitions cannot compile. Parse untrusted JSON and SQL rows once at the
+boundary, keep strict wire/legacy decoders separate from normalized parsers,
+and isolate malformed display fields from safety-critical decisions (see review
+rule 9).
 
 **Prefer Nostr events over new HTTP endpoints.** The relay's primary API is
 NIP-29 over WebSocket. Model a new operation as an event kind (add it to

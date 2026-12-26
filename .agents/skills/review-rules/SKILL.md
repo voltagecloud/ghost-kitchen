@@ -1,11 +1,11 @@
 ---
 name: review-rules
-description: Defects reviewers find most often, with concrete failure patterns. Read before writing or reviewing code that handles failures, async results, persistence, queues, Paseo plugin UI, or regression tests.
+description: Defects reviewers find most often, with concrete failure patterns. Read before writing or reviewing code that handles failures, async results, persistence, queues, boundary decoders, Paseo plugin UI, or regression tests.
 ---
 
 # Review rules (detail)
 
-`AGENTS.md#review-rules` lists the eight rules. This file holds the patterns
+`AGENTS.md#review-rules` lists the nine rules. This file holds the patterns
 behind them. For each rule, ask the check question before you write code.
 
 ## 1. Failures leave a durable record or propagate
@@ -91,6 +91,27 @@ describe.
 ## 8. Every input modality is a first-class path
 Keyboard, pointer and hotkey paths must not diverge. After Space/Enter,
 assert the active element and that it is still in the viewport.
+
+## 9. Preserve exact boundary decoders and wire output
+Check: did unifying into a shared enum widen an exact-match boundary, re-parse
+the same string, or alter emitted output?
+- Separate strict exact-match wire/saved-state decoders from permissive or
+  normalized parsers (case-folding, executable-path basename stripping,
+  aliases). Never route a legacy-detection boundary through a normalized parser
+  that silently accepts previously unknown values: for example, saved-launch
+  decoding in `crates/buzz-cli/src/commands/paseo/agent_settings.rs` must keep
+  aliases and path forms unknown so `Save` still requires `replace_unknown`
+  confirmation, and persona runtime-ID matching in
+  `crates/buzz-persona/src/resolve.rs` must match exact IDs rather than
+  normalizing variants that previously fell through to `GOOSE_*`.
+- Parse untrusted input once at the boundary and thread the typed value (such
+  as a parsed `ModelRef`) into downstream projection helpers instead of
+  re-parsing the raw string; preserve existing distinctions between blank and
+  absent fields.
+- Preserve runtime- and wire-specific emission ordering when consolidating
+  projections (for example `BUZZ_AGENT_MODEL` before `BUZZ_AGENT_PROVIDER` in
+  `buzz pack inspect`). Pin exact ordering and rejected alias inputs with
+  regression tests.
 
 ## Area skills
 - Paseo Setup UI, onboarding guide, journey tests:
