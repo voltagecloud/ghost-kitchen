@@ -188,21 +188,43 @@ sys.exit(int(os.environ.get('FAIL_CARGO', 0)))
         self.assertIn("--package=buzz-core", calls[0])
         self.assertIn("--package=buzz-auth", calls[0])
         self.assertIn("mesh_jwks_proxy", calls[1])
-        self.assertIn("--doc", calls[2])
-        self.assertIn("--package=buzz-cli", calls[3])
+        self.assertIn("--package=buzz-cli", calls[2])
+        self.assertEqual(calls[3], ["test", "--locked", "-p", "buzz-auth", "--doc"])
         self.assertIn("--no-tests=pass", calls[4])
         self.assertFalse(any("--no-tests=pass" in args for args in calls[:4]))
 
     def test_full_fallback_and_fail_fast(self):
         full = self.stage("unit", "full")
         self.assertEqual(sum(args[0] == "nextest" for args in full), 10)
-        self.assertEqual(sum("--doc" in args for args in full), 2)
+        self.assertEqual([args for args in full if "--doc" in args], self.stage("doctests", "full"))
         self.assertTrue(all("--locked" in args for args in full))
         for tier, packages in [("pr", ""), ("scheduled", "buzz-core"),
                                ("scoped", "sprig buzz-relay"), ("quick", "unknown")]:
             self.assertEqual(self.stage("unit", "order-up", ORDER_UP_TIER=tier,
                                         ORDER_UP_PACKAGES=packages), full)
         self.assertEqual(self.stage("unit", "full", status=9, FAIL_CARGO="9"), full[:1])
+
+    def test_compile_fail_examples_are_in_the_full_selection(self):
+        command, = self.stage("doctests", "full")
+        self.assertEqual(command[:2], ["test", "--locked"])
+        self.assertEqual(command[-1], "--doc")
+        crates = Path(__file__).resolve().parents[2] / "crates"
+        required = {path.relative_to(crates).parts[0] for path in crates.glob("*/src/**/*.rs")
+                    if "```compile_fail" in path.read_text()}
+        self.assertTrue(required)
+        self.assertEqual(required - set(command[3:-1:2]), set())
+        self.stage("doctests", "full", status=9, FAIL_CARGO="9")
+
+    def test_scoped_doctests_match_before_and_without_archiving(self):
+        for script in ["build-archive", "unit"]:
+            with self.subTest(script=script):
+                calls = self.stage(script, "order-up", ORDER_UP_TIER="pr",
+                                   ORDER_UP_PACKAGES="buzz-sdk buzz-core buzz-acp buzz-backend-kubernetes")
+                self.assertEqual([args for args in calls if "--doc" in args], [
+                    ["test", "--locked", "-p", "buzz-acp", "-p", "buzz-backend-kubernetes",
+                     "-p", "buzz-sdk", "--doc"]])
+                calls = self.stage(script, "order-up", ORDER_UP_TIER="quick", ORDER_UP_PACKAGES="buzz-core")
+                self.assertFalse(any("--doc" in args for args in calls))
 
     def test_unit_archive_mode_zero_compile_and_zero_cargo(self):
         archive = self.root / "target/ci/nextest-ci.tar.zst"
@@ -409,9 +431,9 @@ with open('commands', 'a') as out:
         self.stub("mold", "#!/bin/sh\nexit 0")
         out_path = str(self.root / "out/nextest-ci.tar.zst")
 
-        # Full build compiles helper binaries, archives full workspace, runs both doctests, enables mold.
+        # Full build compiles helper binaries, archives the workspace and batches doctests.
         full = self.stage("build-archive", "full", ORDER_UP_ARTIFACT_OUT=out_path)
-        self.assertEqual(len(full), 4)
+        self.assertEqual(len(full), 3)
         self.assertEqual(full[0]["argv"][:4], ["build", "--locked", "--profile", "ci"])
         self.assertIn("buzz-relay", full[0]["argv"])
         self.assertIn("buzz-cli", full[0]["argv"])
@@ -420,8 +442,9 @@ with open('commands', 'a') as out:
         self.assertIn("--workspace", full[1]["argv"])
         self.assertIn(out_path, full[1]["argv"])
         self.assertIn("-fuse-ld=mold", full[1]["rustflags"])
-        self.assertEqual(full[2]["argv"], ["test", "--locked", "-p", "buzz-auth", "--doc"])
-        self.assertEqual(full[3]["argv"], ["test", "--locked", "-p", "buzz-db", "--doc"])
+        self.assertEqual(full[2]["argv"], ["test", "--locked", "-p", "buzz-auth", "-p", "buzz-db",
+                                           "-p", "buzz-acp", "-p", "buzz-backend-kubernetes",
+                                           "-p", "buzz-sdk", "--doc"])
 
         # Scoped leaf PR skips helper binaries and archives only requested packages + matching doctests.
         scoped = self.stage(
