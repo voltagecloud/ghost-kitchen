@@ -41,7 +41,7 @@ await build({
   stdin: {
     contents: [
       'export { contributeCatchupBoard, BOARD_SCREEN } from "./catchup-board.tsx";',
-      'export { buildEngineeringDestinations, createBoardLinkedRunsHook, projectVerifiedBoardLinks, selectUniqueThreadParents, threadParentGroupKey, useNoLinkedRuns } from "./catchup-board-linked.ts";',
+      'export { buildEngineeringDestinations, createBoardLinkedRunsHook, projectVerifiedBoardLinks, sanitizeLinkForDisplay, selectUniqueThreadParents, threadParentGroupKey, useNoLinkedRuns } from "./catchup-board-linked.ts";',
       'export { goalHistory, goalReads } from "./linked-goals.tsx";',
       'export * as contracts from "../shared/contracts";',
     ].join("\n"),
@@ -78,6 +78,7 @@ const {
   buildEngineeringDestinations,
   createBoardLinkedRunsHook,
   projectVerifiedBoardLinks,
+  sanitizeLinkForDisplay,
   selectUniqueThreadParents,
   threadParentGroupKey,
   goalHistory,
@@ -2044,5 +2045,413 @@ test("Engineering navigation renders verified deep links, copy-link error fallba
   } finally {
     if (treeLoop) await act(async () => { treeLoop.unmount(); });
     setupLoopback.stop();
+  }
+});
+
+test("LAB-487 client rendering: sourceOfTruth, Show/Ask/Unstick blocks, no duplicate controls, blocking check suppression, absent-block parity, and zero new RPCs", { timeout: 10_000 }, async () => {
+  const blockedRoot = hex(0x701);
+  const guestChannel = "33333333-3333-4333-8333-333333333333";
+  const guestRoot = hex(0x702);
+  const unmatchedRoot = hex(0x703);
+  const readyRoot = hex(2);
+  const askRoot = hex(1);
+
+  const actSnap = makeActivity();
+  actSnap.channels[0].threads[0].recentReplies = [
+    {
+      id: hex(0x710),
+      at: nowSecs - 120,
+      author: { pubkey: hex(101), name: "Forger" },
+      preview: "Option B saves $4k/yr — Bearer secretToken9999 /home/alice/key",
+    },
+  ];
+  actSnap.channels[0].threads.push({
+    root: blockedRoot,
+    messages: 2,
+    people: ["You", "Forger"],
+    starter: { pubkey: viewer, name: "You" },
+    participants: [{ pubkey: viewer, name: "You" }],
+    openable: true,
+    lastAt: nowSecs - 90,
+    lastAuthor: "Forger",
+    lastPreview: "Waiting on policy decision",
+    rootPreview: "Vendor policy block",
+    agents: [
+      {
+        pubkey: hex(101),
+        name: "Forger",
+        owner: { pubkey: viewer, name: "You" },
+        state: "blocked",
+        reason: "Need sign-off",
+        source: "summary",
+        at: nowSecs - 90,
+        text: "Blocked on legal review",
+      },
+    ],
+  });
+  actSnap.channels.push({
+    directory: "guest",
+    path: "/workspaces/guest",
+    channel: guestChannel,
+    name: "guest-room",
+    canPost: false,
+    people: ["You", "Forger"],
+    threads: [
+      {
+        root: guestRoot,
+        messages: 2,
+        people: ["You", "Forger"],
+        starter: { pubkey: hex(101), name: "Forger" },
+        participants: [{ pubkey: hex(101), name: "Forger" }],
+        openable: true,
+        lastAt: nowSecs - 80,
+        lastAuthor: "Forger",
+        lastPreview: "Confidential guest text must not render",
+        rootPreview: "Guest notice",
+        agents: [
+          {
+            pubkey: hex(101),
+            name: "Forger",
+            owner: { pubkey: viewer, name: "You" },
+            state: "needs-you",
+            reason: "",
+            source: "summary",
+            at: nowSecs - 80,
+            text: "Private prompt",
+          },
+        ],
+      },
+    ],
+  });
+
+  const inboxSnap = {
+    status: "live",
+    error: null,
+    supported: true,
+    items: [
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: unmatchedRoot,
+        latest_event_id: hex(0x720),
+        latest_event_time: nowSecs - 50,
+        mentioning_author: hex(0x999),
+        mentioned_key: viewer,
+        preview: "Older channel mention",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x721),
+          event_time: nowSecs - 50,
+          author: hex(0x999),
+          preview: "@You check older launch thread",
+          unread: true,
+        },
+      },
+    ],
+  };
+
+  const openedScreens = [];
+  const openedAgents = [];
+  const calls = [];
+  const screens = new Map();
+  const client = {
+    addScreen(entry) {
+      screens.set(entry.id, entry);
+      return () => screens.delete(entry.id);
+    },
+    addSidebarHeaderItem() {
+      return () => {};
+    },
+    openScreen(req) {
+      openedScreens.push(req);
+    },
+    rpc(contract, input) {
+      const parsed = contract.input.parse(input);
+      calls.push({ name: contract.name, input: parsed });
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      if (contract.name === "thread.open") {
+        return Promise.resolve({ agentId: `agent-${parsed.root}`, imported: false });
+      }
+      return Promise.reject(new Error(`Unexpected RPC ${contract.name}`));
+    },
+  };
+  const stop = contributeCatchupBoard(client, () => actSnap, () => inboxSnap);
+
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: {
+            openAgent: (agentId) => openedAgents.push(agentId),
+            openScreen: (req) => openedScreens.push(req),
+          },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    const renderedText = textContent(tree.toJSON());
+    // 1. Source of Truth renders scrubbed excerpt (no secrets/host paths/64-hex pubkeys).
+    assert.match(renderedText, /#ops reply · Forger/);
+    assert.match(renderedText, /Bearer \[redacted\]/);
+    assert.match(renderedText, /\[path\]/);
+    assert.doesNotMatch(renderedText, /secretToken9999|\/home\/alice|Confidential guest text|Private prompt|Guest notice/);
+    assert.doesNotMatch(renderedText, new RegExp(hex(0x999)));
+
+    // 2. Typed blocks render on needs_you cards (Show, Ask, Unstick, Guest static access Unstick).
+    const askCardNode = tree.root.findAllByProps({ testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${askRoot}` })[0];
+    assert.ok(askCardNode, "ask card rendered");
+    assert.equal(askCardNode.findAllByProps({ testID: "gk-catchup-source-of-truth" }).length, 1);
+    assert.equal(askCardNode.findAllByProps({ testID: "gk-catchup-show-evidence" }).length, 1);
+    assert.equal(askCardNode.findAllByProps({ testID: "gk-catchup-ask-ask-respond" }).length, 1);
+    // No duplicate "Open thread" buttons and no ✓ Checked button on blocking cards.
+    const askOpenButtons = askCardNode.findAllByType("Pressable").filter((p) => p.props.accessibilityLabel === "Open thread for Q1 vendor renewal");
+    assert.equal(askOpenButtons.length, 1, "Ask block suppresses duplicate Row-5 Open thread button");
+    assert.equal(askCardNode.findAllByType("Pressable").filter((p) => /Mark .* checked/.test(p.props.accessibilityLabel ?? "")).length, 0);
+
+    // Clicking Open thread on blocking card opens the thread WITHOUT calling channels.catchup.check!
+    await act(async () => {
+      askOpenButtons[0].props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.deepEqual(openedAgents, [{ agentId: `agent-${askRoot}` }]);
+    assert.equal(calls.filter((c) => c.name === "channels.catchup.check").length, 0, "blocking card must never auto-check");
+
+    // 3. Blocked card renders Unstick (decision) with single Open thread button.
+    const blockedCardNode = tree.root.findAllByProps({ testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${blockedRoot}` })[0];
+    assert.ok(blockedCardNode);
+    assert.equal(blockedCardNode.findAllByProps({ testID: "gk-catchup-unstick-unstick-blocked" }).length, 1);
+    assert.equal(
+      blockedCardNode.findAllByType("Pressable").filter((p) => p.props.accessibilityLabel === "Open thread for Vendor policy block").length,
+      1,
+    );
+
+    // 4. Guest card suppresses title preview, receipt, and sourceOfTruth across the ENTIRE rendered card; renders only static access Unstick.
+    const guestCardNode = tree.root.findAllByProps({ testID: `gk-catchup-card-v1:${viewer}:${guestChannel}:${guestRoot}` })[0];
+    assert.ok(guestCardNode);
+    assert.equal(guestCardNode.findAllByProps({ testID: "gk-catchup-source-of-truth" }).length, 0);
+    const guestBlockNodes = guestCardNode.findAllByProps({ testID: "gk-catchup-unstick-unstick-access" });
+    assert.equal(guestBlockNodes.length, 1);
+    const fullGuestText = textContent(guestCardNode);
+    assert.doesNotMatch(fullGuestText, /Confidential|Private prompt|Guest notice/);
+    assert.match(fullGuestText, /#guest-room thread/);
+    assert.match(fullGuestText, /Read-only access in this channel/);
+
+    // 5. Unmatched mention card renders single Open Mentions button via Ask block (no duplicate Row-5 Open Mentions).
+    const mentionCardNode = tree.root.findAllByProps({ testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${unmatchedRoot}` })[0];
+    assert.ok(mentionCardNode);
+    const mentionOpenButtons = mentionCardNode.findAllByType("Pressable").filter((p) => p.props.accessibilityLabel === "Open Mentions for Older channel mention");
+    assert.equal(mentionOpenButtons.length, 1, "no duplicate Open Mentions button");
+    await act(async () => { mentionOpenButtons[0].props.onPress(); });
+    assert.equal(openedScreens.length, 1);
+
+    // 6. Ready-to-check card preserves absent-block parity (no sourceOfTruth, no blocks, keeps ✓ Checked).
+    const readyCardNode = tree.root.findAllByProps({ testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${readyRoot}` })[0];
+    assert.ok(readyCardNode);
+    assert.equal(readyCardNode.findAllByProps({ testID: "gk-catchup-source-of-truth" }).length, 0);
+    assert.equal(readyCardNode.findAllByProps({ testID: "gk-catchup-blocks" }).length, 0);
+    assert.equal(
+      readyCardNode.findAllByType("Pressable").filter((p) => p.props.accessibilityLabel === "Mark Board deck memo checked").length,
+      1,
+    );
+
+    // 7. Zero new/unexpected RPCs issued (only initial state + explicit thread.open), and sanitizeLinkForDisplay rejects loopback hosts.
+    assert.deepEqual(
+      calls.map((c) => c.name),
+      ["channels.catchup.state", "thread.open"],
+    );
+    assert.equal(sanitizeLinkForDisplay("http://127.0.0.1:8741/pass?tok=1"), null);
+    assert.equal(sanitizeLinkForDisplay("http://localhost:8741/pass"), null);
+    assert.equal(sanitizeLinkForDisplay("https://example.com/pr/1?tok=1#top"), "https://example.com/pr/1");
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+});
+
+test("LAB-487 client valid->missing viewer transition: drops matched/unmatched mentions, previews, sourceOfTruth, blocks, and actions immediately", { timeout: 10_000 }, async () => {
+  const matchedRoot = hex(0x751);
+  const unmatchedRoot = hex(0x752);
+  const listeners = new Set();
+  const makeLiveSnap = (viewerValue) => ({
+    status: "live",
+    marker: { epoch: "ep-viewer-drop", sequence: 1 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer: viewerValue,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You", "Forger"],
+        threads: [
+          {
+            root: matchedRoot,
+            messages: 2,
+            people: ["You", "Forger"],
+            starter: { pubkey: hex(101), name: "Forger" },
+            participants: [{ pubkey: hex(101), name: "Forger" }],
+            openable: true,
+            lastAt: nowSecs - 60,
+            lastAuthor: "Forger",
+            lastPreview: "Sensitive matched preview text",
+            rootPreview: "Sensitive matched title",
+            agents: [
+              {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                reason: "",
+                source: "summary",
+                at: nowSecs - 60,
+                text: "Sensitive agent prompt",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  let currentActivity = makeLiveSnap(viewer);
+  const useLiveActivity = () =>
+    React.useSyncExternalStore(
+      (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      () => currentActivity,
+      () => currentActivity,
+    );
+  const pushActivity = (next) => {
+    currentActivity = next;
+    for (const fn of listeners) fn();
+  };
+
+  const liveInbox = {
+    status: "live",
+    error: null,
+    supported: true,
+    items: [
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: matchedRoot,
+        latest_event_id: hex(0x761),
+        latest_event_time: nowSecs - 30,
+        mentioning_author: hex(101),
+        mentioned_key: viewer,
+        preview: "Sensitive matched mention",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x762),
+          event_time: nowSecs - 30,
+          author: hex(101),
+          preview: "@You approve matched wire transfer",
+          unread: true,
+        },
+      },
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: unmatchedRoot,
+        latest_event_id: hex(0x763),
+        latest_event_time: nowSecs - 20,
+        mentioning_author: hex(101),
+        mentioned_key: viewer,
+        preview: "Sensitive unmatched mention",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x764),
+          event_time: nowSecs - 20,
+          author: hex(101),
+          preview: "@You approve unmatched wire transfer",
+          unread: true,
+        },
+      },
+    ],
+  };
+
+  const screens = new Map();
+  const client = {
+    addScreen(entry) {
+      screens.set(entry.id, entry);
+      return () => screens.delete(entry.id);
+    },
+    addSidebarHeaderItem() {
+      return () => {};
+    },
+    openScreen() {},
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      return Promise.reject(new Error(`Unexpected RPC ${contract.name}`));
+    },
+  };
+  const stop = contributeCatchupBoard(client, useLiveActivity, () => liveInbox);
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: () => {} },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    // Valid viewer control: both matched and unmatched mentions render sourceOfTruth, blocks, and actions.
+    const beforeText = textContent(tree.toJSON());
+    assert.match(beforeText, /approve matched wire transfer/);
+    assert.match(beforeText, /approve unmatched wire transfer/);
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-source-of-truth" }).length, 2);
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-blocks" }).length, 2);
+
+    // Transition valid -> null viewer while status:"live" and canPost:true remain set:
+    // all sensitive previews, receipts, sourceOfTruth, blocks/prompts, and card action buttons disappear!
+    await act(async () => {
+      pushActivity(makeLiveSnap(null));
+    });
+    const afterNullText = textContent(tree.toJSON());
+    assert.doesNotMatch(
+      afterNullText,
+      /Sensitive|wire transfer|Open thread|Open Mentions|✓ Checked/,
+    );
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-source-of-truth" }).length, 0);
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-blocks" }).length, 0);
+    const matchedNodeAfterNull = tree.root.findAllByProps({
+      testID: `gk-catchup-card-thread:${opsChannel}:${matchedRoot}`,
+    })[0];
+    assert.ok(matchedNodeAfterNull, "matched thread card still mounts with neutralized metadata");
+    assert.equal(matchedNodeAfterNull.findAllByType("Pressable").length, 0, "zero action buttons on unverified-viewer card");
+
+    // Transition -> malformed viewer stays fail-closed as well.
+    await act(async () => {
+      pushActivity(makeLiveSnap("not-hex-viewer"));
+    });
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-source-of-truth" }).length, 0);
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-blocks" }).length, 0);
+    assert.doesNotMatch(textContent(tree.toJSON()), /Sensitive|wire transfer|Open thread|Open Mentions|✓ Checked/);
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
   }
 });

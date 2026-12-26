@@ -18,7 +18,15 @@ import {
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
   groupCatchupCards,
+  hasBlockingBlock,
   normalizedThreadKey,
+  resolveAskBlockActionTarget,
+  resolveBlockActionOwnership,
+  resolveUnstickBlockActionTarget,
+  sanitizeCatchupBlocks,
+  sanitizeCatchupSourceContext,
+  type CatchupBlock,
+  type CatchupSourceContext,
 } from "../shared/catchup-board.mjs";
 import { personColor } from "../shared/colors.mjs";
 import { useNowSecs } from "./clock";
@@ -68,19 +76,32 @@ function CardButton({
   label: string;
   onPress: () => void;
   c: Colors;
-  tone?: "primary" | "subtle" | "success";
+  tone?: "primary" | "subtle" | "success" | "warning";
   disabled?: boolean;
   a11y?: string;
 }) {
-  const bg = tone === "primary" ? c.accent : tone === "success" ? c.surface2 : "transparent";
+  const bg =
+    tone === "primary"
+      ? c.accent
+      : tone === "success" || tone === "warning"
+        ? c.surface2
+        : "transparent";
   const fg =
     tone === "primary"
       ? c.accentForeground
       : tone === "success"
         ? c.statusSuccess
-        : c.foreground;
+        : tone === "warning"
+          ? c.statusWarning
+          : c.foreground;
   const borderColor =
-    tone === "primary" ? c.accent : tone === "success" ? c.statusSuccess : c.border;
+    tone === "primary"
+      ? c.accent
+      : tone === "success"
+        ? c.statusSuccess
+        : tone === "warning"
+          ? c.statusWarning
+          : c.border;
 
   return (
     <Pressable
@@ -109,12 +130,283 @@ function CardButton({
         style={{
           color: fg,
           fontSize: 12,
-          fontWeight: tone === "primary" || tone === "success" ? "700" : "600",
+          fontWeight: tone === "subtle" ? "600" : "700",
         }}
       >
         {label}
       </Text>
     </Pressable>
+  );
+}
+
+function SourceOfTruthBox({
+  source,
+  cardPrUrl,
+  c,
+  onOpenUrl,
+}: {
+  source: CatchupSourceContext;
+  cardPrUrl: string | null;
+  c: Colors;
+  onOpenUrl: (url: string) => void;
+}) {
+  const meta = [source.label, source.author, source.timestamp].filter(Boolean).join(" · ");
+  const showSourceLink = Boolean(source.url && source.url !== cardPrUrl);
+  return (
+    <View
+      testID="gk-catchup-source-of-truth"
+      style={{
+        backgroundColor: c.surface2,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: c.border,
+        borderLeftWidth: 3,
+        borderLeftColor: c.foregroundMuted,
+        paddingHorizontal: 9,
+        paddingVertical: 7,
+        marginTop: 6,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          marginBottom: 3,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            color: c.foregroundMuted,
+            fontSize: 10.5,
+            fontWeight: "700",
+            flexShrink: 1,
+            minWidth: 0,
+          }}
+        >
+          {meta}
+        </Text>
+      </View>
+      <Text
+        numberOfLines={3}
+        style={{
+          color: c.foreground,
+          fontSize: 12,
+          lineHeight: 16.5,
+          opacity: 0.92,
+        }}
+      >
+        {source.excerpt}
+      </Text>
+      {showSourceLink && source.url && (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 2 }}>
+          <CardButton
+            label="Source ↗"
+            tone="subtle"
+            c={c}
+            a11y={`Open source for ${source.label}`}
+            onPress={() => onOpenUrl(source.url!)}
+          />
+        </View>
+      )}
+    </View>
+  );
+}
+
+function CatchupBlockList({
+  blocks,
+  card,
+  busy,
+  caps,
+  c,
+  onOpen,
+  onOpenInbox,
+  onOpenUrl,
+}: {
+  blocks: readonly CatchupBlock[];
+  card: Card;
+  busy: boolean;
+  caps: { canOpenThread: boolean; canOpenInbox: boolean; canOpenUrl: boolean };
+  c: Colors;
+  onOpen: (card: Card) => void;
+  onOpenInbox?: () => void;
+  onOpenUrl: (url: string) => void;
+}) {
+  if (blocks.length === 0) return null;
+  let openThreadRendered = false;
+  let openInboxRendered = false;
+  return (
+    <View testID="gk-catchup-blocks" style={{ marginTop: 6 }}>
+      {blocks.map((block) => {
+        if (block.type === "show") {
+          return (
+            <View
+              key={`${block.id}@${block.revision}`}
+              testID={`gk-catchup-show-${block.id}`}
+              style={{
+                backgroundColor: c.surface2,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: c.border,
+                paddingHorizontal: 9,
+                paddingVertical: 6,
+                marginBottom: 5,
+              }}
+            >
+              {!!block.title && (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: c.foregroundMuted,
+                    fontSize: 10.5,
+                    fontWeight: "700",
+                    marginBottom: 3,
+                  }}
+                >
+                  {block.title}
+                </Text>
+              )}
+              {block.rows.map((row, idx) => (
+                <View
+                  key={`${block.id}-r${idx}`}
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingVertical: 1.5,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: c.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: "600",
+                      marginRight: 8,
+                      flexShrink: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {row.label}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: row.tone ? toneColor(row.tone, c) : c.foreground,
+                      fontSize: 11.5,
+                      fontWeight: "700",
+                      flexShrink: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {row.value}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          );
+        }
+
+        if (block.type === "ask") {
+          const askTarget = resolveAskBlockActionTarget(block, caps);
+          let onAskPress: (() => void) | null = null;
+          let a11y = `${block.actionLabel} for ${card.title}`;
+          if (askTarget === "open_thread" && !openThreadRendered) {
+            openThreadRendered = true;
+            onAskPress = () => onOpen(card);
+          } else if (askTarget === "open_inbox" && onOpenInbox && !openInboxRendered) {
+            openInboxRendered = true;
+            a11y = `Open Mentions for ${card.title}`;
+            onAskPress = onOpenInbox;
+          }
+          return (
+            <View
+              key={`${block.id}@${block.revision}`}
+              testID={`gk-catchup-ask-${block.id}`}
+              style={{
+                backgroundColor: c.surface2,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: block.tone === "warning" ? c.statusWarning : c.accent,
+                paddingHorizontal: 9,
+                paddingVertical: 7,
+                marginBottom: 5,
+              }}
+            >
+              <Text
+                numberOfLines={3}
+                style={{ color: c.foreground, fontSize: 12, lineHeight: 16.5, fontWeight: "600" }}
+              >
+                {block.prompt}
+              </Text>
+              {onAskPress && (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 2 }}>
+                  <CardButton
+                    label={block.actionLabel}
+                    tone={block.tone ?? "primary"}
+                    disabled={busy && askTarget === "open_thread"}
+                    c={c}
+                    a11y={a11y}
+                    onPress={onAskPress}
+                  />
+                </View>
+              )}
+            </View>
+          );
+        }
+
+        const unstickTarget = resolveUnstickBlockActionTarget(block, caps);
+        let onUnstickPress: (() => void) | null = null;
+        let a11y = `${block.actionLabel} for ${card.title}`;
+        if (unstickTarget === "open_url" && block.url) {
+          onUnstickPress = () => onOpenUrl(block.url!);
+        } else if (unstickTarget === "open_thread" && !openThreadRendered) {
+          openThreadRendered = true;
+          onUnstickPress = () => onOpen(card);
+        } else if (unstickTarget === "open_inbox" && onOpenInbox && !openInboxRendered) {
+          openInboxRendered = true;
+          a11y = `Open Mentions for ${card.title}`;
+          onUnstickPress = onOpenInbox;
+        }
+        return (
+          <View
+            key={`${block.id}@${block.revision}`}
+            testID={`gk-catchup-unstick-${block.id}`}
+            style={{
+              backgroundColor: c.surface2,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: c.statusWarning,
+              paddingHorizontal: 9,
+              paddingVertical: 7,
+              marginBottom: 5,
+            }}
+          >
+            <Text
+              numberOfLines={3}
+              style={{ color: c.foreground, fontSize: 12, lineHeight: 16.5, fontWeight: "600" }}
+            >
+              {block.prompt}
+            </Text>
+            {onUnstickPress && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 2 }}>
+                <CardButton
+                  label={block.actionLabel}
+                  tone="warning"
+                  disabled={busy && unstickTarget === "open_thread"}
+                  c={c}
+                  a11y={a11y}
+                  onPress={onUnstickPress}
+                />
+              </View>
+            )}
+          </View>
+        );
+      })}
+    </View>
   );
 }
 
@@ -157,6 +449,18 @@ function CatchupCardView({
     card.actor?.kind === "persona" && card.actor.ownerPubkey
       ? personColor(card.actor.ownerPubkey, c)
       : c.foreground;
+  const sourceOfTruth = sanitizeCatchupSourceContext(card.sourceOfTruth);
+  const blocks = sanitizeCatchupBlocks(card.blocks);
+  const hasBlocking = hasBlockingBlock(blocks);
+  const allowCheck = card.canCheck && !hasBlocking;
+  const canOpenThread = Boolean(card.channel && card.root && card.openable);
+  const canOpenInbox = Boolean(card.routeToInbox && onOpenInbox);
+  const actionCaps = {
+    canOpenThread,
+    canOpenInbox,
+    canOpenUrl: true,
+  };
+  const { handlesOpenThread, handlesOpenInbox } = resolveBlockActionOwnership(blocks, actionCaps);
 
   return (
     <View
@@ -265,24 +569,47 @@ function CatchupCardView({
         {card.statusLine}
       </Text>
 
-      {/* Row 4: 1-2 line delta / receipt */}
-      {!!card.receipt && (
-        <Text
-          numberOfLines={2}
-          style={{
-            color: card.bucket === "done_today" ? c.foregroundMuted : c.foreground,
-            fontSize: 12.5,
-            lineHeight: 17,
-            marginTop: 4,
-          }}
-        >
-          {card.receipt}
-        </Text>
+      {/* Row 4: Inline Source of Truth OR 1-2 line delta / receipt */}
+      {sourceOfTruth ? (
+        <SourceOfTruthBox
+          source={sourceOfTruth}
+          cardPrUrl={card.prUrl}
+          c={c}
+          onOpenUrl={onOpenUrl}
+        />
+      ) : (
+        !!card.receipt && (
+          <Text
+            numberOfLines={2}
+            style={{
+              color: card.bucket === "done_today" ? c.foregroundMuted : c.foreground,
+              fontSize: 12.5,
+              lineHeight: 17,
+              marginTop: 4,
+            }}
+          >
+            {card.receipt}
+          </Text>
+        )
+      )}
+
+      {/* Typed visual blocks: Show / Ask (max 1) / Unstick */}
+      {blocks.length > 0 && (
+        <CatchupBlockList
+          blocks={blocks}
+          card={card}
+          busy={busy}
+          caps={actionCaps}
+          c={c}
+          onOpen={onOpen}
+          onOpenInbox={onOpenInbox}
+          onOpenUrl={onOpenUrl}
+        />
       )}
 
       {/* Row 5: Thumb actions */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 2 }}>
-        {card.channel && card.root && card.openable && (
+        {canOpenThread && !handlesOpenThread && (
           <CardButton
             label={card.bucket === "needs_you" ? "Open thread" : "Open"}
             tone={card.bucket === "needs_you" ? "primary" : "subtle"}
@@ -292,16 +619,16 @@ function CatchupCardView({
             onPress={() => onOpen(card)}
           />
         )}
-        {card.routeToInbox && onOpenInbox && (
+        {canOpenInbox && !handlesOpenInbox && (
           <CardButton
             label="Open Mentions"
             tone="primary"
             c={c}
             a11y={`Open Mentions for ${card.title}`}
-            onPress={onOpenInbox}
+            onPress={onOpenInbox!}
           />
         )}
-        {card.canCheck && (
+        {allowCheck && (
           <CardButton
             label={busy ? "Saving…" : "✓ Checked"}
             tone="success"
