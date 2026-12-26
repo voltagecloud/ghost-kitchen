@@ -18,11 +18,20 @@ import {
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
   groupCatchupCards,
+  normalizedThreadKey,
 } from "../shared/catchup-board.mjs";
 import { personColor } from "../shared/colors.mjs";
 import { useNowSecs } from "./clock";
 import { INBOX_SCREEN } from "./open-thread";
 import { createBoardClientStore, type BoardCard as Card } from "./catchup-board-store";
+import {
+  buildEngineeringDestinations,
+  normalizeOrderUpWebRoot,
+  sanitizeLinkForDisplay,
+  useNoLinkedRuns,
+  type BoardRunOpener,
+  type UseBoardLinkedRuns,
+} from "./catchup-board-linked";
 
 export const BOARD_SCREEN = "buzz-board";
 
@@ -114,6 +123,7 @@ function CatchupCardView({
   compact,
   showContainer,
   busyKeys,
+  runOpener,
   c,
   onOpen,
   onOpenInbox,
@@ -125,6 +135,7 @@ function CatchupCardView({
   compact: boolean;
   showContainer: boolean;
   busyKeys: ReadonlySet<string>;
+  runOpener?: BoardRunOpener | null;
   c: Colors;
   onOpen: (card: Card) => void;
   onOpenInbox?: () => void;
@@ -310,6 +321,20 @@ function CatchupCardView({
             onPress={() => onUncheck(card)}
           />
         )}
+        {runOpener && (
+          <CardButton
+            label={runOpener.checking ? "Checking…" : "Open run ↗"}
+            tone="subtle"
+            disabled={runOpener.checking}
+            c={c}
+            a11y={
+              runOpener.checking
+                ? `Checking run access for ${card.title}`
+                : `Open linked run for ${card.title}`
+            }
+            onPress={() => runOpener.open()}
+          />
+        )}
         {card.prUrl && (
           <CardButton
             label="PR ↗"
@@ -328,6 +353,7 @@ function DesktopColumns({
   lane,
   showContainer,
   busyKeys,
+  runOpeners,
   c,
   onOpen,
   onOpenInbox,
@@ -338,6 +364,7 @@ function DesktopColumns({
   lane: Lane;
   showContainer: boolean;
   busyKeys: ReadonlySet<string>;
+  runOpeners: ReadonlyMap<string, BoardRunOpener>;
   c: Colors;
   onOpen: (card: Card) => void;
   onOpenInbox?: () => void;
@@ -406,6 +433,11 @@ function DesktopColumns({
                   compact={false}
                   showContainer={showContainer}
                   busyKeys={busyKeys}
+                  runOpener={
+                    card.channel && card.root
+                      ? runOpeners.get(normalizedThreadKey(card.channel, card.root)) ?? null
+                      : null
+                  }
                   c={c}
                   onOpen={onOpen}
                   onOpenInbox={onOpenInbox}
@@ -426,26 +458,28 @@ export function contributeCatchupBoard(
   client: PluginClientContext,
   useActivity: () => ActivitySnapshot | null,
   useInbox: () => InboxSnapshot | null,
+  useBoardLinkedRuns: UseBoardLinkedRuns = useNoLinkedRuns,
 ) {
   const store = createBoardClientStore(client);
   const useBoardStore = () => useSyncExternalStore(store.subscribe, store.getSnapshot);
 
-  function BoardSidebar({ openScreen, currentScreen }: PluginSidebarItemProps) {
+  function BoardSidebar({ openScreen, currentScreen, host }: PluginSidebarItemProps) {
     const activity = useActivity();
     const inbox = useInbox();
     const nowSecs = useNowSecs();
     const state = useBoardStore();
+    const { linkedBindings } = useBoardLinkedRuns(host?.id ?? "");
     const model = useMemo(
       () =>
         buildGhostKitchenCatchupBoard({
           activity,
           inbox,
-          linkedBindings: null,
+          linkedBindings,
           orderUp: state.effective?.orderUp ?? null,
           catchupState: state.effective,
           nowMs: nowSecs * 1000,
         }),
-      [activity, inbox, state.effective, nowSecs],
+      [activity, inbox, linkedBindings, state.effective, nowSecs],
     );
     return (
       <SidebarRow
@@ -457,29 +491,37 @@ export function contributeCatchupBoard(
     );
   }
 
-  function CatchupBoardScreen({ theme, layout, navigation }: PluginScreenProps) {
+  function CatchupBoardScreen({ theme, host, layout, navigation }: PluginScreenProps) {
     const c = theme.colors;
     const activity = useActivity();
     const inbox = useInbox();
     const nowSecs = useNowSecs();
     const state = useBoardStore();
+    const { linkedBindings, runOpeners, runOpenError } = useBoardLinkedRuns(host?.id ?? "");
     const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>("catchup");
     const [userGroupBy, setUserGroupBy] = useState<GroupBy | null>(null);
     const [showEngineering, setShowEngineering] = useState(false);
+    const [failedExternalUrl, setFailedExternalUrl] = useState<string | null>(null);
 
-    // Note: linkedBindings stays omitted (GK-only fallback) until an authenticated
-    // per-thread linkedRuns projection is available on the daemon.
     const model = useMemo(
       () =>
         buildGhostKitchenCatchupBoard({
           activity,
           inbox,
-          linkedBindings: null,
+          linkedBindings,
           orderUp: state.effective?.orderUp ?? null,
           catchupState: state.effective,
           nowMs: nowSecs * 1000,
         }),
-      [activity, inbox, state.effective, nowSecs],
+      [activity, inbox, linkedBindings, state.effective, nowSecs],
+    );
+    const normalizedOrderUpWebUrl = useMemo(
+      () => normalizeOrderUpWebRoot(model.orderUpWebUrl),
+      [model.orderUpWebUrl],
+    );
+    const engineeringDestinations = useMemo(
+      () => buildEngineeringDestinations(normalizedOrderUpWebUrl),
+      [normalizedOrderUpWebUrl],
     );
 
     const defaultGroupBy: GroupBy = layout.compact ? "priority" : "container";
@@ -518,7 +560,12 @@ export function contributeCatchupBoard(
     const canOpenInbox = typeof client.openScreen === "function";
 
     const openUrl = useCallback((url: string) => {
-      void openExternalUrl(url).catch(() => {});
+      const safe = sanitizeLinkForDisplay(url);
+      if (!safe) return;
+      setFailedExternalUrl(null);
+      void openExternalUrl(safe).catch(() => {
+        setFailedExternalUrl(safe);
+      });
     }, []);
 
     const groupChoices: ReadonlyArray<{ readonly id: GroupBy; readonly label: string }> = [
@@ -612,11 +659,11 @@ export function contributeCatchupBoard(
                     {showEngineering ? "▾ Engineering" : "▸ Engineering"}
                   </Text>
                 </Pressable>
-                {model.orderUpWebUrl && (
+                {normalizedOrderUpWebUrl && (
                   <Pressable
                     accessibilityRole="link"
                     accessibilityLabel="Open Order Up engineering dashboard"
-                    onPress={() => openUrl(model.orderUpWebUrl!)}
+                    onPress={() => openUrl(normalizedOrderUpWebUrl)}
                     style={({ pressed }) => ({
                       minHeight: 44,
                       justifyContent: "center",
@@ -654,12 +701,56 @@ export function contributeCatchupBoard(
               </Text>
               <Text style={{ color: c.foregroundMuted, fontSize: 12.5, marginTop: 4 }}>
                 {model.orderUpSummary === null
-                  ? "Engineering summary unavailable. Open Order Up directly for Builder, Health, Evals, and Providers."
+                  ? "Engineering summary unavailable. Open order up directly for Builder, Health, Evals, and Providers."
                   : model.orderUpSummary.needsYouCount > 0
                     ? `${model.orderUpSummary.needsYouCount} engineering item(s) waiting at the pass.`
-                    : "0 engineering items reported at the pass. Open Order Up for Builder, Health, Evals, and Providers."}
+                    : "0 engineering items reported at the pass. Open order up for Builder, Health, Evals, and Providers."}
               </Text>
+              {engineeringDestinations.length > 0 ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
+                  {engineeringDestinations.map((dest) => (
+                    <CardButton
+                      key={dest.id}
+                      label={`${dest.label} ↗`}
+                      tone="subtle"
+                      c={c}
+                      a11y={`Open Order Up ${dest.label}`}
+                      onPress={() => openUrl(dest.url)}
+                    />
+                  ))}
+                </View>
+              ) : (
+                <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 6 }}>
+                  No external Order Up web URL is configured on this host. Open order up from the Paseo sidebar for Builder, Health, Evals, Providers, and Fleet.
+                </Text>
+              )}
+              {model.orderUpSummary?.fleetEnabled && (
+                <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 6 }}>
+                  Fleet is available in the standalone order up plugin in the Paseo sidebar.
+                </Text>
+              )}
             </View>
+          )}
+
+          {failedExternalUrl && (
+            <Text
+              selectable
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+              style={{ color: c.statusWarning, fontSize: 12.5, marginBottom: 8 }}
+            >
+              Could not open link. Copy URL: {failedExternalUrl}
+            </Text>
+          )}
+
+          {runOpenError && (
+            <Text
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+              style={{ color: c.statusWarning, fontSize: 12.5, marginBottom: 8 }}
+            >
+              {runOpenError}
+            </Text>
           )}
 
           {state.error && (
@@ -857,6 +948,11 @@ export function contributeCatchupBoard(
                         compact
                         showContainer={showContainer}
                         busyKeys={state.busyKeys}
+                        runOpener={
+                          card.channel && card.root
+                            ? runOpeners.get(normalizedThreadKey(card.channel, card.root)) ?? null
+                            : null
+                        }
                         c={c}
                         onOpen={handleOpen}
                         onOpenInbox={canOpenInbox ? handleOpenInbox : undefined}
@@ -870,6 +966,7 @@ export function contributeCatchupBoard(
                       lane={lane}
                       showContainer={showContainer}
                       busyKeys={state.busyKeys}
+                      runOpeners={runOpeners}
                       c={c}
                       onOpen={handleOpen}
                       onOpenInbox={canOpenInbox ? handleOpenInbox : undefined}

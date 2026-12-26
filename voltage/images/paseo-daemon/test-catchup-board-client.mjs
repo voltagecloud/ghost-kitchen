@@ -30,7 +30,8 @@ const host = {
     'export const ScrollView = "ScrollView", Pressable = "Pressable", Text = "Text", View = "View";' +
     "export const StyleSheet = { create: (styles) => styles };",
   "@getpaseo/plugin/client":
-    "export const openExternalUrl = async (url) => { globalThis.__openedUrls.push(url); };",
+    "export const openExternalUrl = async (url) => { if (globalThis.__failOpenUrl) throw new Error('openExternalUrl blocked'); globalThis.__openedUrls.push(url); };" +
+    "export const useAgents = (opts) => (globalThis.__hostAgentGroups ? globalThis.__hostAgentGroups(opts) : []);",
   "@getpaseo/plugin/client/ui":
     'export const SidebarRow = "SidebarRow", Icon = "Icon";',
   "./clock": `export const useNowSecs = () => ${PINNED_NOW_SECS};`,
@@ -38,7 +39,12 @@ const host = {
 
 await build({
   stdin: {
-    contents: 'export { contributeCatchupBoard, BOARD_SCREEN } from "./catchup-board.tsx"; export * as contracts from "../shared/contracts";',
+    contents: [
+      'export { contributeCatchupBoard, BOARD_SCREEN } from "./catchup-board.tsx";',
+      'export { buildEngineeringDestinations, createBoardLinkedRunsHook, projectVerifiedBoardLinks, selectUniqueThreadParents, threadParentGroupKey, useNoLinkedRuns } from "./catchup-board-linked.ts";',
+      'export { goalHistory, goalReads } from "./linked-goals.tsx";',
+      'export * as contracts from "../shared/contracts";',
+    ].join("\n"),
     resolveDir: fileURLToPath(new URL("./channels/client/", import.meta.url)),
     loader: "ts",
   },
@@ -66,7 +72,17 @@ await build({
   ],
 });
 
-const { contributeCatchupBoard, BOARD_SCREEN } = load(output);
+const {
+  contributeCatchupBoard,
+  BOARD_SCREEN,
+  buildEngineeringDestinations,
+  createBoardLinkedRunsHook,
+  projectVerifiedBoardLinks,
+  selectUniqueThreadParents,
+  threadParentGroupKey,
+  goalHistory,
+  goalReads,
+} = load(output);
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.__openedUrls = [];
 after(() => {
@@ -1036,5 +1052,997 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
   } finally {
     if (treeB) await act(async () => { treeB.unmount(); });
     stopB();
+  }
+});
+
+test("authenticated linkedRuns consumer enforces viewer isolation, revocation, ambiguity drop, and re-auth-before-open", { timeout: 10_000 }, async () => {
+  const otherViewer = hex(0xfe);
+  const runA = "aaaa1111-1111-4111-8111-111111111111";
+  const runB = "bbbb2222-2222-4222-8222-222222222222";
+  const handoffA = hex(0xa1);
+  const handoffB = hex(0xb2);
+  const parentA = "parent-agent-a";
+  const parentB = "parent-agent-b";
+  const updatedIso = new Date((nowSecs - 20) * 1000).toISOString();
+
+  // 1. threadParentGroupKey excludes closed, archived, and background sessions; closed + live on the
+  //    same route keeps the live parent (never suppressed as ambiguous); two live sessions drop fail-closed.
+  const routeMeta1 = {
+    "buzz-channels.channel": opsChannel,
+    "buzz-channels.thread": `buzz://message?channel=${opsChannel}&id=${hex(1)}`,
+  };
+  const routeMeta2 = {
+    "buzz-channels.channel": opsChannel,
+    "buzz-channels.thread": `buzz://message?channel=${opsChannel}&id=${hex(2)}`,
+  };
+  assert.equal(
+    threadParentGroupKey({ provider: "buzz-threads", status: "closed", metadata: routeMeta1 }),
+    null,
+    "closed session must be excluded before grouping",
+  );
+  const hostAgents = [
+    { id: "closed-old", provider: "buzz-threads", status: "closed", metadata: routeMeta1 },
+    { id: parentA, provider: "buzz-threads", status: "idle", metadata: routeMeta1 },
+    { id: "closed-only", provider: "buzz-threads", status: "closed", metadata: routeMeta2 },
+  ];
+  const groupedFromPredicate = [];
+  for (const ag of hostAgents) {
+    const key = threadParentGroupKey(ag);
+    if (!key) continue;
+    const existing = groupedFromPredicate.find((g) => g.key === key);
+    if (existing) existing.items.push({ id: ag.id });
+    else groupedFromPredicate.push({ key, items: [{ id: ag.id }] });
+  }
+  const parentsFromPredicate = selectUniqueThreadParents(groupedFromPredicate);
+  assert.equal(parentsFromPredicate.get(`${opsChannel}:${hex(1)}`), parentA, "closed+live keeps live parent");
+  assert.equal(parentsFromPredicate.has(`${opsChannel}:${hex(2)}`), false, "closed-only produces zero parent");
+
+  const uniqueParents = selectUniqueThreadParents([
+    { key: JSON.stringify([opsChannel, hex(1)]), items: [{ id: parentA }] },
+    { key: JSON.stringify([opsChannel, hex(2)]), items: [{ id: parentB }, { id: "parent-dup" }] },
+  ]);
+  assert.equal(uniqueParents.get(`${opsChannel}:${hex(1)}`), parentA);
+  assert.equal(uniqueParents.has(`${opsChannel}:${hex(2)}`), false);
+
+  const liveActivity = makeActivity();
+  liveActivity.channels[0].threads[0] = {
+    root: hex(1),
+    messages: 2,
+    people: ["You"],
+    starter: { pubkey: viewer, name: "You" },
+    participants: [{ pubkey: viewer, name: "You" }],
+    openable: true,
+    lastAt: nowSecs - 90,
+    lastAuthor: viewer,
+    lastPreview: "Kick off staging migration",
+    rootPreview: "Staging migration thread",
+    agents: [],
+  };
+  liveActivity.channels[0].threads[1] = {
+    root: hex(2),
+    messages: 2,
+    people: ["Sam"],
+    starter: { pubkey: otherViewer, name: "Sam" },
+    participants: [{ pubkey: otherViewer, name: "Sam" }],
+    openable: true,
+    lastAt: nowSecs - 80,
+    lastAuthor: otherViewer,
+    lastPreview: "Partner onboarding sync",
+    rootPreview: "Partner onboarding thread",
+    agents: [],
+  };
+  const makeGoalRead = ({
+    parentId,
+    channel = opsChannel,
+    root,
+    generation = 0,
+    readViewer = viewer,
+    epoch = "ep-1",
+    runId,
+    handoffId,
+    childId,
+    state = "waiting",
+    assignee = viewer,
+    decisionId = "dec-1",
+    question = "Approve staging DB migration?",
+    openOrigin = "https://order-up.example",
+  }) => ({
+    parentId,
+    channel,
+    root,
+    generation,
+    viewer: readViewer,
+    epoch,
+    bindings: [
+      {
+        childId,
+        handoffId,
+        runId,
+        revision: 1,
+        attempt: 1,
+        decisionId,
+        openOrigin,
+      },
+    ],
+    snapshots: [
+      {
+        version: 1,
+        handoffId,
+        channel,
+        root,
+        runId,
+        revision: 1,
+        state,
+        goal: "Ship migration safely",
+        step: "Waiting on confirmation",
+        updatedAt: updatedIso,
+        blocker: null,
+        outcome: null,
+        allowedActions: ["status", "open"],
+        runLink: `${openOrigin}/runs/${runId}`,
+        decision: state === "waiting" ? { id: decisionId, assignee, question } : null,
+      },
+    ],
+  });
+
+  // 2. Pure projection security checks: cross-viewer, guest channel, conflicted channel, duplicate runId across threads.
+  const crossViewerRead = makeGoalRead({
+    parentId: parentA,
+    root: hex(1),
+    readViewer: otherViewer,
+    runId: runA,
+    handoffId: handoffA,
+    childId: "child-a",
+  });
+  const crossResult = projectVerifiedBoardLinks({
+    activity: liveActivity,
+    reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: crossViewerRead }],
+    nowSecs,
+    getActivity: () => liveActivity,
+    isStillMounted: () => true,
+    currentGeneration: () => 0,
+  });
+  assert.equal(crossResult.linkedBindings.length, 0, "cross-viewer GoalRead must be dropped");
+
+  const guestActivity = structuredClone(liveActivity);
+  guestActivity.channels[0].canPost = false;
+  const guestRead = makeGoalRead({ parentId: parentA, root: hex(1), runId: runA, handoffId: handoffA, childId: "child-a" });
+  assert.equal(
+    projectVerifiedBoardLinks({
+      activity: guestActivity,
+      reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: guestRead }],
+      nowSecs,
+      getActivity: () => guestActivity,
+      isStillMounted: () => true,
+      currentGeneration: () => 0,
+    }).linkedBindings.length,
+    0,
+    "read-only/guest channel must receive zero linked bindings",
+  );
+
+  const dupRunResult = projectVerifiedBoardLinks({
+    activity: liveActivity,
+    reads: [
+      { parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: guestRead },
+      {
+        parentId: parentB,
+        channel: opsChannel,
+        root: hex(2),
+        generation: 0,
+        read: makeGoalRead({ parentId: parentB, root: hex(2), runId: runA, handoffId: handoffB, childId: "child-b" }),
+      },
+    ],
+    nowSecs,
+    getActivity: () => liveActivity,
+    isStillMounted: () => true,
+    currentGeneration: () => 0,
+  });
+  assert.equal(dupRunResult.linkedBindings.length, 0, "duplicate runId across two routes drops both");
+  assert.equal(dupRunResult.runOpeners.size, 0, "duplicate runId drops all openers too");
+
+  // 2b. Nullable schema & strict no-grant-inference checks (matching PR #39 reference constraints):
+  // - waiting with decision: null -> running (never needs_you)
+  // - waiting with assignee === viewer but MISSING binding.decisionId -> running (never infers grant!)
+  // - allowedActions: ["status"] (no "open") & runLink: null -> status folds, zero runOpener
+  const noGrantRead = makeGoalRead({
+    parentId: parentA,
+    root: hex(1),
+    runId: runA,
+    handoffId: handoffA,
+    childId: "child-a",
+    state: "waiting",
+    assignee: viewer,
+    question: "Should never surface without decisionId grant",
+  });
+  delete noGrantRead.bindings[0].decisionId;
+  noGrantRead.snapshots[0].allowedActions = ["status"];
+  noGrantRead.snapshots[0].runLink = null;
+  const noGrantResult = projectVerifiedBoardLinks({
+    activity: liveActivity,
+    reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: noGrantRead }],
+    nowSecs,
+    getActivity: () => liveActivity,
+    isStillMounted: () => true,
+    currentGeneration: () => 0,
+  });
+  assert.equal(noGrantResult.linkedBindings.length, 1);
+  assert.equal(noGrantResult.linkedBindings[0].state, "running", "missing decisionId grant must not infer needs_you");
+  assert.equal(noGrantResult.linkedBindings[0].blocker, null);
+  assert.equal(noGrantResult.runOpeners.size, 0, "status-only allowedActions & null runLink emit no opener");
+
+  const nullDecisionRead = makeGoalRead({
+    parentId: parentA,
+    root: hex(1),
+    runId: runA,
+    handoffId: handoffA,
+    childId: "child-a",
+    state: "waiting",
+    assignee: viewer,
+  });
+  nullDecisionRead.snapshots[0].decision = null;
+  const nullDecisionResult = projectVerifiedBoardLinks({
+    activity: liveActivity,
+    reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: nullDecisionRead }],
+    nowSecs,
+    getActivity: () => liveActivity,
+    isStillMounted: () => true,
+    currentGeneration: () => 0,
+  });
+  assert.equal(nullDecisionResult.linkedBindings[0]?.state, "running", "nullable decision=null must not page viewer");
+  assert.equal(nullDecisionResult.linkedBindings[0]?.blocker, null);
+
+  // Null read (revocation response) clears all bindings and openers.
+  const nullReadResult = projectVerifiedBoardLinks({
+    activity: liveActivity,
+    reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: null }],
+    nowSecs,
+    getActivity: () => liveActivity,
+    isStillMounted: () => true,
+    currentGeneration: () => 0,
+  });
+  assert.equal(nullReadResult.linkedBindings.length, 0);
+  assert.equal(nullReadResult.runOpeners.size, 0);
+
+  // 3. End-to-end live CatchupBoardScreen + BoardSidebar with shared goalReads stream,
+  //    non-viewer decision isolation, re-authorized Open run, and mid-flight revocation!
+  let currentAct = liveActivity;
+  const actListeners = new Set();
+  const useLiveAct = () => React.useSyncExternalStore(
+    (cb) => { actListeners.add(cb); return () => actListeners.delete(cb); },
+    () => currentAct,
+    () => currentAct,
+  );
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+
+  let fetchCalls = [];
+  let pendingReauth = null;
+  const fetchRead = async (input) => {
+    fetchCalls.push(input);
+    if (pendingReauth && input.root === hex(1)) return pendingReauth.promise;
+    if (input.root === hex(1)) {
+      return makeGoalRead({
+        parentId: parentA,
+        root: hex(1),
+        generation: input.generation,
+        runId: runA,
+        handoffId: handoffA,
+        childId: "child-a",
+        state: "waiting",
+        assignee: viewer,
+        question: "Approve staging DB migration?",
+      });
+    }
+    if (input.root === hex(2)) {
+      return makeGoalRead({
+        parentId: parentB,
+        root: hex(2),
+        generation: input.generation,
+        runId: runB,
+        handoffId: handoffB,
+        childId: "child-b",
+        state: "waiting",
+        assignee: otherViewer,
+        question: "SECRET_OTHER_VIEWER_QUESTION",
+      });
+    }
+    return null;
+  };
+
+  // Minimal SharedReadStream built on the real `goalReads` + `goalHistory` trust boundary (with peekLatest).
+  const history = goalHistory();
+  const streams = new Map();
+  const denied = new WeakMap();
+  const readStream = {
+    watch(input, notify) {
+      const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+      let entry = streams.get(key);
+      if (!entry) {
+        let authAttempt = 0;
+        let latestAuthRead = undefined;
+        const trackedAuthFetch = async (args) => {
+          const attempt = ++authAttempt;
+          latestAuthRead = undefined;
+          try {
+            const result = await fetchRead(args);
+            if (attempt === authAttempt) latestAuthRead = result ?? null;
+            return result;
+          } catch (err) {
+            if (attempt === authAttempt) latestAuthRead = null;
+            throw err;
+          }
+        };
+        const reads = goalReads(trackedAuthFetch, (url) => { globalThis.__openedUrls.push(url); }, history);
+        const refresh = async () => {
+          const finish = reads.begin();
+          if (currentAct?.status !== "live" || denied.get(currentAct)?.has(input.channel.toLowerCase())) {
+            authAttempt += 1;
+            latestAuthRead = undefined;
+            return finish(null);
+          }
+          try {
+            finish(await fetchRead(input));
+          } catch {
+            finish(null);
+          }
+        };
+        actListeners.add(refresh);
+        void refresh();
+        entry = {
+          reads,
+          input,
+          count: 0,
+          stop: () => actListeners.delete(refresh),
+          getLatestFetched: () => latestAuthRead,
+          clearLatestFetched: () => {
+            if (!reads.get()?.checking) {
+              authAttempt += 1;
+              latestAuthRead = undefined;
+            }
+          },
+          resetLatestFetched: () => {
+            authAttempt += 1;
+            latestAuthRead = undefined;
+          },
+        };
+        streams.set(key, entry);
+      }
+      entry.count += 1;
+      const unsub = entry.reads.subscribe(notify);
+      return () => {
+        unsub();
+        if (--entry.count === 0) {
+          entry.stop();
+          entry.resetLatestFetched();
+          entry.reads.begin()(null);
+          streams.delete(key);
+        }
+      };
+    },
+    peek(input) {
+      const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+      return streams.get(key)?.reads.get() ?? null;
+    },
+    peekLatest(input) {
+      const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+      return streams.get(key)?.getLatestFetched();
+    },
+    clearLatest(input) {
+      const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+      streams.get(key)?.clearLatestFetched();
+    },
+    revoke(channel) {
+      if (currentAct) denied.set(currentAct, new Set([...(denied.get(currentAct) ?? []), channel.toLowerCase()]));
+      for (const entry of streams.values()) {
+        if (entry.input.channel.toLowerCase() === channel.toLowerCase()) {
+          entry.resetLatestFetched();
+          entry.reads.begin()(null);
+        }
+      }
+    },
+  };
+
+  const useBoardLinked = createBoardLinkedRunsHook({
+    useActivity: useLiveAct,
+    getActivity: () => currentAct,
+    readStream,
+    useHostAgents: () => [
+      { key: JSON.stringify([opsChannel, hex(1)]), items: [{ id: parentA }] },
+      { key: JSON.stringify([opsChannel, hex(2)]), items: [{ id: parentB }] },
+    ],
+    nowSecsFn: () => nowSecs,
+  });
+
+  const screens = new Map();
+  const sidebarItems = new Map();
+  const client = {
+    addScreen(entry) { screens.set(entry.id, entry); return () => screens.delete(entry.id); },
+    addSidebarHeaderItem(entry) { sidebarItems.set(entry.id, entry); return () => sidebarItems.delete(entry.id); },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  globalThis.__openedUrls = [];
+  const stop = contributeCatchupBoard(client, useLiveAct, () => inboxLive, useBoardLinked);
+  let sideTree = null;
+  let tree = null;
+  try {
+    const Sidebar = sidebarItems.get(BOARD_SCREEN).Component;
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      sideTree = create(React.createElement(Sidebar, {
+        openScreen: () => {},
+        currentScreen: null,
+        theme,
+        host: { id: "h1", label: "host" },
+        layout: { compact: false, platform: "web" },
+      }));
+      tree = create(React.createElement(Screen, {
+        theme,
+        host: { id: "h1", label: "host" },
+        layout: { compact: false, platform: "web" },
+        navigation: { openAgent: () => {} },
+        params: {},
+      }));
+    });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const rendered = textContent(tree.toJSON());
+    // Card A (viewer's decision) folds into Needs you with its verified question; Card B (otherViewer's decision)
+    // stays in In progress and NEVER leaks SECRET_OTHER_VIEWER_QUESTION!
+    assert.match(rendered, /1 needs you · 0 ready to check · 1 active · 0 done today/);
+    assert.match(rendered, /Approve staging DB migration\?/);
+    assert.doesNotMatch(rendered, /SECRET_OTHER_VIEWER_QUESTION/);
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you");
+
+    // Clicking "Open run ↗" on Card A re-authorizes via linkedRuns before calling openExternalUrl!
+    const openRunBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open linked run for Staging migration thread");
+    assert.ok(openRunBtn, "Open run button rendered for verified linked run");
+    const callsBeforeOpen = fetchCalls.length;
+    await act(async () => {
+      openRunBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.ok(fetchCalls.length > callsBeforeOpen, "re-authorized via linkedRuns before opening");
+    assert.deepEqual(globalThis.__openedUrls, [`https://order-up.example/runs/${runA}`]);
+
+    // Blocker #2 regression: reauthorization returns Run A alongside a distinct valid Run B on the
+    // same thread -> newly ambiguous route MUST be blocked before dispatch (openExternalUrl never called)!
+    globalThis.__openedUrls = [];
+    pendingReauth = deferred();
+    const openRunBtnAmbig = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open linked run for Staging migration thread");
+    await act(async () => { openRunBtnAmbig.props.onPress(); });
+    const runC = "cccc3333-3333-4333-8333-333333333333";
+    const handoffC = hex(0xc3);
+    const ambigRead = makeGoalRead({
+      parentId: parentA,
+      root: hex(1),
+      generation: 0,
+      runId: runA,
+      handoffId: handoffA,
+      childId: "child-a",
+      state: "waiting",
+      assignee: viewer,
+    });
+    ambigRead.bindings.push({
+      childId: "child-c",
+      handoffId: handoffC,
+      runId: runC,
+      revision: 1,
+      attempt: 1,
+      decisionId: "dec-c",
+      openOrigin: "https://order-up.example",
+    });
+    ambigRead.snapshots.push({
+      version: 1,
+      handoffId: handoffC,
+      channel: opsChannel,
+      root: hex(1),
+      runId: runC,
+      revision: 1,
+      state: "running",
+      goal: "Second run on same thread",
+      step: "Running checks",
+      updatedAt: updatedIso,
+      blocker: null,
+      outcome: null,
+      allowedActions: ["status", "open"],
+      runLink: `https://order-up.example/runs/${runC}`,
+      decision: null,
+    });
+    await act(async () => {
+      pendingReauth.resolve(ambigRead);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.deepEqual(globalThis.__openedUrls, [], "newly ambiguous route during reauth must never open URL");
+
+    // Blocker #2b (overlapping refresh ordering): Open run A starts authorization (deferred),
+    // an overlapping activity refresh publishes A alone (advancing `serial`), and THEN the
+    // authorization reread returns A + distinct valid B -> MUST STILL refuse to open!
+    pendingReauth = null;
+    await act(async () => {
+      for (const cb of actListeners) cb();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const authDeferred = deferred();
+    let interceptNextRoot1 = true;
+    const origFetchRead = fetchRead;
+    const savedPendingReauth = pendingReauth;
+    pendingReauth = {
+      get promise() {
+        if (interceptNextRoot1) {
+          interceptNextRoot1 = false;
+          return authDeferred.promise;
+        }
+        return Promise.resolve(
+          makeGoalRead({
+            parentId: parentA,
+            root: hex(1),
+            generation: 0,
+            runId: runA,
+            handoffId: handoffA,
+            childId: "child-a",
+            state: "waiting",
+            assignee: viewer,
+            question: "Approve staging DB migration?",
+          }),
+        );
+      },
+    };
+    const openRunBtnOverlap = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open linked run for Staging migration thread");
+    assert.ok(openRunBtnOverlap);
+    await act(async () => { openRunBtnOverlap.props.onPress(); });
+    // Overlapping activity refresh publishes A alone while authDeferred is still pending (changes serial!).
+    await act(async () => {
+      for (const cb of actListeners) cb();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Now authDeferred resolves with A + distinct valid B -> peekLatest catches it without overwriting refresh!
+    await act(async () => {
+      authDeferred.resolve(ambigRead);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.deepEqual(
+      globalThis.__openedUrls,
+      [],
+      "overlapping refresh publishing A alone must not bypass ambiguity in authorization response",
+    );
+    void origFetchRead;
+    void savedPendingReauth;
+    pendingReauth = null;
+    // Restore clean single-run read and verify a subsequent clean open succeeds (no stale auth poisoning!).
+    await act(async () => {
+      for (const cb of actListeners) cb();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const openRunBtnAfterAmbig = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open linked run for Staging migration thread");
+    assert.ok(openRunBtnAfterAmbig);
+    await act(async () => {
+      openRunBtnAfterAmbig.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.deepEqual(
+      globalThis.__openedUrls,
+      [`https://order-up.example/runs/${runA}`],
+      "clean open after rejected ambiguous attempt must succeed once ambiguity clears",
+    );
+
+    // Mid-flight revocation: start Open run (deferred), revoke channel BEFORE re-auth settles ->
+    // UI immediately strips linked decision & Open run button, and openExternalUrl is NEVER called!
+    globalThis.__openedUrls = [];
+    pendingReauth = deferred();
+    const openRunBtn2 = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open linked run for Staging migration thread");
+    await act(async () => { openRunBtn2.props.onPress(); });
+    assert.match(textContent(tree.toJSON()), /Checking…/);
+    await act(async () => {
+      useBoardLinked.revoke(opsChannel);
+      await Promise.resolve();
+    });
+    assert.doesNotMatch(textContent(tree.toJSON()), /Approve staging DB migration\?/);
+    assert.equal(
+      tree.root.findAllByType("Pressable").find((p) => /Open linked run/.test(p.props.accessibilityLabel ?? "")),
+      undefined,
+    );
+    await act(async () => {
+      pendingReauth.resolve(
+        makeGoalRead({
+          parentId: parentA,
+          root: hex(1),
+          generation: 0,
+          runId: runA,
+          handoffId: handoffA,
+          childId: "child-a",
+          state: "waiting",
+          assignee: viewer,
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.deepEqual(globalThis.__openedUrls, [], "revoked channel must never open cached/stale run URL");
+  } finally {
+    if (sideTree) await act(async () => { sideTree.unmount(); });
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+
+  // 4. Blocker #1 & #3 regression: real createCatchupStore with 6 same-second stopped agents +
+  //    32-char lastAtRevision + completed linked run NEWER than thread (10:05 vs 10:00):
+  //    - Watermark does NOT truncate off `u:` (<= 160 chars)
+  //    - Check persists cleanly across remount readback
+  //    - Temporary linked-read outage (`linkedBindings: null`) keeps thread in Done today!
+  //    - Restoring the SAME linked run keeps thread in Done today!
+  //    - Subsequent newer linked-run update (same runId & state, 10:09) resurfaces in Ready to check!
+  const realDir = await mkdtemp(join(tmpdir(), "buzz-catchup-linked-check-"));
+  const realStateFile = join(realDir, "state.json");
+  const threadLastSecs = nowSecs - 600; // 10:00
+  let linkedCompletedIso = new Date((nowSecs - 300) * 1000).toISOString(); // 10:05 (newer than thread!)
+  let linkedOutcomeText = "PR #88 merged cleanly";
+  let linkedOutage = false;
+  const sixSameSecondAgents = Array.from({ length: 6 }, (_, idx) => ({
+    pubkey: hex(0x500 + idx),
+    name: `Agent${idx + 1}`,
+    owner: { pubkey: viewer, name: "You" },
+    state: "stopped",
+    reason: "",
+    source: "summary",
+    at: threadLastSecs,
+    text: `Summary from agent ${idx + 1}`,
+  }));
+  const threadAct = {
+    status: "live",
+    marker: { epoch: "ep-linked", sequence: 1 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/w/ops",
+        channel: opsChannel,
+        name: "ops",
+        people: ["You"],
+        canPost: true,
+        threads: [
+          {
+            root: hex(1),
+            messages: 7,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: threadLastSecs,
+            lastAtRevision: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+            lastAuthor: viewer,
+            lastPreview: "Please run migration check",
+            rootPreview: "Migration completion check",
+            agents: sixSameSecondAgents,
+          },
+        ],
+      },
+    ],
+  };
+  const realStore = createCatchupStore({
+    owner: viewer,
+    currentActivity: () => threadAct,
+    stateFile: realStateFile,
+    env: {},
+    now: () => nowMs,
+  });
+  let linkedStatePromise = Promise.resolve();
+  let linkedCheckPromise = Promise.resolve();
+  const realScreens = new Map();
+  const realClient = {
+    addScreen(entry) { realScreens.set(entry.id, entry); return () => realScreens.delete(entry.id); },
+    addSidebarHeaderItem() { return () => {}; },
+    rpc(contract, input) {
+      const parsed = contract.input.parse(input);
+      if (contract.name === "channels.catchup.state") {
+        linkedStatePromise = realStore.state();
+        return linkedStatePromise;
+      }
+      if (contract.name === "channels.catchup.check") {
+        linkedCheckPromise = realStore.check(parsed);
+        return linkedCheckPromise;
+      }
+      if (contract.name === "channels.catchup.uncheck") {
+        linkedCheckPromise = realStore.uncheck(parsed);
+        return linkedCheckPromise;
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  const makeLinkedHook = () => () => ({
+    linkedBindings: linkedOutage
+      ? null
+      : [
+          {
+            viewer,
+            epoch: "ep-linked",
+            channel: opsChannel,
+            root: hex(1),
+            runId: runA,
+            state: "succeeded",
+            step: "Done",
+            blocker: null,
+            outcome: linkedOutcomeText,
+            updatedAt: linkedCompletedIso,
+            prUrl: null,
+          },
+        ],
+    runOpeners: new Map(),
+    runOpenError: null,
+  });
+  const stopReal = contributeCatchupBoard(realClient, () => threadAct, () => inboxLive, makeLinkedHook());
+  let realTree = null;
+  try {
+    const RealScreen = realScreens.get(BOARD_SCREEN).Component;
+    const remount = async () => {
+      if (realTree) await act(async () => { realTree.unmount(); realTree = null; });
+      await act(async () => {
+        realTree = create(React.createElement(RealScreen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          params: {},
+        }));
+      });
+      await act(async () => { await linkedStatePromise; });
+    };
+
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /PR #88 merged cleanly/);
+
+    // Check the completed linked run -> persists cleanly through real store WITHOUT bouncing back!
+    const chkBtn = realTree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Mark Migration completion check checked");
+    assert.ok(chkBtn);
+    await act(async () => {
+      chkBtn.props.onPress();
+      await linkedCheckPromise;
+    });
+    const persistedAfterCheck = await realStore.state();
+    const persistedWm = persistedAfterCheck.watermarks[scopedThreadCheckKey(viewer, opsChannel, hex(1))];
+    assert.ok(persistedWm && persistedWm.length <= 160 && /\|u:[0-9a-f]{16}:\d+$/.test(persistedWm), `expected bounded watermark with u: suffix, got ${persistedWm}`);
+    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /1 done today/);
+
+    // Fresh remount readback -> stays in Done today!
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /1 done today/);
+
+    // Temporary linked-read outage (`linkedBindings: null`) -> MUST NOT resurrect checked card!
+    linkedOutage = true;
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /1 done today/);
+
+    // Linked read recovers with the EXACT SAME linked completion -> stays in Done today!
+    linkedOutage = false;
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /1 done today/);
+
+    // Subsequent newer linked-run update (same runId & state, newer timestamp 10:09) -> RESURFACES despite 6 same-second agents!
+    linkedCompletedIso = new Date((nowSecs - 60) * 1000).toISOString();
+    linkedOutcomeText = "Follow-up verification succeeded";
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /Follow-up verification succeeded/);
+
+    // Check during outage (after Reopen) when linked completion is NOT newer than thread (<= threadLastSecs) ->
+    // restoring the pre-check binding must keep the thread in Done today, and a later post-check completion resurfaces!
+    linkedCompletedIso = new Date((threadLastSecs - 30) * 1000).toISOString();
+    linkedOutage = true;
+    await remount();
+    const reopenDuringOutage = realTree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Move Migration completion check back to Ready to check");
+    assert.ok(reopenDuringOutage);
+    await act(async () => {
+      reopenDuringOutage.props.onPress();
+      await linkedCheckPromise;
+    });
+    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
+    const chkDuringOutage = realTree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Mark Migration completion check checked");
+    assert.ok(chkDuringOutage);
+    await act(async () => {
+      chkDuringOutage.props.onPress();
+      await linkedCheckPromise;
+    });
+    assert.match(textContent(realTree.toJSON()), /1 done today/);
+    linkedOutage = false;
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /1 done today/);
+    // A genuinely post-check linked completion (> checkedAtMs) still resurfaces cleanly!
+    linkedCompletedIso = new Date((nowSecs - 30) * 1000).toISOString();
+    linkedOutcomeText = "Post-outage completion";
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /Post-outage completion/);
+
+    // 5. Phase A legacy watermark compatibility regression (GK-only & linked):
+    //    Seed a ~114-char Phase A raw watermark (32-char lastAtRevision + 3 same-second stopped agents)
+    //    directly in realStore. Upgrading to compact hashed thread tokens MUST keep unchanged thread in
+    //    Done today, while a genuine same-second revision change MUST still resurface it!
+    const threeSameSecondAgents = sixSameSecondAgents.slice(0, 3);
+    const legacyRev = "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7";
+    const legacyAgentsPart = threeSameSecondAgents
+      .map((a) => `${a.pubkey.toLowerCase().slice(-12)}:${a.state}`)
+      .sort()
+      .join(",");
+    const phaseALegacyWm = `t:${threadLastSecs}|rev:${legacyRev}|a:${legacyAgentsPart}`;
+    assert.ok(phaseALegacyWm.length > 96 && phaseALegacyWm.length <= 160, `expected Phase A watermark in 97..160 range, got len=${phaseALegacyWm.length}`);
+    threadAct.channels[0].threads[0].lastAtRevision = legacyRev;
+    threadAct.channels[0].threads[0].agents = threeSameSecondAgents;
+    linkedOutage = true;
+    await realStore.check({
+      channel: opsChannel,
+      root: hex(1),
+      activityMs: threadLastSecs * 1000,
+      watermarkId: phaseALegacyWm,
+    });
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /0 ready to check/, "unchanged Phase A checked thread must stay Done today");
+    assert.match(textContent(realTree.toJSON()), /1 done today/, "unchanged Phase A checked thread must stay Done today");
+    // Genuine same-second event changes lastAtRevision -> MUST resurface!
+    threadAct.channels[0].threads[0].lastAtRevision = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8";
+    await remount();
+    assert.match(textContent(realTree.toJSON()), /1 ready to check/, "genuine same-second event after Phase A check must resurface");
+  } finally {
+    if (realTree) await act(async () => { realTree.unmount(); });
+    stopReal();
+    await rm(realDir, { recursive: true, force: true });
+  }
+});
+
+test("Engineering navigation renders verified deep links, copy-link error fallback, and loopback sidebar fallback", { timeout: 10_000 }, async () => {
+  // 1. Pure URL destination builder rejects unsafe/credentialed/loopback/reserved-path URLs,
+  //    preserves configured path prefix, strips query & fragment, and never generates /fleet or /api/ links.
+  assert.deepEqual(buildEngineeringDestinations(null), []);
+  assert.deepEqual(buildEngineeringDestinations("javascript:alert(1)"), []);
+  assert.deepEqual(buildEngineeringDestinations("https://user:pass@order-up.example/"), []);
+  assert.deepEqual(buildEngineeringDestinations("http://127.0.0.1:8741/"), []);
+  assert.deepEqual(buildEngineeringDestinations("http://localhost:8741/"), []);
+  assert.deepEqual(buildEngineeringDestinations("http://localhost.:8741/"), []);
+  assert.deepEqual(buildEngineeringDestinations("http://[::1]:8741/"), []);
+  assert.deepEqual(buildEngineeringDestinations("http://[::ffff:127.0.0.1]:8741/"), []);
+  assert.deepEqual(buildEngineeringDestinations("https://order-up.example/api/v1/"), []);
+  assert.deepEqual(buildEngineeringDestinations("https://order-up.example/fleet/"), []);
+  assert.deepEqual(buildEngineeringDestinations("https://order-up.example/ops/api/v1"), []);
+  const destinations = buildEngineeringDestinations("https://order-up.example/ops/?token=secret#frag");
+  assert.deepEqual(
+    destinations.map((d) => [d.id, d.url]),
+    [
+      ["pass", "https://order-up.example/ops/"],
+      ["builder", "https://order-up.example/ops/builder/"],
+      ["health", "https://order-up.example/ops/health"],
+      ["evals", "https://order-up.example/ops/evals"],
+      ["providers", "https://order-up.example/ops/providers"],
+    ],
+  );
+  assert.ok(destinations.every((d) => !d.url.includes("?") && !d.url.includes("#") && !d.url.includes("/api/") && !d.url.includes("/fleet")));
+
+  // 2. Pinned host WITH orderUpWebUrl (including query/fragment to prove stripping) + fleetEnabled:
+  //    deep links preserve path prefix without query/fragment, Fleet points to standalone sidebar,
+  //    and failed openExternalUrl copies only the clean link.
+  globalThis.__openedUrls = [];
+  globalThis.__failOpenUrl = false;
+  let orderUpSnap = {
+    reachable: true,
+    webUrl: "https://order-up.example/ops/?token=secret#frag",
+    summary: { needsYouCount: 2, hostAlias: "voltage", fleetEnabled: true },
+  };
+  const { screens, stop } = setupPlugin({
+    rpcHandler: async (name) => {
+      if (name === "channels.catchup.state") {
+        return { checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: orderUpSnap };
+      }
+      throw new Error(`Unexpected ${name}`);
+    },
+  });
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(React.createElement(Screen, {
+        theme,
+        host: { id: "h1", label: "host" },
+        layout: { compact: false, platform: "web" },
+        params: {},
+      }));
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    const engBtn = tree.root.findAllByType("Pressable").find((p) => /Engineering/.test(textContent(p)));
+    await act(async () => { engBtn.props.onPress(); });
+    const drawerText = textContent(tree.toJSON());
+    for (const label of ["Pass ↗", "Builder ↗", "Health ↗", "Evals ↗", "Providers ↗"]) {
+      assert.ok(drawerText.includes(label), `expected Engineering destination ${label}`);
+    }
+    assert.match(drawerText, /Fleet is available in the standalone order up plugin in the Paseo sidebar/);
+    assert.doesNotMatch(drawerText, /token=secret|#frag|\/api\/v1\/fleet/);
+
+    const builderBtn = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Open Order Up Builder");
+    await act(async () => { builderBtn.props.onPress(); await Promise.resolve(); });
+    assert.deepEqual(globalThis.__openedUrls, ["https://order-up.example/ops/builder/"]);
+
+    // Reject openExternalUrl -> shows selectable copy-link fallback without query/fragment!
+    globalThis.__failOpenUrl = true;
+    const healthBtn = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Open Order Up Health");
+    await act(async () => { healthBtn.props.onPress(); await Promise.resolve(); await Promise.resolve(); });
+    assert.match(textContent(tree.toJSON()), /Could not open link\. Copy URL: https:\/\/order-up\.example\/ops\/health/);
+    assert.doesNotMatch(textContent(tree.toJSON()), /token=secret|#frag/);
+  } finally {
+    globalThis.__failOpenUrl = false;
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+
+  // 3. Pinned host with loopback webUrl (http://127.0.0.1:8741/) is rejected and falls back to standalone sidebar!
+  orderUpSnap = { reachable: true, webUrl: "http://127.0.0.1:8741/", summary: { needsYouCount: 0, hostAlias: "lab", fleetEnabled: false } };
+  const setupLoopback = setupPlugin({
+    rpcHandler: async (name) => {
+      if (name === "channels.catchup.state") {
+        return { checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: orderUpSnap };
+      }
+      throw new Error(`Unexpected ${name}`);
+    },
+  });
+  let treeLoop = null;
+  try {
+    const ScreenLoop = setupLoopback.screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      treeLoop = create(React.createElement(ScreenLoop, {
+        theme,
+        host: { id: "h1", label: "host" },
+        layout: { compact: true, platform: "ios" },
+        params: {},
+      }));
+    });
+    await act(async () => { await Promise.resolve(); });
+    assert.equal(
+      treeLoop.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Open Order Up engineering dashboard"),
+      undefined,
+      "loopback webUrl must not render external Order Up link",
+    );
+    const engBtnLoop = treeLoop.root.findAllByType("Pressable").find((p) => /Engineering/.test(textContent(p)));
+    await act(async () => { engBtnLoop.props.onPress(); });
+    const loopText = textContent(treeLoop.toJSON());
+    assert.match(
+      loopText,
+      /Open order up from the Paseo sidebar for Builder, Health, Evals, Providers, and Fleet/,
+    );
+    assert.doesNotMatch(loopText, /Builder ↗|127\.0\.0\.1/);
+  } finally {
+    if (treeLoop) await act(async () => { treeLoop.unmount(); });
+    setupLoopback.stop();
   }
 });

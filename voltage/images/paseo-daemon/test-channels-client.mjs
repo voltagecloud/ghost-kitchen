@@ -20,8 +20,10 @@ const host = {
   "react-native": 'export const Image = "Image", Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View", ScrollView = "ScrollView";'
     + 'export const StyleSheet = { create: (styles) => styles }, Linking = {};'
     + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
-  "@getpaseo/plugin/client": `export const ${["openExternalUrl"]
-    .map((name) => `${name} = () => { throw new Error("Unexpected call to ${name}"); }`).join(", ")};
+  "@getpaseo/plugin/client": `export const openExternalUrl = (url) => {
+      if (globalThis.onOpenExternalUrl) return globalThis.onOpenExternalUrl(url);
+      throw new Error("Unexpected call to openExternalUrl");
+    };
     export const useComposer = () => globalThis.draftComposer;
     export const useComposers = (query) => globalThis.mentionComposers(query);
     export const useAgent = (id, select) => select ? select(globalThis.taskAgent) : globalThis.taskAgent;
@@ -51,7 +53,7 @@ const host = {
     }`,
 };
 await build({
-  stdin: { contents: 'export {contributeMentions} from "./channels/client/mentions.tsx"; export {default} from "./channels/index.client.tsx"; export {IntakeForm, contributeLificIntake} from "./channels/client/lific-intake.tsx";',
+  stdin: { contents: 'export {contributeMentions} from "./channels/client/mentions.tsx"; export {default, registerClient, sharedReads} from "./channels/index.client.tsx"; export {IntakeForm, contributeLificIntake} from "./channels/client/lific-intake.tsx";',
     resolveDir: fileURLToPath(new URL(".", import.meta.url)), loader: "tsx" },
   outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
   nodePaths: [join(prefix, "node_modules")],
@@ -138,8 +140,8 @@ test("the sidebar shows only decisions, never ordinary unread mentions", async (
   const opened = [];
   const props = { theme, currentScreen: null, openScreen: (destination) => opened.push(destination) };
   const Mentions = app.sidebar.get("buzz-mentions").Component;
-  assert.deepEqual([...app.sidebar.keys()], ["team-workspaces", "buzz-mentions"]);
-  assert.deepEqual([...app.screens.keys()], ["inbox", "team-workspaces"]);
+  assert.deepEqual([...app.sidebar.keys()], ["buzz-board", "team-workspaces", "buzz-mentions"]);
+  assert.deepEqual([...app.screens.keys()], ["buzz-board", "inbox", "team-workspaces"]);
   assert.deepEqual([...app.badges.keys()], ["buzz-channel-activity"]);
   assert.deepEqual([...app.views.keys()], ["recent-workspaces"]);
   // No work board panel: OrderUp owns it. The only panel is People.
@@ -1594,4 +1596,379 @@ test("a chat with no channel to share with shows no pill", async (t) => {
   await act(async () => { pill = create(React.createElement(pills.get("buzz-share-chat").Component, { agentId: "worker", theme, openPopover() {} })); });
   t.after(() => act(() => pill.unmount()));
   assert.equal(pill.toJSON(), null);
+});
+
+test("production registerClient + sharedReads wires live buzz-threads sessions (ignoring closed) into CatchupBoardScreen", async (t) => {
+  const { registerClient, sharedReads } = load(output);
+  const screens = new Map();
+  const sidebar = new Map();
+  const subscriptions = new Map();
+  const viewerKey = hex(0xaa);
+  const chId = id(1);
+  const rootId = hex(1);
+  const runId = "dddd4444-4444-4444-8444-444444444444";
+  const handoffId = hex(0xd4);
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const fetchCalls = [];
+  const readStream = sharedReads(async (input) => {
+    fetchCalls.push(input);
+    return {
+      ...input,
+      viewer: viewerKey,
+      epoch: "ep-prod",
+      bindings: [{ childId: "child-prod", handoffId, runId, revision: 1, attempt: 1, decisionId: "dec-prod" }],
+      snapshots: [
+        {
+          version: 1,
+          handoffId,
+          channel: chId,
+          root: rootId,
+          runId,
+          revision: 1,
+          state: "waiting",
+          goal: "Prod wiring check",
+          step: "Needs approval",
+          updatedAt: new Date((nowSecs - 10) * 1000).toISOString(),
+          blocker: null,
+          outcome: null,
+          allowedActions: ["status"],
+          runLink: null,
+          decision: { id: "dec-prod", assignee: viewerKey, question: "Ship production build?" },
+        },
+      ],
+    };
+  });
+  const priorHost = globalThis.paseoHost;
+  globalThis.paseoHost = {
+    agents: [
+      // Closed session on the same route MUST NOT suppress the live session as ambiguous!
+      {
+        id: "parent-closed",
+        hostId: "host",
+        provider: "buzz-threads",
+        status: "closed",
+        metadata: { "buzz-channels.channel": chId, "buzz-channels.thread": `buzz://message?channel=${chId}&id=${rootId}` },
+      },
+      {
+        id: "parent-live",
+        hostId: "host",
+        provider: "buzz-threads",
+        status: "idle",
+        metadata: { "buzz-channels.channel": chId, "buzz-channels.thread": `buzz://message?channel=${chId}&id=${rootId}` },
+      },
+    ],
+  };
+  const register = (map) => (entry) => { map.set(entry.id, entry); return () => map.delete(entry.id); };
+  const cleanup = registerClient(
+    {
+      addScreen: register(screens),
+      addTimelineTransformer: () => () => {},
+      addTimelineRenderer: () => () => {},
+      addSidebarHeaderItem: register(sidebar),
+      addWorkspaceRowBadgeItem: () => () => {},
+      addSidebarView: () => () => {},
+      addNewWorkspaceItem: () => () => {},
+      addWorkspacePanel: () => () => {},
+      addComposerItem: () => () => {},
+      addComposerPill: () => () => {},
+      addChatFooterItem: () => () => {},
+      subscribe(contract, _input, onEvent) {
+        subscriptions.set(contract.name, onEvent);
+        return () => subscriptions.delete(contract.name);
+      },
+      rpc(contract) {
+        if (contract.name === "channels.catchup.state") {
+          return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: Date.now(), orderUp: null });
+        }
+        return Promise.resolve({});
+      },
+    },
+    readStream,
+  );
+  t.after(() => {
+    cleanup();
+    globalThis.paseoHost = priorHost;
+  });
+  await act(async () => {
+    subscriptions.get("channels.activity")({
+      status: "live",
+      marker: { epoch: "ep-prod", sequence: 1 },
+      refreshedAt: Date.now(),
+      error: null,
+      viewer: viewerKey,
+      channels: [
+        {
+          directory: "ops",
+          path: "/w/ops",
+          channel: chId,
+          name: "ops",
+          people: ["You"],
+          canPost: true,
+          threads: [
+            {
+              root: rootId,
+              messages: 1,
+              people: ["You"],
+              starter: { pubkey: viewerKey, name: "You" },
+              participants: [{ pubkey: viewerKey, name: "You" }],
+              openable: true,
+              lastAt: nowSecs - 30,
+              lastAuthor: viewerKey,
+              lastPreview: "Release check",
+              rootPreview: "Production release",
+              agents: [],
+            },
+          ],
+        },
+      ],
+    });
+    subscriptions.get("inbox.items")({ status: "live", error: null, supported: true, items: [] });
+  });
+  let view;
+  const Screen = screens.get("buzz-board").Component;
+  await act(async () => {
+    view = create(React.createElement(Screen, {
+      theme: { colors: { surface0: "#fff", surface1: "#fff", surface2: "#eee", border: "#ddd", foreground: "#111", foregroundMuted: "#555", accent: "#06f", accentForeground: "#fff", statusDanger: "#d00", statusWarning: "#b70", statusSuccess: "#080" } },
+      host: { id: "host", label: "host" },
+      layout: { compact: false, platform: "web" },
+      params: {},
+    }));
+  });
+  t.after(() => act(() => view.unmount()));
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].parentId, "parent-live");
+  assert.match(textOf(view.root), /Ship production build\?/);
+});
+
+test("production sharedReads: overlapping refresh ambiguity is blocked and stale route-B auth never poisons route-A open", async (t) => {
+  const { registerClient, sharedReads } = load(output);
+  const screens = new Map();
+  const sidebar = new Map();
+  const subscriptions = new Map();
+  const viewerKey = hex(0xbb);
+  const chId = id(2);
+  const rootA = hex(0x21);
+  const rootB = hex(0x22);
+  const runA = "aaaa1111-1111-4111-8111-111111111111";
+  const runB = "bbbb2222-2222-4222-8222-222222222222";
+  const handoffA = hex(0xa1);
+  const handoffB = hex(0xb2);
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const updatedIso = new Date((nowSecs - 10) * 1000).toISOString();
+
+  const makeRead = (input, pairs) => ({
+    ...input,
+    viewer: viewerKey,
+    epoch: "ep-two-route",
+    bindings: pairs.map((p) => ({
+      childId: p.childId,
+      handoffId: p.handoffId,
+      runId: p.runId,
+      revision: 1,
+      attempt: 1,
+      decisionId: p.decisionId,
+      openOrigin: "https://order-up.example",
+    })),
+    snapshots: pairs.map((p) => ({
+      version: 1,
+      handoffId: p.handoffId,
+      channel: input.channel,
+      root: input.root,
+      runId: p.runId,
+      revision: 1,
+      state: "waiting",
+      goal: p.goal,
+      step: "Waiting on owner",
+      updatedAt: updatedIso,
+      blocker: null,
+      outcome: null,
+      allowedActions: ["status", "open"],
+      runLink: `https://order-up.example/runs/${p.runId}`,
+      decision: { id: p.decisionId, assignee: viewerKey, question: p.question },
+    })),
+  });
+
+  const pairA = { childId: "child-a", handoffId: handoffA, runId: runA, decisionId: "dec-a", goal: "Goal A", question: "Approve Route A?" };
+  const pairB = { childId: "child-b", handoffId: handoffB, runId: runB, decisionId: "dec-b", goal: "Goal B", question: "Approve Route B?" };
+
+  let resolveBAuth = null;
+  let deferNextB = false;
+  const readStream = sharedReads(async (input) => {
+    if (input.root === rootA) return makeRead(input, [pairA]);
+    if (input.root === rootB && deferNextB) {
+      deferNextB = false;
+      return new Promise((resolve) => { resolveBAuth = (pairs) => resolve(makeRead(input, pairs)); });
+    }
+    return makeRead(input, [pairB]);
+  });
+
+  const openedUrls = [];
+  const priorOpen = globalThis.onOpenExternalUrl;
+  const priorHost = globalThis.paseoHost;
+  globalThis.onOpenExternalUrl = (url) => {
+    openedUrls.push(url);
+    return Promise.resolve();
+  };
+  globalThis.paseoHost = {
+    agents: [
+      {
+        id: "parent-a",
+        hostId: "host",
+        provider: "buzz-threads",
+        status: "idle",
+        metadata: { "buzz-channels.channel": chId, "buzz-channels.thread": `buzz://message?channel=${chId}&id=${rootA}` },
+      },
+      {
+        id: "parent-b",
+        hostId: "host",
+        provider: "buzz-threads",
+        status: "idle",
+        metadata: { "buzz-channels.channel": chId, "buzz-channels.thread": `buzz://message?channel=${chId}&id=${rootB}` },
+      },
+    ],
+  };
+
+  const register = (map) => (entry) => { map.set(entry.id, entry); return () => map.delete(entry.id); };
+  const cleanup = registerClient(
+    {
+      addScreen: register(screens),
+      addTimelineTransformer: () => () => {},
+      addTimelineRenderer: () => () => {},
+      addSidebarHeaderItem: register(sidebar),
+      addWorkspaceRowBadgeItem: () => () => {},
+      addSidebarView: () => () => {},
+      addNewWorkspaceItem: () => () => {},
+      addWorkspacePanel: () => () => {},
+      addComposerItem: () => () => {},
+      addComposerPill: () => () => {},
+      addChatFooterItem: () => () => {},
+      subscribe(contract, _input, onEvent) {
+        subscriptions.set(contract.name, onEvent);
+        return () => subscriptions.delete(contract.name);
+      },
+      rpc(contract) {
+        if (contract.name === "channels.catchup.state") {
+          return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: Date.now(), orderUp: null });
+        }
+        return Promise.resolve({});
+      },
+    },
+    readStream,
+  );
+  t.after(() => {
+    cleanup();
+    globalThis.onOpenExternalUrl = priorOpen;
+    globalThis.paseoHost = priorHost;
+  });
+
+  let seq = 1;
+  const publishActivity = () =>
+    subscriptions.get("channels.activity")({
+      status: "live",
+      marker: { epoch: "ep-two-route", sequence: seq++ },
+      refreshedAt: Date.now(),
+      error: null,
+      viewer: viewerKey,
+      channels: [
+        {
+          directory: "ops",
+          path: "/w/ops",
+          channel: chId,
+          name: "ops",
+          people: ["You"],
+          canPost: true,
+          threads: [
+            {
+              root: rootA,
+              messages: 1,
+              people: ["You"],
+              starter: { pubkey: viewerKey, name: "You" },
+              participants: [{ pubkey: viewerKey, name: "You" }],
+              openable: true,
+              lastAt: nowSecs - 30,
+              lastAuthor: viewerKey,
+              lastPreview: "Thread A",
+              rootPreview: "Route A thread",
+              agents: [],
+            },
+            {
+              root: rootB,
+              messages: 1,
+              people: ["You"],
+              starter: { pubkey: viewerKey, name: "You" },
+              participants: [{ pubkey: viewerKey, name: "You" }],
+              openable: true,
+              lastAt: nowSecs - 25,
+              lastAuthor: viewerKey,
+              lastPreview: "Thread B",
+              rootPreview: "Route B thread",
+              agents: [],
+            },
+          ],
+        },
+      ],
+    });
+
+  await act(async () => {
+    publishActivity();
+    subscriptions.get("inbox.items")({ status: "live", error: null, supported: true, items: [] });
+  });
+  let view;
+  const Screen = screens.get("buzz-board").Component;
+  await act(async () => {
+    view = create(React.createElement(Screen, {
+      theme: { colors: { surface0: "#fff", surface1: "#fff", surface2: "#eee", border: "#ddd", foreground: "#111", foregroundMuted: "#555", accent: "#06f", accentForeground: "#fff", statusDanger: "#d00", statusWarning: "#b70", statusSuccess: "#080" } },
+      host: { id: "host", label: "host" },
+      layout: { compact: false, platform: "web" },
+      params: {},
+    }));
+  });
+  t.after(() => act(() => view.unmount()));
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+  // 1. Start opening Route B with deferred auth; overlapping activity refresh publishes B alone (changing serial);
+  //    then Route B auth returns ambiguous B + A -> MUST be blocked (no external URL opened)!
+  deferNextB = true;
+  const openBtnB = view.root
+    .findAllByType("Pressable")
+    .find((p) => p.props.accessibilityLabel === "Open linked run for Route B thread");
+  assert.ok(openBtnB, "Open run button rendered for Route B");
+  await act(async () => { openBtnB.props.onPress(); });
+  assert.ok(resolveBAuth, "Route B authorization reread started");
+  await act(async () => {
+    publishActivity();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await act(async () => {
+    resolveBAuth([pairB, pairA]);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.deepEqual(openedUrls, [], "overlapping refresh must not bypass ambiguous authorization reread on Route B");
+
+  // 2. Activity refresh restores clean B alone; opening Route A MUST succeed (Route B's stale auth
+  //    containing A must NEVER poison Route A's unrelated open!).
+  await act(async () => {
+    publishActivity();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  const openBtnA = view.root
+    .findAllByType("Pressable")
+    .find((p) => p.props.accessibilityLabel === "Open linked run for Route A thread");
+  assert.ok(openBtnA, "Open run button rendered for Route A");
+  await act(async () => {
+    openBtnA.props.onPress();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.deepEqual(
+    openedUrls,
+    [`https://order-up.example/runs/${runA}`],
+    "Route B stale cached auth containing runA must not poison opening Route A",
+  );
 });

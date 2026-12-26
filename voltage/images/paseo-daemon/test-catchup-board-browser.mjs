@@ -488,7 +488,11 @@ window.__mountBoard = ({ compact }) => {
   root.render(
     <div style={{ display: "flex", flexDirection: "column", minHeight: "100vh", background: theme.colors.surface0 }}>
       <nav aria-label="Sidebar" style={{ padding: "6px 12px", borderBottom: "1px solid #2d3342" }}>
-        <Sidebar openScreen={() => {}} currentScreen={{ screenId: BOARD_SCREEN }} />
+        <Sidebar
+          openScreen={() => {}}
+          currentScreen={{ screenId: BOARD_SCREEN }}
+          host={{ id: "host-local", label: "Ghost Kitchen" }}
+        />
       </nav>
       <main style={{ flex: 1 }}>
         <Screen
@@ -777,6 +781,7 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
     await inViewport(page, drilldown);
     const drillText = await drilldown.innerText();
     assert.match(drillText, /Engineering summary unavailable/i);
+    assert.match(drillText, /Open order up from the Paseo sidebar/i);
     assert.doesNotMatch(drillText, /0 engineering items|healthy|all clear/i);
 
     // 5. Needs-you card (Maya unread mention) cannot be checked off.
@@ -940,6 +945,7 @@ test("phone (390x844, touch): >=44px tap targets, zero overflow, persona groupin
     await drilldown.waitFor();
     const drillText = await drilldown.innerText();
     assert.match(drillText, /Engineering summary unavailable/i);
+    assert.match(drillText, /Open order up from the Paseo sidebar/i);
     assert.doesNotMatch(drillText, /0 engineering items|healthy|all clear/i);
 
     const phoneOverflowAfter = await page.evaluate(() => ({

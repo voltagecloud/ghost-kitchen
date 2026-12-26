@@ -24,6 +24,7 @@ import { plainText } from "./shared/status.mjs";
 import { contributePeople } from "./client/people";
 import { contributeShareChat } from "./client/share-chat";
 import { contributeCatchupBoard } from "./client/catchup-board";
+import { createBoardLinkedRunsHook, type SharedReadStream } from "./client/catchup-board-linked";
 
 // One subscription per host feeds every surface of this plugin.
 let snapshot: ActivitySnapshot | null = null;
@@ -59,14 +60,32 @@ export default function contribute(client: PluginClientContext) {
     rpc.output.parse(await client.rpc(rpc, input))) : undefined);
 }
 
-export function registerClient(client: PluginClientContext, useRead?: Parameters<typeof goalHook>[2]) {
+export function registerClient(
+  client: PluginClientContext,
+  useRead?: Parameters<typeof goalHook>[2] & Partial<SharedReadStream>,
+) {
   const useGoals = useRead ? goalHook(useActivity, store.read, useRead) : useLinkedGoals;
+  const useBoardLinked =
+    useRead && typeof useRead.watch === "function" && typeof useRead.peek === "function"
+      ? createBoardLinkedRunsHook({
+          useActivity,
+          getActivity: store.read,
+          readStream: useRead as SharedReadStream,
+        })
+      : undefined;
+  if (useBoardLinked && useGoals.revoke) {
+    const revokeGoals = useGoals.revoke;
+    useGoals.revoke = (channel: string) => {
+      revokeGoals(channel);
+      useBoardLinked.revoke?.(channel);
+    };
+  }
   const handle = client.subscribe(activity, {}, (event) => {
     snapshot = event;
     for (const listener of listeners) listener();
   });
   const cleanups = [
-    contributeCatchupBoard(client, useActivity, useInbox),
+    contributeCatchupBoard(client, useActivity, useInbox, useBoardLinked),
     contributeInbox(client, useActivity),
     contributeRecentSidebar(client),
     client.addScreen({ id: "team-workspaces", title: "Workspaces", Component: props => <WorkspaceScreen {...props} activity={useActivity()} /> }),
@@ -104,58 +123,154 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
 export function sharedReads(fetchRead: Parameters<typeof goalReads>[0]) {
   type Input = Parameters<typeof fetchRead>[0];
   const history = goalHistory();
+  const openErrorListeners = new Set<(error: { channel: string; generation: number } | null) => void>();
+  const notifyOpenError = (error: { channel: string; generation: number } | null) => {
+    for (const listener of openErrorListeners) listener(error);
+  };
   function stream(input: Input) {
-    const reads = goalReads(fetchRead, (url) => { void openExternalUrl(url).catch(() => {}); }, history);
+    let authAttempt = 0;
+    let latestAuthRead: GoalRead | null | undefined = undefined;
+    const trackedAuthFetch: Parameters<typeof goalReads>[0] = async (args) => {
+      const attempt = ++authAttempt;
+      latestAuthRead = undefined;
+      try {
+        const result = await fetchRead(args);
+        if (attempt === authAttempt) latestAuthRead = result ?? null;
+        return result;
+      } catch (error) {
+        if (attempt === authAttempt) latestAuthRead = null;
+        throw error;
+      }
+    };
+    const reads = goalReads(
+      trackedAuthFetch,
+      (url) => {
+        const startAct = store.read();
+        const startViewer = startAct?.viewer ?? null;
+        const startEpoch = startAct?.marker?.epoch ?? null;
+        notifyOpenError(null);
+        void openExternalUrl(url).catch(() => {
+          const current = store.read();
+          if (
+            !current ||
+            current.viewer !== startViewer ||
+            current.marker?.epoch !== startEpoch ||
+            denied.get(current)?.has(input.channel.toLowerCase())
+          ) {
+            return;
+          }
+          notifyOpenError({ channel: input.channel, generation: input.generation });
+        });
+      },
+      history,
+    );
     const refresh = async () => {
       const activity = store.read();
       const prior = reads.get();
-      if (prior && (prior.viewer !== activity?.viewer || prior.epoch !== activity?.marker?.epoch)) reads.begin()(null);
+      if (prior && (prior.viewer !== activity?.viewer || prior.epoch !== activity?.marker?.epoch)) {
+        authAttempt += 1;
+        latestAuthRead = undefined;
+        reads.begin()(null);
+      }
       const finish = reads.begin();
-      if (activity?.status !== "live" || denied.get(activity)?.has(input.channel) || !activity.viewer || !activity.marker?.epoch ||
+      if (activity?.status !== "live" || denied.get(activity)?.has(input.channel.toLowerCase()) || !activity.viewer || !activity.marker?.epoch ||
           freshness(activity, Date.now() / 1000).stale ||
-          !activity.channels.some((c) => c.channel === input.channel && c.canPost === true)) return finish(null);
+          !activity.channels.some((c) => c.channel === input.channel && c.canPost === true)) {
+        authAttempt += 1;
+        latestAuthRead = undefined;
+        return finish(null);
+      }
       try {
         const read = await fetchRead(input);
         finish(read && read.viewer === activity.viewer && read.epoch === activity.marker.epoch &&
           read.channel === input.channel && read.root === input.root && read.parentId === input.parentId &&
           read.generation === input.generation ? read : null);
-      } catch { finish(null); }
+      } catch {
+        finish(null);
+      }
     };
     const stop = store.subscribe(refresh);
     void refresh();
-    return { reads, stop, input, count: 0 };
+    return {
+      reads,
+      stop,
+      input,
+      count: 0,
+      getLatestFetched: () => latestAuthRead,
+      clearLatestFetched: () => {
+        if (!reads.get()?.checking) {
+          authAttempt += 1;
+          latestAuthRead = undefined;
+        }
+      },
+      resetLatestFetched: () => {
+        authAttempt += 1;
+        latestAuthRead = undefined;
+      },
+    };
   }
   const streams = new Map<string, ReturnType<typeof stream>>();
   const denied = new WeakMap<ActivitySnapshot, Set<string>>();
+  const watch = (input: Input, notify: () => void) => {
+    const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+    let entry = streams.get(key);
+    if (!entry) {
+      entry = stream(input);
+      streams.set(key, entry);
+    }
+    entry.count++;
+    const unsubscribe = entry.reads.subscribe(notify);
+    return () => {
+      unsubscribe();
+      if (--entry.count === 0) {
+        entry.stop();
+        entry.resetLatestFetched();
+        entry.reads.begin()(null);
+        streams.delete(key);
+      }
+    };
+  };
+  const peek = (input: Input) => {
+    const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+    return streams.get(key)?.reads.get() ?? null;
+  };
+  const peekLatest = (input: Input) => {
+    const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+    return streams.get(key)?.getLatestFetched();
+  };
+  const clearLatest = (input: Input) => {
+    const key = JSON.stringify([input.parentId, input.channel, input.root, input.generation]);
+    streams.get(key)?.clearLatestFetched();
+  };
   function useRead(parentId: string, generation: number, route: Pick<GoalRead, "channel" | "root"> | null) {
     const channel = route?.channel, root = route?.root;
     const key = JSON.stringify([parentId, channel, root, generation]);
     const subscribe = useCallback((notify: () => void) => {
       if (!channel || !root) return () => {};
-      let entry = streams.get(key);
-      if (!entry) {
-        entry = stream({ parentId, channel, root, generation });
-        streams.set(key, entry);
-      }
-      entry.count++;
-      const unsubscribe = entry.reads.subscribe(notify);
-      return () => {
-        unsubscribe();
-        if (--entry.count === 0) {
-          entry.stop();
-          entry.reads.begin()(null);
-          streams.delete(key);
-        }
-      };
+      return watch({ parentId, channel, root, generation }, notify);
     }, [key, parentId, channel, root, generation]);
     const get = () => streams.get(key)?.reads.get() ?? null;
     return useSyncExternalStore(subscribe, get, get);
   }
+  useRead.watch = watch;
+  useRead.peek = peek;
+  useRead.peekLatest = peekLatest;
+  useRead.clearLatest = clearLatest;
+  useRead.onOpenError = (listener: (error: { channel: string; generation: number } | null) => void) => {
+    openErrorListeners.add(listener);
+    return () => {
+      openErrorListeners.delete(listener);
+    };
+  };
   useRead.revoke = (channel: string) => {
     const current = store.read();
-    if (current) denied.set(current, new Set([...(denied.get(current) ?? []), channel]));
+    if (current) denied.set(current, new Set([...(denied.get(current) ?? []), channel.toLowerCase()]));
+    notifyOpenError(null);
     for (const entry of streams.values()) {
-      if (entry.input.channel === channel) entry.reads.begin()(null);
+      if (entry.input.channel.toLowerCase() === channel.toLowerCase()) {
+        entry.resetLatestFetched();
+        entry.reads.begin()(null);
+      }
     }
   };
   return useRead;
