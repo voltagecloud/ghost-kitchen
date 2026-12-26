@@ -3,6 +3,7 @@
 // per-thread linked run bindings (never host-wide run lists or text-regex matching).
 // Matches `tee8z/order-up#265` CatchupCard schema semantics for cross-host UX parity.
 
+import { sha256 } from "./colors.mjs";
 import { effectiveState, FUTURE_SKEW_SECS, stateWords } from "./progress.mjs";
 import { plainText, RECENT_SECS } from "./status.mjs";
 import { freshness } from "./thread-status.mjs";
@@ -105,8 +106,26 @@ export const CATCHUP_BUCKETS = [
 
 export const MAX_RECEIPT_LEN = 220;
 export const MAX_WATERMARK_LEN = 160;
+const MAX_THREAD_WATERMARK_LEN = 96;
 const HEX64 = /^[0-9a-f]{64}$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LINKED_WATERMARK_SUFFIX_RE = /^(.*?)\|u:([0-9a-f]{16}:(\d+))$/;
+
+/** Synchronous SHA-256 hex digest reusing shared `colors.mjs` (Node + browser/React Native). */
+function sha256Hex(text) {
+  const digest = sha256(new TextEncoder().encode(text));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Splits a persisted or current watermark into independent thread and linked-run parts. */
+function splitWatermark(wm) {
+  if (typeof wm !== "string" || !wm) return { threadPart: null, linkedPart: null, linkedMs: 0 };
+  const match = LINKED_WATERMARK_SUFFIX_RE.exec(wm);
+  if (match) {
+    return { threadPart: match[1], linkedPart: match[2], linkedMs: Number(match[3]) || 0 };
+  }
+  return { threadPart: wm, linkedPart: null, linkedMs: 0 };
+}
 
 /** @type {Record<CatchupBucket, { label: string; shortLabel: string; emptyText: string; tone: "danger" | "warning" | "accent" | "success" }>} */
 export const BUCKET_META = {
@@ -304,7 +323,11 @@ export function observeThreadWatermark(thread, mention = null, linked = null) {
     replyAtSecs * 1000,
     latestAgentAtSecs * 1000,
   );
-  const activityMs = Math.max(threadOnlyMs, mentionAtSecs * 1000, linkedMs);
+  // Keep `activityMs` bounded by thread/mention activity observable by the daemon's check store so
+  // completed client-projected linked runs remain checkable without weakening server clock bounds;
+  // fold linked run `(runId, state, updatedAt)` into `watermarkId` for check persistence & resurface.
+  const activityMs = Math.max(threadOnlyMs, mentionAtSecs * 1000);
+  const displayActivityMs = Math.max(activityMs, linkedMs);
   const maxAtSecs = Math.floor(activityMs / 1000);
 
   const parts = [];
@@ -374,16 +397,34 @@ export function observeThreadWatermark(thread, mention = null, linked = null) {
         : String(mentionAtSecs);
     parts.push(`i:${mentionToken}`);
   }
-  if (linkedMs > threadOnlyMs && linked?.runId) {
-    parts.push(`u:${String(linked.runId).toLowerCase()}:${String(linked.state || "")}:${linkedMs}`);
-  }
   if (parts.length <= 1 && typeof thread?.root === "string" && thread.root) {
     parts.push(`root:${thread.root.toLowerCase()}`);
   }
 
-  const rawId = parts.join("|");
-  const watermarkId = rawId ? rawId.slice(0, MAX_WATERMARK_LEN) : null;
-  return { activityMs, watermarkId };
+  // Keep thread identity and optional linked-run identity strictly bounded and independent so
+  // large same-second agent rosters never truncate off `u:` and transient linked-read outages
+  // never appear as new thread activity.
+  const rawThread = parts.join("|");
+  const threadToken = !rawThread
+    ? null
+    : rawThread.length <= MAX_THREAD_WATERMARK_LEN
+      ? rawThread
+      : `t:${maxAtSecs}|h:${sha256Hex(rawThread).slice(0, 32)}`;
+  // Preserve lossless compatibility with Phase A persisted thread watermarks (97..160 chars) so
+  // upgrading to compact hashed thread tokens never resurfaces unchanged checked threads.
+  const legacyThreadPart =
+    rawThread.length > MAX_THREAD_WATERMARK_LEN && rawThread.length <= MAX_WATERMARK_LEN
+      ? rawThread
+      : null;
+  const linkedToken = linked?.runId
+    ? `u:${sha256Hex(`${String(linked.runId).toLowerCase()}|${String(linked.state || "")}|${linkedMs}`).slice(0, 16)}:${linkedMs}`
+    : null;
+  const watermarkId = threadToken
+    ? linkedToken
+      ? `${threadToken}|${linkedToken}`
+      : threadToken
+    : null;
+  return { activityMs, displayActivityMs, watermarkId, legacyThreadPart };
 }
 
 function isFreshAgentNeedsYou(agent, viewer, nowSecs, paused) {
@@ -684,7 +725,12 @@ export function buildGhostKitchenCatchupBoard({
       const linkedPrUrl = linked ? sanitizeExternalUrl(linked.prUrl ?? null) : null;
       const linkedPrTag = prShortLabel(linkedPrUrl);
 
-      const { activityMs: threadActivityMs, watermarkId } = observeThreadWatermark(thread, mention, linked);
+      const {
+        activityMs: threadActivityMs,
+        displayActivityMs,
+        watermarkId,
+        legacyThreadPart,
+      } = observeThreadWatermark(thread, mention, linked);
 
       // Viewer-scoped check key isolates checked state per viewer, channel, and thread.
       const checkKey = viewer ? scopedThreadCheckKey(viewer, ch.channel, thread.root) : null;
@@ -704,18 +750,36 @@ export function buildGhostKitchenCatchupBoard({
         !isNeedsYou &&
         (agentInfo.active.length > 0 || linked?.state === "running" || linked?.state === "pending");
 
-      if (!isNeedsYou && !isActive && threadActivityMs < dayStartMs && !mention?.unread) {
+      if (!isNeedsYou && !isActive && displayActivityMs < dayStartMs && !mention?.unread) {
         continue;
       }
 
-      // Preserve unread inbox items in ready_to_check unless checked AT/AFTER the latest event,
-      // and resurface distinct replies arriving within the same creation second via watermarkId.
-      const sameSecondDifferentEvent =
+      // Compare thread-only watermarks and linked-run watermarks independently so:
+      // 1. Any same-second thread change resurfaces even if linked reads are unavailable.
+      // 2. A temporary linked-read outage (`currentWm.linkedPart === null`) never resurrects a
+      //    previously checked card, and restoring the same linked revision keeps it checked.
+      // 3. A genuinely newer linked-run revision or post-check completion resurfaces cleanly.
+      const checkedWm = splitWatermark(checkedWatermarkId);
+      const currentWm = splitWatermark(watermarkId);
+      const threadPartMatches =
+        checkedWm.threadPart === currentWm.threadPart ||
+        (legacyThreadPart !== null && checkedWm.threadPart === legacyThreadPart);
+      const sameSecondThreadChanged =
         checkedAtMs !== null &&
         threadActivityMs === checkedAtMs &&
-        checkedWatermarkId !== null &&
-        watermarkId !== null &&
-        checkedWatermarkId !== watermarkId;
+        checkedWm.threadPart !== null &&
+        currentWm.threadPart !== null &&
+        !threadPartMatches;
+      const linkedActivityChanged =
+        checkedAtMs !== null &&
+        currentWm.linkedPart !== null &&
+        (checkedWm.linkedPart !== null
+          ? checkedWm.linkedPart !== currentWm.linkedPart
+          : currentWm.linkedMs > checkedAtMs);
+      const legacyLinkedUpdate =
+        checkedAtMs !== null &&
+        checkedWatermarkId === null &&
+        displayActivityMs > checkedAtMs;
 
       const checked =
         !isNeedsYou &&
@@ -723,7 +787,9 @@ export function buildGhostKitchenCatchupBoard({
         !unreadOwnerMention &&
         checkedAtMs !== null &&
         threadActivityMs <= checkedAtMs &&
-        !sameSecondDifferentEvent;
+        !sameSecondThreadChanged &&
+        !linkedActivityChanged &&
+        !legacyLinkedUpdate;
 
       /** @type {CatchupBucket} */
       let bucket;
@@ -817,7 +883,7 @@ export function buildGhostKitchenCatchupBoard({
         receiptSource: receipt ? receiptSource : null,
         activityMs: threadActivityMs,
         watermarkId,
-        ageText: formatAgeMs(threadActivityMs, nowMs),
+        ageText: formatAgeMs(displayActivityMs, nowMs),
         unseen: bucket === "needs_you" || bucket === "ready_to_check",
         canCheck: bucket === "ready_to_check" && checkKey !== null,
         checkedAtMs,
