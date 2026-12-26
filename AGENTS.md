@@ -212,19 +212,22 @@ Order Up gates: [.agents/skills/order-up-review/SKILL.md](.agents/skills/order-u
 Area procedures: [Paseo Setup UI](.agents/skills/paseo-setup-ui/SKILL.md)
 (walkthrough evidence, journey tests, copy) and
 [buzz-agent job-git](.agents/skills/buzz-agent-job-git/SKILL.md) (deadlines,
-size limits, tooling scripts).
+size limits, tooling scripts, GitHub credential selection).
 
-1. **Every caught failure leaves a durable retry record or propagates.** Never
-   catch, log, and return success; never turn a failure into success or an
-   empty result; never delete the journal before the retry succeeds.
-2. **Fence async results by generation; clear derived metadata on every
-   removal path.** Check the result is still the newest before writing.
-   Backfill and live subscriptions must overlap.
-3. **Regression tests bind the production seam and can fail.** If removing
-   the guard fails no test, it protects nothing. See "Review-proven test
-   standards" in [TESTING.md](TESTING.md).
+1. **A caught failure is retried durably or propagated.** Never log it and
+   return success or an empty result. Keep the journal until the retry
+   succeeds. If a partial failure can orphan committed state, schedule its
+   cleanup durably.
+2. **Old data never overwrites new.** Before applying an async result or a
+   save, check its generation or revision is still current. Backfill and live
+   subscriptions overlap. Clear derived metadata on every removal path, and
+   test each path.
+3. **Tests go through the shipped code and can fail.** Not through a helper or
+   fake that redoes the work. The fixture holds the case the bug would break.
+   Remove the guard and watch the test fail. See the skill's test checklist.
 4. **Bound every resource, loop, and process tree.** Cap output, storage, and
-   replay batches. Retry loops need backoff and a terminal state.
+   replay batches. Retry loops need backoff and a terminal state. A
+   containment failure is an error, not a warning.
 5. **One user action is one atomic persist.** Persist one snapshot, or order
    writes so every prefix is consistent and the rest retries durably (rule 1).
 6. **A guard must not hide the only way to recover.** If the state it assumes
