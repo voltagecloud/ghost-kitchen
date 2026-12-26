@@ -40,6 +40,60 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   outcome?: string | null;
  * }} VerifiedLinkedBinding
  */
+/** @typedef {"thread" | "issue" | "pr" | "review" | "email" | "slack" | "check" | "event"} CatchupSourceKind */
+/** @typedef {"danger" | "warning" | "accent" | "success" | "muted"} CatchupBlockTone */
+/** @typedef {"retry" | "queue" | "publish" | "decide" | "open" | "approve_pass"} CatchupCardAction */
+/**
+ * @typedef {{
+ *   kind: CatchupSourceKind;
+ *   label: string;
+ *   author?: string | null;
+ *   timestamp?: string | null;
+ *   excerpt: string;
+ *   url?: string | null;
+ * }} CatchupSourceContext
+ */
+/**
+ * @typedef {{
+ *   id: string;
+ *   revision: number;
+ *   updatedAtMs?: number | null;
+ * }} CatchupBlockBase
+ */
+/**
+ * @typedef {{
+ *   label: string;
+ *   value: string;
+ *   tone?: CatchupBlockTone;
+ * }} CatchupShowRow
+ */
+/**
+ * @typedef {CatchupBlockBase & {
+ *   type: "show";
+ *   variant: "diff" | "metric" | "schedule" | "evidence" | "note";
+ *   title?: string | null;
+ *   rows: readonly CatchupShowRow[];
+ * }} CatchupShowBlock
+ */
+/**
+ * @typedef {CatchupBlockBase & {
+ *   type: "ask";
+ *   prompt: string;
+ *   actionLabel: string;
+ *   actionKind: CatchupCardAction;
+ *   tone?: "primary" | "warning" | "subtle";
+ * }} CatchupAskBlock
+ */
+/**
+ * @typedef {CatchupBlockBase & {
+ *   type: "unstick";
+ *   kind: "permission" | "credential" | "decision" | "access";
+ *   prompt: string;
+ *   actionLabel: string;
+ *   url?: string | null;
+ * }} CatchupUnstickBlock
+ */
+/** @typedef {CatchupShowBlock | CatchupAskBlock | CatchupUnstickBlock} CatchupBlock */
 /**
  * @typedef {{
  *   key: string;
@@ -69,6 +123,8 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   artifactUrl: string | null;
  *   orderUpRunId: string | null;
  *   orderUpState: string | null;
+ *   sourceOfTruth?: CatchupSourceContext | null;
+ *   blocks?: readonly CatchupBlock[] | null;
  * }} CatchupCard
  */
 /**
@@ -107,6 +163,43 @@ export const CATCHUP_BUCKETS = [
 export const MAX_RECEIPT_LEN = 220;
 export const MAX_WATERMARK_LEN = 160;
 const MAX_THREAD_WATERMARK_LEN = 96;
+export const MAX_SOURCE_EXCERPT_LEN = 240;
+export const MAX_BLOCK_TEXT_LEN = 160;
+export const MAX_BLOCK_ID_LEN = 64;
+export const MAX_BLOCKS_PER_CARD = 4;
+export const MAX_SHOW_ROWS_PER_BLOCK = 4;
+export const MAX_WATERMARK_SEGMENT_LEN = 96;
+export const CATCHUP_SOURCE_KINDS = Object.freeze([
+  "thread",
+  "issue",
+  "pr",
+  "review",
+  "email",
+  "slack",
+  "check",
+  "event",
+]);
+export const CATCHUP_BLOCK_TONES = Object.freeze([
+  "danger",
+  "warning",
+  "accent",
+  "success",
+  "muted",
+]);
+const CATCHUP_SOURCE_KIND_SET = new Set(CATCHUP_SOURCE_KINDS);
+const CATCHUP_BLOCK_TONE_SET = new Set(CATCHUP_BLOCK_TONES);
+const CATCHUP_SHOW_VARIANT_SET = new Set(["diff", "metric", "schedule", "evidence", "note"]);
+const CATCHUP_ACTION_KIND_SET = new Set([
+  "retry",
+  "queue",
+  "publish",
+  "decide",
+  "open",
+  "approve_pass",
+]);
+const CATCHUP_ASK_TONE_SET = new Set(["primary", "warning", "subtle"]);
+const CATCHUP_UNSTICK_KIND_SET = new Set(["permission", "credential", "decision", "access"]);
+const BLOCK_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const HEX64 = /^[0-9a-f]{64}$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LINKED_WATERMARK_SUFFIX_RE = /^(.*?)\|u:([0-9a-f]{16}:(\d+))$/;
@@ -195,6 +288,24 @@ export function isVisibleBoardThread(thread, channel = null) {
   return true;
 }
 
+export function isLoopbackHost(hostname) {
+  if (typeof hostname !== "string" || !hostname) return false;
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  return (
+    lower === "localhost" ||
+    lower.endsWith(".localhost") ||
+    lower === "::1" ||
+    lower === "0:0:0:0:0:0:0:1" ||
+    lower === "0.0.0.0" ||
+    lower === "::" ||
+    /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(lower) ||
+    /^::ffff:127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(lower) ||
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(lower) ||
+    /^::ffff:0(?:\.0){3}$/.test(lower) ||
+    /^::ffff:0:0$/.test(lower)
+  );
+}
+
 export function sanitizeExternalUrl(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -214,9 +325,266 @@ export function sanitizeExternalUrl(raw) {
   }
 }
 
+function sanitizeNonLoopbackExternalUrl(raw) {
+  const safe = sanitizeExternalUrl(raw);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    if (isLoopbackHost(parsed.hostname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Redacts common secret tokens, quoted/unquoted/JSON key-value credentials,
+ * host filesystem paths (including assignment-prefixed paths), control/bidi
+ * characters, and long raw hex hashes from catch-up text.
+ */
+export function scrubCatchupText(raw) {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(CONTROL_CHARS, " ")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(
+      /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-)?[A-Za-z0-9_-]{16,}|nsec1[0-9a-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])/g,
+      "[redacted]",
+    )
+    .replace(
+      /(^|[\s{,(;])((?:--?)?["']?(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"\r\n]*(?:"|(?=\r?\n|$))|'[^'\r\n]*(?:'|(?=\r?\n|$))|`[^`\r\n]*(?:`|(?=\r?\n|$))|[^\s,;'"`}\])]+)/gi,
+      "$1$2[redacted]",
+    )
+    .replace(
+      /(^|[\s(`"'=:,])(?:\/(?:Users|home|var|tmp|etc|opt|srv|root|private|nix)\/[^\s)`"',;]+|[A-Za-z]:\\[^\s)`"',;]+)/g,
+      "$1[path]",
+    )
+    .replace(/\b[0-9a-f]{20,}\b/gi, (hash) => `${hash.slice(0, 8)}…`);
+}
+
+function cleanShortString(raw, maxLen) {
+  if (typeof raw !== "string") return null;
+  const cleaned = scrubCatchupText(raw).replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function cleanBlockId(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_BLOCK_ID_LEN || !BLOCK_ID_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function cleanBlockRevision(raw) {
+  const n = typeof raw === "number" ? Math.floor(raw) : 1;
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
+
+function cleanOptionalMs(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  return Math.floor(raw);
+}
+
+/**
+ * Sanitizes an additive plain-data `CatchupSourceContext` payload (strictly JSON-serializable,
+ * credential-free http/https URL, scrubbed & bounded excerpt). Returns `null` when invalid/empty.
+ * @param {any} raw
+ * @returns {CatchupSourceContext | null}
+ */
+export function sanitizeCatchupSourceContext(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const kind = CATCHUP_SOURCE_KIND_SET.has(raw.kind) ? raw.kind : null;
+  if (!kind) return null;
+  const label = cleanShortString(raw.label, 64);
+  const excerpt = cleanReceiptText(raw.excerpt, MAX_SOURCE_EXCERPT_LEN);
+  if (!label || !excerpt) return null;
+  const author =
+    typeof raw.author === "string" && HEX64.test(raw.author.trim())
+      ? null
+      : cleanShortString(raw.author, 64);
+  const timestamp = cleanShortString(raw.timestamp, 32);
+  const url = sanitizeNonLoopbackExternalUrl(raw.url);
+  return { kind, label, author, timestamp, excerpt, url };
+}
+
+/**
+ * Sanitizes an additive plain-data `CatchupBlock[]` list:
+ * - Caps to `MAX_BLOCKS_PER_CARD` (4), deduplicates `id`, normalizes `revision >= 1`.
+ * - Enforces strictly at most one `ask` block per card.
+ * - Caps `show` rows to `MAX_SHOW_ROWS_PER_BLOCK` (4) and scrubs every string/URL.
+ * @param {any} raw
+ * @returns {CatchupBlock[]}
+ */
+export function sanitizeCatchupBlocks(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  /** @type {CatchupBlock[]} */
+  const out = [];
+  const seenIds = new Set();
+  let askSeen = false;
+
+  for (const item of raw) {
+    if (out.length >= MAX_BLOCKS_PER_CARD) break;
+    if (!item || typeof item !== "object") continue;
+    const id = cleanBlockId(item.id);
+    if (!id || seenIds.has(id)) continue;
+    const revision = cleanBlockRevision(item.revision);
+    const updatedAtMs = cleanOptionalMs(item.updatedAtMs);
+
+    if (item.type === "show") {
+      if (!CATCHUP_SHOW_VARIANT_SET.has(item.variant) || !Array.isArray(item.rows)) continue;
+      /** @type {CatchupShowRow[]} */
+      const rows = [];
+      for (const r of item.rows) {
+        if (rows.length >= MAX_SHOW_ROWS_PER_BLOCK) break;
+        if (!r || typeof r !== "object") continue;
+        const label = cleanShortString(r.label, 48);
+        const value = cleanShortString(r.value, 100);
+        if (!label || !value) continue;
+        const tone = CATCHUP_BLOCK_TONE_SET.has(r.tone) ? r.tone : undefined;
+        rows.push(tone ? { label, value, tone } : { label, value });
+      }
+      if (rows.length === 0) continue;
+      const title = cleanShortString(item.title, 64);
+      seenIds.add(id);
+      out.push({ id, revision, updatedAtMs, type: "show", variant: item.variant, title, rows });
+    } else if (item.type === "ask") {
+      if (askSeen) continue;
+      if (!CATCHUP_ACTION_KIND_SET.has(item.actionKind)) continue;
+      const prompt = cleanReceiptText(item.prompt, MAX_BLOCK_TEXT_LEN);
+      const actionLabel = cleanShortString(item.actionLabel, 32);
+      if (!prompt || !actionLabel) continue;
+      const tone = CATCHUP_ASK_TONE_SET.has(item.tone) ? item.tone : undefined;
+      askSeen = true;
+      seenIds.add(id);
+      out.push({
+        id,
+        revision,
+        updatedAtMs,
+        type: "ask",
+        prompt,
+        actionLabel,
+        actionKind: item.actionKind,
+        ...(tone ? { tone } : {}),
+      });
+    } else if (item.type === "unstick") {
+      if (!CATCHUP_UNSTICK_KIND_SET.has(item.kind)) continue;
+      const prompt = cleanReceiptText(item.prompt, MAX_BLOCK_TEXT_LEN);
+      const actionLabel = cleanShortString(item.actionLabel, 32);
+      if (!prompt || !actionLabel) continue;
+      const url = sanitizeNonLoopbackExternalUrl(item.url);
+      seenIds.add(id);
+      out.push({
+        id,
+        revision,
+        updatedAtMs,
+        type: "unstick",
+        kind: item.kind,
+        prompt,
+        actionLabel,
+        url,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * True when any `ask` or `unstick` block is present on the card.
+ * Cards with blocking blocks must stay non-dismissable (`canCheck: false`).
+ * @param {readonly CatchupBlock[] | null | undefined} blocks
+ */
+export function hasBlockingBlock(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return false;
+  return blocks.some((b) => b && (b.type === "ask" || b.type === "unstick"));
+}
+
+/**
+ * Builds a bounded deterministic watermark segment (`id@rev,...`, <= `maxLen` chars)
+ * from sanitized blocks so same-second block updates resurface cleanly.
+ * @param {readonly CatchupBlock[] | null | undefined} blocks
+ * @param {number} [maxLen]
+ * @returns {string | null}
+ */
+export function blockWatermarkSegment(blocks, maxLen = MAX_WATERMARK_SEGMENT_LEN) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return null;
+  const parts = [];
+  let total = 0;
+  for (const b of blocks) {
+    if (!b || typeof b !== "object") continue;
+    const id = cleanBlockId(b.id);
+    if (!id) continue;
+    const piece = `${id}@${cleanBlockRevision(b.revision)}`;
+    const sep = parts.length > 0 ? 1 : 0;
+    if (total + sep + piece.length > maxLen) break;
+    parts.push(piece);
+    total += sep + piece.length;
+  }
+  return parts.length > 0 ? parts.join(",") : null;
+}
+
+/**
+ * Resolves the concrete navigation handler for an `ask` block in Ghost Kitchen.
+ * Only `decide` and `open` map to existing in-plugin thread/inbox navigation;
+ * unsupported mutation actions (`approve_pass`, `retry`, `publish`, `queue`)
+ * return `null` so no mislabeled button falls back to opening a thread.
+ * @param {CatchupAskBlock} block
+ * @param {{ canOpenThread: boolean; canOpenInbox: boolean; canOpenUrl: boolean }} caps
+ * @returns {"open_thread" | "open_inbox" | null}
+ */
+export function resolveAskBlockActionTarget(block, caps) {
+  if (!block || block.type !== "ask") return null;
+  if (block.actionKind === "decide" || block.actionKind === "open") {
+    if (caps.canOpenThread) return "open_thread";
+    if (caps.canOpenInbox) return "open_inbox";
+  }
+  return null;
+}
+
+/**
+ * Resolves the concrete handler for an `unstick` block: prefers a sanitized external
+ * URL when `canOpenUrl` is available, otherwise falls back to existing in-plugin
+ * thread or Mentions navigation.
+ * @param {CatchupUnstickBlock} block
+ * @param {{ canOpenThread: boolean; canOpenInbox: boolean; canOpenUrl: boolean }} caps
+ * @returns {"open_url" | "open_thread" | "open_inbox" | null}
+ */
+export function resolveUnstickBlockActionTarget(block, caps) {
+  if (!block || block.type !== "unstick") return null;
+  if (block.url && caps.canOpenUrl) return "open_url";
+  if (caps.canOpenThread) return "open_thread";
+  if (caps.canOpenInbox) return "open_inbox";
+  return null;
+}
+
+/**
+ * Computes which Row-5 navigation buttons are already rendered by sanitized `blocks`
+ * so the card never displays duplicate "Open thread" or "Open Mentions" buttons.
+ * @param {readonly CatchupBlock[]} blocks
+ * @param {{ canOpenThread: boolean; canOpenInbox: boolean; canOpenUrl: boolean }} caps
+ * @returns {{ handlesOpenThread: boolean; handlesOpenInbox: boolean }}
+ */
+export function resolveBlockActionOwnership(blocks, caps) {
+  let handlesOpenThread = false;
+  let handlesOpenInbox = false;
+  for (const block of blocks ?? []) {
+    if (!block || typeof block !== "object") continue;
+    const target =
+      block.type === "ask"
+        ? resolveAskBlockActionTarget(block, caps)
+        : block.type === "unstick"
+          ? resolveUnstickBlockActionTarget(block, caps)
+          : null;
+    if (target === "open_thread") handlesOpenThread = true;
+    else if (target === "open_inbox") handlesOpenInbox = true;
+  }
+  return { handlesOpenThread, handlesOpenInbox };
+}
+
 export function cleanReceiptText(raw, maxLen = MAX_RECEIPT_LEN) {
   if (typeof raw !== "string") return null;
-  const withoutControls = raw.replace(CONTROL_CHARS, " ").trim();
+  const withoutControls = scrubCatchupText(raw).trim();
   if (!withoutControls) return null;
 
   const withoutFences = withoutControls.replace(/```[\s\S]*?```/g, " [code] ");
@@ -303,7 +671,7 @@ function newestReplyOf(thread) {
  * expiring past the 24h cutoff never spuriously resurfaces a checked thread, while a distinct
  * reply arriving within the same creation second always changes `watermarkId`.
  */
-export function observeThreadWatermark(thread, mention = null, linked = null) {
+export function observeThreadWatermark(thread, mention = null, linked = null, blocks = null) {
   const reply = newestReplyOf(thread);
   const lastAtSecs = Number(thread?.lastAt) || 0;
   const replyAtSecs = reply ? reply.at : 0;
@@ -400,6 +768,10 @@ export function observeThreadWatermark(thread, mention = null, linked = null) {
   if (parts.length <= 1 && typeof thread?.root === "string" && thread.root) {
     parts.push(`root:${thread.root.toLowerCase()}`);
   }
+  const blockSeg = blockWatermarkSegment(blocks);
+  if (blockSeg) {
+    parts.push(`b:${blockSeg}`);
+  }
 
   // Keep thread identity and optional linked-run identity strictly bounded and independent so
   // large same-second agent rosters never truncate off `u:` and transient linked-read outages
@@ -410,10 +782,12 @@ export function observeThreadWatermark(thread, mention = null, linked = null) {
     : rawThread.length <= MAX_THREAD_WATERMARK_LEN
       ? rawThread
       : `t:${maxAtSecs}|h:${sha256Hex(rawThread).slice(0, 32)}`;
-  // Preserve lossless compatibility with Phase A persisted thread watermarks (97..160 chars) so
-  // upgrading to compact hashed thread tokens never resurfaces unchanged checked threads.
+  // Preserve lossless compatibility with Phase A persisted thread watermarks (97..160 chars)
+  // when no blocks are present so upgrading never resurfaces unchanged checked threads.
   const legacyThreadPart =
-    rawThread.length > MAX_THREAD_WATERMARK_LEN && rawThread.length <= MAX_WATERMARK_LEN
+    !blockSeg &&
+    rawThread.length > MAX_THREAD_WATERMARK_LEN &&
+    rawThread.length <= MAX_WATERMARK_LEN
       ? rawThread
       : null;
   const linkedToken = linked?.runId
@@ -556,7 +930,12 @@ function pickNewestReceipt(thread, agentInfo, mention, linked) {
 export function indexVerifiedLinkedBindings(linkedBindings, activity, nowSecs) {
   const result = new Map();
   if (!Array.isArray(linkedBindings) || linkedBindings.length === 0) return result;
-  if (!activity || activity.status !== "live" || !activity.viewer || !HEX64.test(activity.viewer)) {
+  if (
+    !activity ||
+    activity.status !== "live" ||
+    typeof activity.viewer !== "string" ||
+    !HEX64.test(activity.viewer)
+  ) {
     return result;
   }
   if (!activity.marker?.epoch || freshness(activity, nowSecs).stale) {
@@ -641,6 +1020,259 @@ export function resolveFeedHealth(activity, nowSecs) {
   return "live";
 }
 
+function cleanAuthorizedDisplayName(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || HEX64.test(trimmed)) return null;
+  return cleanShortString(trimmed, 48);
+}
+
+function resolveAuthorizedAuthorName(raw, thread, viewer, { allowDisplayName = false } = {}) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (HEX64.test(trimmed)) {
+    const norm = trimmed.toLowerCase();
+    if (viewer && norm === viewer) return "You";
+    if (thread?.starter?.pubkey?.toLowerCase() === norm) {
+      return cleanAuthorizedDisplayName(thread.starter.name);
+    }
+    for (const p of thread?.participants ?? []) {
+      if (p?.pubkey?.toLowerCase() === norm) {
+        return cleanAuthorizedDisplayName(p.name);
+      }
+    }
+    for (const a of thread?.agents ?? []) {
+      if (a?.pubkey?.toLowerCase() === norm) {
+        return cleanAuthorizedDisplayName(a.name);
+      }
+    }
+    return null;
+  }
+  return allowDisplayName ? cleanAuthorizedDisplayName(trimmed) : null;
+}
+
+/**
+ * Builds an event-matched inline `sourceOfTruth` excerpt strictly from a single
+ * viewer-authorized observed event (never pairing one event's excerpt with another
+ * event's author or timestamp, and never leaking raw 64-hex pubkeys).
+ */
+function buildThreadSourceOfTruth({ thread, channelLabel, liveMention, viewer, nowMs }) {
+  if (typeof viewer !== "string" || !HEX64.test(viewer)) return null;
+  const ownerMention = liveMention?.owner_mention;
+  if (ownerMention?.unread && typeof ownerMention.preview === "string" && ownerMention.preview.trim()) {
+    const atMs = (Number(ownerMention.event_time) || 0) * 1000;
+    return sanitizeCatchupSourceContext({
+      kind: "thread",
+      label: `${channelLabel} mention`,
+      author: resolveAuthorizedAuthorName(ownerMention.author, thread, viewer, {
+        allowDisplayName: false,
+      }),
+      timestamp: formatAgeMs(atMs, nowMs),
+      excerpt: ownerMention.preview,
+      url: null,
+    });
+  }
+
+  const reply = newestReplyOf(thread);
+  if (reply && typeof reply.preview === "string" && reply.preview.trim()) {
+    const author =
+      cleanAuthorizedDisplayName(reply.author?.name) ??
+      resolveAuthorizedAuthorName(reply.author?.pubkey, thread, viewer, {
+        allowDisplayName: false,
+      });
+    return sanitizeCatchupSourceContext({
+      kind: "thread",
+      label: `${channelLabel} reply`,
+      author,
+      timestamp: formatAgeMs((reply.at || 0) * 1000, nowMs),
+      excerpt: reply.preview,
+      url: null,
+    });
+  }
+
+  if (typeof thread?.lastPreview === "string" && thread.lastPreview.trim() && Number(thread.lastAt) > 0) {
+    const lastMs = Number(thread.lastAt) * 1000;
+    return sanitizeCatchupSourceContext({
+      kind: "thread",
+      label: `${channelLabel} thread`,
+      author: resolveAuthorizedAuthorName(thread.lastAuthor, thread, viewer, {
+        allowDisplayName: true,
+      }),
+      timestamp: formatAgeMs(lastMs, nowMs),
+      excerpt: thread.lastPreview,
+      url: null,
+    });
+  }
+
+  if (typeof thread?.rootPreview === "string" && thread.rootPreview.trim() && thread.starter) {
+    const author =
+      cleanAuthorizedDisplayName(thread.starter.name) ??
+      resolveAuthorizedAuthorName(thread.starter.pubkey, thread, viewer, {
+        allowDisplayName: false,
+      });
+    const startedMs = (Number(thread.startedAt) || 0) * 1000;
+    return sanitizeCatchupSourceContext({
+      kind: "thread",
+      label: `${channelLabel} thread`,
+      author,
+      timestamp: formatAgeMs(startedMs, nowMs),
+      excerpt: thread.rootPreview,
+      url: null,
+    });
+  }
+
+  return null;
+}
+
+/**
+ * Builds typed `show` / `ask` / `unstick` blocks for an authorized `needs_you` thread card
+ * strictly from current viewer-authorized thread/inbox fields and optional already-verified
+ * `VerifiedLinkedBinding` projections (zero new RPCs, zero external connectors/grants).
+ */
+function buildThreadNeedsYouBlocks({
+  thread,
+  channelLabel,
+  agentInfo,
+  liveMention,
+  linked,
+  linkedPrTag,
+  nowSecs,
+  paused,
+  viewer,
+  activityMs,
+}) {
+  if (typeof viewer !== "string" || !HEX64.test(viewer)) return null;
+  /** @type {CatchupBlock[]} */
+  const rawBlocks = [];
+  /** @type {CatchupShowRow[]} */
+  const showRows = [];
+
+  const leadNeedsYou = agentInfo.needsYou[0]?.agent ?? null;
+  const leadBlocked = agentInfo.blocked[0]?.agent ?? null;
+  const leadAgent = leadNeedsYou ?? leadBlocked;
+  if (leadAgent) {
+    const agentName = plainText(leadAgent.name || "", 48);
+    if (agentName) {
+      showRows.push({
+        label: "Agent",
+        value: agentName,
+        tone: leadBlocked ? "danger" : "warning",
+      });
+    }
+    const stateLabel = stateWords(leadAgent, nowSecs, paused);
+    if (stateLabel) {
+      showRows.push({
+        label: "State",
+        value: stateLabel,
+        tone: leadBlocked ? "danger" : "warning",
+      });
+    }
+  }
+  if (paused) {
+    const pausedByYou = Boolean(
+      viewer &&
+        typeof thread?.paused?.pubkey === "string" &&
+        thread.paused.pubkey.toLowerCase() === viewer,
+    );
+    const pauser = pausedByYou ? "you" : plainText(thread?.paused?.name || "owner", 24) || "owner";
+    showRows.push({ label: "Thread", value: `Paused by ${pauser}`, tone: "warning" });
+  }
+  if (linked) {
+    showRows.push({
+      label: "Run",
+      value: linkedPrTag ? `${linked.state} · ${linkedPrTag}` : linked.state,
+      tone: linked.state === "failed" ? "danger" : "warning",
+    });
+    if (linked.step) {
+      showRows.push({ label: "Step", value: linked.step });
+    }
+  }
+  if (showRows.length === 0 && liveMention?.owner_mention?.unread) {
+    showRows.push({ label: "Channel", value: channelLabel, tone: "warning" });
+  }
+
+  if (showRows.length > 0) {
+    rawBlocks.push({
+      id: "evidence",
+      revision: 1,
+      updatedAtMs: activityMs || null,
+      type: "show",
+      variant: "evidence",
+      title: null,
+      rows: showRows,
+    });
+  }
+
+  if (leadBlocked) {
+    const atMs = (Number(leadBlocked.at) || 0) * 1000 || activityMs || null;
+    rawBlocks.push({
+      id: "unstick-blocked",
+      revision: 1,
+      updatedAtMs: atMs,
+      type: "unstick",
+      kind: "decision",
+      prompt:
+        cleanReceiptText(leadBlocked.text, MAX_BLOCK_TEXT_LEN) ||
+        cleanReceiptText(leadBlocked.reason, MAX_BLOCK_TEXT_LEN) ||
+        "Agent is blocked and needs your decision in this thread.",
+      actionLabel: "Open thread",
+      url: null,
+    });
+  } else if (linked?.state === "failed") {
+    const atMs = parseIsoMs(linked.updatedAt) || activityMs || null;
+    rawBlocks.push({
+      id: "unstick-linked-fail",
+      revision: 1,
+      updatedAtMs: atMs,
+      type: "unstick",
+      kind: "decision",
+      prompt:
+        cleanReceiptText(linked.blocker, MAX_BLOCK_TEXT_LEN) ||
+        "Linked run failed; open the thread to review.",
+      actionLabel: "Open thread",
+      url: null,
+    });
+  } else if (paused) {
+    rawBlocks.push({
+      id: "unstick-paused",
+      revision: 1,
+      updatedAtMs: activityMs || null,
+      type: "unstick",
+      kind: "access",
+      prompt: "Thread agents are paused; open the thread to review or resume.",
+      actionLabel: "Open thread",
+      url: null,
+    });
+  } else {
+    const prompt =
+      cleanReceiptText(leadNeedsYou?.text, MAX_BLOCK_TEXT_LEN) ||
+      cleanReceiptText(linked?.blocker, MAX_BLOCK_TEXT_LEN) ||
+      (liveMention?.owner_mention?.unread
+        ? "You were mentioned in this thread; open to respond."
+        : "Your response is needed before work can continue.");
+    const atMs =
+      (Number(leadNeedsYou?.at) || 0) * 1000 ||
+      (Number(liveMention?.owner_mention?.event_time) || 0) * 1000 ||
+      parseIsoMs(linked?.updatedAt) ||
+      activityMs ||
+      null;
+    rawBlocks.push({
+      id: "ask-respond",
+      revision: 1,
+      updatedAtMs: atMs,
+      type: "ask",
+      prompt,
+      actionLabel: "Open thread",
+      actionKind: "decide",
+      tone: "primary",
+    });
+  }
+
+  const sanitized = sanitizeCatchupBlocks(rawBlocks);
+  return sanitized.length > 0 ? sanitized : null;
+}
+
 /**
  * Builds the unified 4-bucket Catch-up Board model for Ghost Kitchen from the single
  * authorized `activity` + `inbox` stream and optional server-verified `linkedBindings`.
@@ -668,7 +1300,14 @@ export function buildGhostKitchenCatchupBoard({
   const dayStartMs = localDayStartMs ?? startOfLocalDayMs(nowMs);
   const nowSecs = Math.floor(nowMs / 1000);
   const feedHealth = resolveFeedHealth(activity, nowSecs);
-  const viewer = activity?.viewer && HEX64.test(activity.viewer) ? activity.viewer.toLowerCase() : null;
+  const viewer =
+    typeof activity?.viewer === "string" && HEX64.test(activity.viewer)
+      ? activity.viewer.toLowerCase()
+      : null;
+  const hasVerifiedViewer = viewer !== null;
+  // Per `contracts.ts:92-96`, null/absent/malformed viewer routes nothing to the inbox
+  // and never infers viewer identity or write authority from `canPost`.
+  const inboxLive = hasVerifiedViewer && inbox?.status === "live" && !inbox?.error;
   const checkedMap = catchupState?.checked ?? {};
   const watermarkMap = catchupState?.watermarks ?? {};
 
@@ -688,13 +1327,36 @@ export function buildGhostKitchenCatchupBoard({
   const seenThreads = new Set();
   const activityRoutes = new Set();
   const authorizedChannelsById = new Map();
+  const channelPerms = new Map();
+  const conflictedChannels = new Set();
+
+  for (const ch of activity?.channels ?? []) {
+    if (typeof ch?.channel !== "string" || !UUID_RE.test(ch.channel)) continue;
+    const chId = ch.channel.toLowerCase();
+    const perm = typeof ch.canPost === "boolean" ? ch.canPost : null;
+    if (channelPerms.has(chId) && channelPerms.get(chId) !== perm) {
+      conflictedChannels.add(chId);
+    } else {
+      channelPerms.set(chId, perm);
+    }
+  }
 
   for (const ch of activity?.channels ?? []) {
     if (typeof ch?.channel !== "string" || !UUID_RE.test(ch.channel)) continue;
     const chId = ch.channel.toLowerCase();
     const channelLabel = ch.name ? `#${plainText(ch.name, 48)}` : "Shared channel";
-    if (feedHealth === "live" && !authorizedChannelsById.has(chId)) {
-      authorizedChannelsById.set(chId, { channel: ch.channel, label: channelLabel });
+    const chConflicted = conflictedChannels.has(chId);
+    const chWritable =
+      feedHealth === "live" && hasVerifiedViewer && !chConflicted && channelPerms.get(chId) === true;
+    const chGuest =
+      feedHealth === "live" && hasVerifiedViewer && !chConflicted && channelPerms.get(chId) === false;
+    if (feedHealth === "live" && hasVerifiedViewer && !authorizedChannelsById.has(chId)) {
+      authorizedChannelsById.set(chId, {
+        channel: ch.channel,
+        label: channelLabel,
+        writable: chWritable,
+        guest: chGuest,
+      });
     }
     const containerKey = `channel:${chId}`;
     const combinedThreads = [...(ch.threads ?? []), ...(ch.older ?? [])];
@@ -711,26 +1373,18 @@ export function buildGhostKitchenCatchupBoard({
       seenThreads.add(tKey);
 
       const mention = inboxByKey.get(tKey) ?? null;
-      const unreadOwnerMention = Boolean(mention?.owner_mention?.unread);
+      const liveMention = inboxLive ? mention : null;
+      const unreadOwnerMention = Boolean(liveMention?.owner_mention?.unread);
       const paused = Boolean(thread.paused);
       const agentInfo = classifyThreadAgents(thread.agents, viewer, nowSecs, paused);
       let actor = buildPersonaActor(agentInfo.primary);
-
-      const title =
-        cleanReceiptText(thread.rootPreview || mention?.preview || thread.lastPreview || "", 110) ||
-        "Channel thread";
 
       // Only attach strictly verified per-thread run bindings (never text-regex or host-wide runs).
       const linked = verifiedBindings.get(tKey) ?? null;
       const linkedPrUrl = linked ? sanitizeExternalUrl(linked.prUrl ?? null) : null;
       const linkedPrTag = prShortLabel(linkedPrUrl);
 
-      const {
-        activityMs: threadActivityMs,
-        displayActivityMs,
-        watermarkId,
-        legacyThreadPart,
-      } = observeThreadWatermark(thread, mention, linked);
+      const baseWm = observeThreadWatermark(thread, liveMention, linked);
 
       // Viewer-scoped check key isolates checked state per viewer, channel, and thread.
       const checkKey = viewer ? scopedThreadCheckKey(viewer, ch.channel, thread.root) : null;
@@ -746,11 +1400,78 @@ export function buildGhostKitchenCatchupBoard({
         agentInfo.blocked.length > 0 ||
         unreadOwnerMention ||
         linkedNeedsDecision;
+
+      // On missing/malformed viewer, guest, conflicted, or unhealthy channels — and on needs_you
+      // cards with unknown canPost — suppress preview-derived titles and receipts so unverified
+      // text never leaks onto the card. Non-needs_you cards with a verified viewer on live,
+      // non-conflicted, non-guest channels preserve Phase A/B parity when `canPost` is omitted.
+      const allowPreviewText = isNeedsYou
+        ? chWritable
+        : feedHealth === "live" && hasVerifiedViewer && !chConflicted && !chGuest;
+      const title = allowPreviewText
+        ? cleanReceiptText(thread.rootPreview || liveMention?.preview || thread.lastPreview || "", 110) ||
+          "Channel thread"
+        : `${channelLabel} thread`;
+
+      /** @type {CatchupSourceContext | null} */
+      let sourceOfTruth = null;
+      /** @type {readonly CatchupBlock[] | null} */
+      let blocks = null;
+      if (isNeedsYou) {
+        if (chWritable) {
+          sourceOfTruth = buildThreadSourceOfTruth({
+            thread,
+            channelLabel,
+            liveMention,
+            viewer,
+            nowMs,
+          });
+          blocks = buildThreadNeedsYouBlocks({
+            thread,
+            channelLabel,
+            agentInfo,
+            liveMention,
+            linked,
+            linkedPrTag,
+            nowSecs,
+            paused,
+            viewer,
+            activityMs: baseWm.activityMs,
+          });
+        } else if (chGuest) {
+          // Guest (read-only) channels suppress thread excerpts and ask actions; show only a
+          // static access unstick block so unauthorized content never leaks into the card.
+          const guestBlocks = sanitizeCatchupBlocks([
+            {
+              id: "unstick-access",
+              revision: 1,
+              updatedAtMs: baseWm.activityMs || null,
+              type: "unstick",
+              kind: "access",
+              prompt: "Read-only access in this channel; open the thread to view.",
+              actionLabel: "Open thread",
+              url: null,
+            },
+          ]);
+          blocks = guestBlocks.length > 0 ? guestBlocks : null;
+        }
+      }
+
+      const {
+        activityMs: threadActivityMs,
+        displayActivityMs,
+        watermarkId,
+        legacyThreadPart,
+      } = blocks && blocks.length > 0
+        ? observeThreadWatermark(thread, liveMention, linked, blocks)
+        : baseWm;
+      const hasBlocking = hasBlockingBlock(blocks);
       const isActive =
         !isNeedsYou &&
+        !hasBlocking &&
         (agentInfo.active.length > 0 || linked?.state === "running" || linked?.state === "pending");
 
-      if (!isNeedsYou && !isActive && displayActivityMs < dayStartMs && !mention?.unread) {
+      if (!isNeedsYou && !hasBlocking && !isActive && displayActivityMs < dayStartMs && !liveMention?.unread) {
         continue;
       }
 
@@ -783,6 +1504,7 @@ export function buildGhostKitchenCatchupBoard({
 
       const checked =
         !isNeedsYou &&
+        !hasBlocking &&
         !isActive &&
         !unreadOwnerMention &&
         checkedAtMs !== null &&
@@ -808,21 +1530,29 @@ export function buildGhostKitchenCatchupBoard({
         if (agentInfo.needsYou.length > 0) {
           const lead = agentInfo.needsYou[0].agent;
           statusLine = `${plainText(lead.name, 32)} · ${stateWords(lead, nowSecs, paused)}`;
-          receipt = cleanReceiptText(lead.text || mention?.owner_mention?.preview || thread.lastPreview);
-          receiptSource = lead.text ? "summary" : "excerpt";
+          receipt = chWritable
+            ? cleanReceiptText(lead.text || liveMention?.owner_mention?.preview || thread.lastPreview)
+            : null;
+          receiptSource = receipt ? (lead.text ? "summary" : "excerpt") : null;
         } else if (unreadOwnerMention) {
           statusLine = "Mentioned you";
-          receipt = cleanReceiptText(mention.owner_mention.preview || mention.preview || thread.lastPreview);
-          receiptSource = "excerpt";
+          receipt = chWritable
+            ? cleanReceiptText(liveMention?.owner_mention?.preview || liveMention?.preview || thread.lastPreview)
+            : null;
+          receiptSource = receipt ? "excerpt" : null;
         } else if (agentInfo.blocked.length > 0) {
           const lead = agentInfo.blocked[0].agent;
           statusLine = `${plainText(lead.name, 32)} · Blocked`;
-          receipt = cleanReceiptText(lead.text || lead.reason || thread.lastPreview);
-          receiptSource = lead.text ? "summary" : "status";
+          receipt = chWritable
+            ? cleanReceiptText(lead.text || lead.reason || thread.lastPreview)
+            : null;
+          receiptSource = receipt ? (lead.text ? "summary" : "status") : null;
         } else {
           statusLine = linked?.state === "failed" ? "Linked run failed" : "Linked run needs decision";
-          receipt = cleanReceiptText(linked?.blocker || linked?.step || thread.lastPreview);
-          receiptSource = "status";
+          receipt = chWritable
+            ? cleanReceiptText(linked?.blocker || linked?.step || thread.lastPreview)
+            : null;
+          receiptSource = receipt ? "status" : null;
         }
       } else if (isActive) {
         bucket = "in_progress";
@@ -832,17 +1562,24 @@ export function buildGhostKitchenCatchupBoard({
         const base = lead ? stateWords(lead, nowSecs, paused) : `Run · ${linked?.state ?? "running"}`;
         statusLine = linkedPrTag ? `${base} · ${linkedPrTag}` : base;
         const newestReply = newestReplyOf(thread);
-        receipt = cleanReceiptText(lead?.text || linked?.step || newestReply?.preview || thread.lastPreview);
-        receiptSource = lead?.text ? "summary" : linked?.step ? "status" : "excerpt";
+        receipt = allowPreviewText
+          ? cleanReceiptText(lead?.text || linked?.step || newestReply?.preview || thread.lastPreview)
+          : null;
+        receiptSource = receipt ? (lead?.text ? "summary" : linked?.step ? "status" : "excerpt") : null;
       } else if (checked) {
         bucket = "done_today";
         priority = 20;
         statusTone = "success";
         statusLine = linkedPrTag ? `Checked · ${linkedPrTag}` : "Checked";
-        const picked = pickNewestReceipt(thread, agentInfo, mention, linked);
-        receipt = picked.receipt;
-        receiptSource = picked.receiptSource;
-        if (picked.winningAgentEntry) actor = buildPersonaActor(picked.winningAgentEntry);
+        if (allowPreviewText) {
+          const picked = pickNewestReceipt(thread, agentInfo, liveMention, linked);
+          receipt = picked.receipt;
+          receiptSource = picked.receiptSource;
+          if (picked.winningAgentEntry) actor = buildPersonaActor(picked.winningAgentEntry);
+        } else {
+          receipt = null;
+          receiptSource = null;
+        }
       } else {
         bucket = "ready_to_check";
         priority = paused ? 9 : agentInfo.stopped.length > 0 ? 8 : 12;
@@ -857,14 +1594,19 @@ export function buildGhostKitchenCatchupBoard({
           ? `Paused by ${plainText(pausedByYou ? "you" : thread.paused?.name || "owner", 24)}`
           : agentInfo.stopped.length > 0
             ? "Finished · Unseen"
-            : mention?.unread
+            : liveMention?.unread
               ? "Unread reply"
               : "Updated today";
         statusLine = linkedPrTag ? `${baseStatus} · ${linkedPrTag}` : baseStatus;
-        const picked = pickNewestReceipt(thread, agentInfo, mention, linked);
-        receipt = picked.receipt;
-        receiptSource = picked.receiptSource;
-        if (picked.winningAgentEntry) actor = buildPersonaActor(picked.winningAgentEntry);
+        if (allowPreviewText) {
+          const picked = pickNewestReceipt(thread, agentInfo, liveMention, linked);
+          receipt = picked.receipt;
+          receiptSource = picked.receiptSource;
+          if (picked.winningAgentEntry) actor = buildPersonaActor(picked.winningAgentEntry);
+        } else {
+          receipt = null;
+          receiptSource = null;
+        }
       }
 
       cards.push({
@@ -885,16 +1627,18 @@ export function buildGhostKitchenCatchupBoard({
         watermarkId,
         ageText: formatAgeMs(displayActivityMs, nowMs),
         unseen: bucket === "needs_you" || bucket === "ready_to_check",
-        canCheck: bucket === "ready_to_check" && checkKey !== null,
+        canCheck: bucket === "ready_to_check" && checkKey !== null && !hasBlocking,
         checkedAtMs,
         channel: ch.channel,
         root: thread.root,
-        openable: true,
+        openable: hasVerifiedViewer,
         routeToInbox: false,
         prUrl: linkedPrUrl,
         artifactUrl: null,
         orderUpRunId: linked?.runId ?? null,
         orderUpState: linked?.state ?? null,
+        sourceOfTruth,
+        blocks,
       });
     }
   }
@@ -902,7 +1646,7 @@ export function buildGhostKitchenCatchupBoard({
   // Surface unmatched unread owner mentions whose thread fell past the activity window,
   // strictly scoped to channels present in the live authorized activity snapshot
   // (never resurrecting revoked channels from inbox data).
-  if (feedHealth === "live" && inbox?.status === "live") {
+  if (feedHealth === "live" && inboxLive) {
     for (const item of inbox?.items ?? []) {
       const rootId = item?.root_id ?? item?.root;
       if (!item?.owner_mention?.unread) continue;
@@ -910,18 +1654,72 @@ export function buildGhostKitchenCatchupBoard({
       if (typeof rootId !== "string" || !HEX64.test(rootId)) continue;
       const chInfo = authorizedChannelsById.get(item.channel.toLowerCase());
       if (!chInfo) continue;
-      if (isOrderUpWorkerText(item.preview)) continue;
+      if (isOrderUpWorkerText(item.preview) || isOrderUpWorkerText(item.owner_mention?.preview)) continue;
       const tKey = normalizedThreadKey(item.channel, rootId);
       if (activityRoutes.has(tKey) || seenThreads.has(tKey)) continue;
       seenThreads.add(tKey);
 
       const mentionAtSecs = Number(item.owner_mention?.event_time || item.latest_event_time || 0) || 0;
       const mentionMs = mentionAtSecs * 1000;
-      const title =
-        cleanReceiptText(item.preview || item.owner_mention?.preview || "", 110) ||
-        `${chInfo.label} mention`;
-      const receipt = cleanReceiptText(item.owner_mention?.preview || item.preview || "");
+      const title = chInfo.writable
+        ? cleanReceiptText(item.preview || item.owner_mention?.preview || "", 110) ||
+          `${chInfo.label} mention`
+        : `${chInfo.label} mention`;
+      const receipt = chInfo.writable
+        ? cleanReceiptText(item.owner_mention?.preview || item.preview || "")
+        : null;
       const checkKey = viewer ? scopedThreadCheckKey(viewer, chInfo.channel, rootId) : null;
+
+      /** @type {CatchupSourceContext | null} */
+      let mentionSource = null;
+      /** @type {readonly CatchupBlock[] | null} */
+      let mentionBlocks = null;
+      if (chInfo.writable) {
+        if (typeof item.owner_mention?.preview === "string" && item.owner_mention.preview.trim()) {
+          const ownerMentionMs = (Number(item.owner_mention.event_time) || 0) * 1000;
+          const author =
+            viewer &&
+            typeof item.owner_mention.author === "string" &&
+            item.owner_mention.author.toLowerCase() === viewer
+              ? "You"
+              : null;
+          mentionSource = sanitizeCatchupSourceContext({
+            kind: "thread",
+            label: `${chInfo.label} mention`,
+            author,
+            timestamp: formatAgeMs(ownerMentionMs, nowMs),
+            excerpt: item.owner_mention.preview,
+            url: null,
+          });
+        }
+        const rawMentionBlocks = sanitizeCatchupBlocks([
+          {
+            id: "ask-mention",
+            revision: 1,
+            updatedAtMs: mentionMs || null,
+            type: "ask",
+            prompt: "You were mentioned in this channel; open Mentions to review and reply.",
+            actionLabel: "Open Mentions",
+            actionKind: "open",
+            tone: "primary",
+          },
+        ]);
+        mentionBlocks = rawMentionBlocks.length > 0 ? rawMentionBlocks : null;
+      } else if (chInfo.guest) {
+        const guestBlocks = sanitizeCatchupBlocks([
+          {
+            id: "unstick-access",
+            revision: 1,
+            updatedAtMs: mentionMs || null,
+            type: "unstick",
+            kind: "access",
+            prompt: "Read-only access in this channel; open Mentions to view.",
+            actionLabel: "Open Mentions",
+            url: null,
+          },
+        ]);
+        mentionBlocks = guestBlocks.length > 0 ? guestBlocks : null;
+      }
 
       cards.push({
         key: checkKey ?? `mention:${tKey}`,
@@ -951,6 +1749,8 @@ export function buildGhostKitchenCatchupBoard({
         artifactUrl: null,
         orderUpRunId: null,
         orderUpState: null,
+        sourceOfTruth: mentionSource,
+        blocks: mentionBlocks,
       });
     }
   }

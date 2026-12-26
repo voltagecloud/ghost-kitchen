@@ -718,6 +718,21 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
       `desktop horizontal overflow: ${JSON.stringify(overflow)}`,
     );
 
+    // 1b. LAB-487: Maya's Needs-you card renders inline sourceOfTruth + typed Show/Ask blocks with a single Open thread button and no ✓ Checked control; non-blocking cards keep absent-block parity.
+    assert.equal(await page.getByTestId("gk-catchup-source-of-truth").count(), 1);
+    assert.equal(await page.getByTestId("gk-catchup-show-evidence").count(), 1);
+    assert.equal(await page.getByTestId("gk-catchup-ask-ask-respond").count(), 1);
+    assert.equal(
+      await page.getByRole("button", { name: "Open thread for Customer launch note approval" }).count(),
+      1,
+      "Ask block must not duplicate Row-5 Open thread button on desktop",
+    );
+    assert.equal(
+      await page.getByRole("button", { name: "Mark Customer launch note approval checked" }).count(),
+      0,
+      "blocking card must never render ✓ Checked",
+    );
+
     // 2. Verify 4 columns sit side-by-side in the first channel lane.
     const colRects = await page.evaluate(() => {
       const wanted = ["NEEDS YOU", "READY TO CHECK", "IN PROGRESS", "DONE TODAY"];
@@ -930,6 +945,34 @@ test("phone (390x844, touch): >=44px tap targets, zero overflow, persona groupin
 
     // 6. Touch Open thread on Needs you -> calls channels.thread.open + navigation.openAgent.
     await page.getByRole("tab", { name: /^Needs you,/ }).tap();
+    assert.equal(await page.getByTestId("gk-catchup-source-of-truth").count(), 1);
+    assert.equal(await page.getByTestId("gk-catchup-ask-ask-respond").count(), 1);
+    assert.equal(
+      await page.getByRole("button", { name: "Open thread for Customer launch note approval" }).count(),
+      1,
+      "Ask block must not duplicate Row-5 Open thread button on phone",
+    );
+    const needsYouOverflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    assert.ok(
+      needsYouOverflow.scrollWidth <= needsYouOverflow.clientWidth,
+      `phone horizontal overflow on Needs you blocks: ${JSON.stringify(needsYouOverflow)}`,
+    );
+    const needsYouSmallButtons = await page.evaluate(() => {
+      return [...document.querySelectorAll("main button")]
+        .map((btn) => {
+          const r = btn.getBoundingClientRect();
+          return {
+            label: btn.getAttribute("aria-label") || btn.textContent?.trim(),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+          };
+        })
+        .filter((b) => b.width < 44 || b.height < 44);
+    });
+    assert.deepEqual(needsYouSmallButtons, [], `phone Needs-you controls <44x44: ${JSON.stringify(needsYouSmallButtons)}`);
     await page.getByRole("button", { name: "Open thread for Customer launch note approval" }).tap();
     await page.waitForFunction(() => (window.__openedAgents?.length ?? 0) >= 1);
     assert.deepEqual(session.threadOpens, [{ channel: CH_COMMS, root: ROOT_MAYA_NEEDS }]);

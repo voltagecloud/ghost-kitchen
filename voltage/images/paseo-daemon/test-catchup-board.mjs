@@ -4,14 +4,26 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  MAX_BLOCKS_PER_CARD,
+  MAX_SHOW_ROWS_PER_BLOCK,
+  MAX_SOURCE_EXCERPT_LEN,
+  MAX_WATERMARK_SEGMENT_LEN,
+  blockWatermarkSegment,
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
   cleanReceiptText,
   groupCatchupCards,
+  hasBlockingBlock,
   indexVerifiedLinkedBindings,
   observeThreadWatermark,
+  resolveAskBlockActionTarget,
+  resolveBlockActionOwnership,
+  resolveUnstickBlockActionTarget,
+  sanitizeCatchupBlocks,
+  sanitizeCatchupSourceContext,
   sanitizeExternalUrl,
   scopedThreadCheckKey,
+  scrubCatchupText,
 } from "./channels/shared/catchup-board.mjs";
 import { summarize } from "./channels/server/activity.mjs";
 import {
@@ -1137,5 +1149,842 @@ test("summarize() lastAtRevision resurfaces a 4th same-second reply below max ID
     assert.equal(board4.cards[0]?.bucket, "ready_to_check");
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAB-487 sanitizers: scrub secrets/host paths/64-hex pubkeys, cap blocks/rows, enforce max 1 ask, and compute pure action ownership", () => {
+  // Secret, base64 Bearer, CLI-flag/quoted/unterminated/JSON credentials, assignment-prefixed host paths, bidi/control, and long hex redaction.
+  const scrubbed = scrubCatchupText(
+    'Bearer abcdef123456== ghp_1234567890abcdef --token=cliFlagSecret token=supersecret password="quotedSecret" {"api_key": "jsonSecret"} cwd=/home/alice/project /Users/alice/.ssh/id_ed25519 C:\\Users\\bob\\tok \u202e ' +
+      hex(0x99),
+  );
+  assert.doesNotMatch(
+    scrubbed,
+    /abcdef123456|ghp_1234|cliFlagSecret|supersecret|quotedSecret|jsonSecret|\/home\/alice|\/Users\/alice|C:\\Users|\u202e/,
+  );
+  assert.doesNotMatch(scrubbed, new RegExp(hex(0x99)));
+  assert.match(scrubbed, /Bearer \[redacted\]/);
+  assert.match(scrubbed, /--token=\[redacted\]/);
+  assert.match(scrubbed, /cwd=\[path\]/);
+  assert.match(scrubbed, /\[path\]/);
+  const truncatedQuoteScrub = scrubCatchupText('Error: password="truncatedSecretValue…');
+  assert.doesNotMatch(truncatedQuoteScrub, /truncatedSecretValue/);
+  assert.match(truncatedQuoteScrub, /password=\[redacted\]/);
+  const multilineQuoteScrub = scrubCatchupText('Error: password="multilineSecret\nNext safe line');
+  assert.doesNotMatch(multilineQuoteScrub, /multilineSecret/);
+  assert.match(multilineQuoteScrub, /password=\[redacted\]\nNext safe line/);
+
+  // Source context rejects raw 64-hex pubkeys in author, unsafe/loopback URLs, and invalid kinds; scrubs author + excerpt.
+  const longExcerpt = `${"word ".repeat(80)}sk-ant-1234567890abcdefgh cwd=/tmp/leak.txt {"secret": "leak99"}`;
+  const src = sanitizeCatchupSourceContext({
+    kind: "thread",
+    label: "#ops reply",
+    author: hex(0x42),
+    timestamp: "3m ago",
+    excerpt: longExcerpt,
+    url: "javascript:alert(1)",
+  });
+  assert.ok(src);
+  assert.equal(src.author, null, "raw 64-hex pubkey in author must be omitted");
+  assert.equal(src.url, null, "non-http URL must be dropped");
+  assert.ok(src.excerpt.length <= MAX_SOURCE_EXCERPT_LEN);
+  assert.doesNotMatch(src.excerpt, /sk-ant-|\/tmp\/leak|leak99/);
+  const scrubbedAuthorSrc = sanitizeCatchupSourceContext({
+    kind: "thread",
+    label: "#ops",
+    author: 'Alice password="bad" cwd=/home/alice/x',
+    excerpt: "ok",
+    url: "http://127.0.0.1:8741/internal",
+  });
+  assert.doesNotMatch(scrubbedAuthorSrc?.author ?? "", /bad|\/home\/alice/);
+  assert.equal(scrubbedAuthorSrc?.url, null, "loopback source URL must be rejected");
+  assert.equal(
+    sanitizeCatchupSourceContext({
+      kind: "thread",
+      label: "#ops",
+      excerpt: "ok",
+      url: "http://localhost:3000/test",
+    })?.url,
+    null,
+    "localhost source URL must be rejected",
+  );
+  assert.equal(
+    sanitizeCatchupBlocks([
+      {
+        id: "u-loop",
+        revision: 1,
+        type: "unstick",
+        kind: "access",
+        prompt: 'Unlock cwd=/var/run/sock {"token":"secretval"}',
+        actionLabel: "Open",
+        url: "http://[::1]:8080/auth",
+      },
+    ])[0]?.url,
+    null,
+    "loopback unstick URL must be rejected",
+  );
+  assert.doesNotMatch(
+    sanitizeCatchupBlocks([
+      {
+        id: "u-loop",
+        revision: 1,
+        type: "unstick",
+        kind: "access",
+        prompt: 'Unlock cwd=/var/run/sock {"token":"secretval"}',
+        actionLabel: "Open",
+        url: null,
+      },
+    ])[0]?.prompt ?? "",
+    /\/var\/run|secretval/,
+  );
+  assert.equal(sanitizeCatchupSourceContext({ kind: "bogus", label: "x", excerpt: "y" }), null);
+  assert.equal(
+    sanitizeCatchupSourceContext({
+      kind: "thread",
+      label: "#ops",
+      excerpt: "ok",
+      url: "https://user:pass@example.com/a",
+    })?.url,
+    null,
+  );
+
+  // Blocks cap at MAX_BLOCKS_PER_CARD (4), max 1 ask, MAX_SHOW_ROWS_PER_BLOCK (4), dedup id, normalize revision >= 1.
+  const blocks = sanitizeCatchupBlocks([
+    {
+      id: "evidence",
+      revision: 0,
+      type: "show",
+      variant: "evidence",
+      title: "Checks /var/log/secret",
+      rows: [
+        { label: "R1", value: "token=abc123", tone: "warning" },
+        { label: "R2", value: "v2" },
+        { label: "R3", value: "v3" },
+        { label: "R4", value: "v4" },
+        { label: "R5-dropped", value: "v5" },
+      ],
+    },
+    { id: "evidence", revision: 9, type: "show", variant: "note", rows: [{ label: "Dup", value: "x" }] },
+    { id: "ask-1", revision: 2, type: "ask", prompt: "First ask", actionLabel: "Open thread", actionKind: "decide" },
+    { id: "ask-2", revision: 1, type: "ask", prompt: "Second ask dropped", actionLabel: "Open thread", actionKind: "open" },
+    { id: "unstick-1", revision: 1, type: "unstick", kind: "access", prompt: "Needs access", actionLabel: "Open thread", url: "https://example.com/help" },
+    { id: "unstick-2", revision: 1, type: "unstick", kind: "decision", prompt: "Third block", actionLabel: "Open thread", url: null },
+    { id: "show-5-dropped", revision: 1, type: "show", variant: "note", rows: [{ label: "Overflow", value: "x" }] },
+  ]);
+  assert.equal(blocks.length, MAX_BLOCKS_PER_CARD);
+  assert.deepEqual(blocks.map((b) => b.id), ["evidence", "ask-1", "unstick-1", "unstick-2"]);
+  assert.equal(blocks[0].revision, 1, "revision < 1 clamps to 1");
+  assert.equal(blocks[0].rows.length, MAX_SHOW_ROWS_PER_BLOCK);
+  assert.doesNotMatch(blocks[0].title ?? "", /\/var\/log/);
+  assert.doesNotMatch(blocks[0].rows[0].value, /abc123/);
+  assert.equal(blocks.filter((b) => b.type === "ask").length, 1, "strictly at most one ask block");
+  assert.equal(hasBlockingBlock(blocks), true);
+  assert.equal(hasBlockingBlock([blocks[0]]), false);
+
+  // Action target resolution: unsupported mutation kinds return null; ownership matches rendered actions.
+  const capsThread = { canOpenThread: true, canOpenInbox: false, canOpenUrl: true };
+  for (const unsupported of ["approve_pass", "retry", "publish", "queue"]) {
+    assert.equal(
+      resolveAskBlockActionTarget({ id: "a", revision: 1, type: "ask", prompt: "p", actionLabel: "Act", actionKind: unsupported }, capsThread),
+      null,
+      `ask actionKind=${unsupported} must not fall back to open_thread`,
+    );
+  }
+  assert.equal(resolveAskBlockActionTarget(blocks[1], capsThread), "open_thread");
+  assert.equal(resolveAskBlockActionTarget(blocks[1], { canOpenThread: false, canOpenInbox: true, canOpenUrl: true }), "open_inbox");
+  assert.equal(resolveUnstickBlockActionTarget(blocks[2], capsThread), "open_url");
+  assert.equal(resolveUnstickBlockActionTarget(blocks[2], { canOpenThread: true, canOpenInbox: false, canOpenUrl: false }), "open_thread");
+  assert.deepEqual(resolveBlockActionOwnership([blocks[2]], capsThread), {
+    handlesOpenThread: false,
+    handlesOpenInbox: false,
+  });
+  assert.deepEqual(resolveBlockActionOwnership([blocks[1], blocks[2]], capsThread), {
+    handlesOpenThread: true,
+    handlesOpenInbox: false,
+  });
+});
+
+test("LAB-487 event-matched sourceOfTruth, authorization/revocation suppression, absent-block parity, and two-component watermark contract", () => {
+  const mayaKey = hex(0x501);
+  const unknownKey = hex(0x502);
+  const rootMention = hex(0x601);
+  const rootReply = hex(0x602);
+  const rootRootOnly = hex(0x603);
+  const rootReady = hex(0x604);
+  const rootGuest = hex(0x605);
+  const rootUnknownPerm = hex(0x606);
+  const rootConflicted = hex(0x607);
+  const rootBlocked = hex(0x608);
+  const rootPaused = hex(0x609);
+  const rootUnmatched = hex(0x60a);
+  const unknownPermChannel = "44444444-4444-4444-8444-444444444444";
+  const conflictChannel = "55555555-5555-4555-8555-555555555555";
+
+  const makeActivity = ({ status = "live", refreshedAt = NOW } = {}) => ({
+    status,
+    marker: { epoch, sequence: 10 },
+    refreshedAt,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You", "Maya"],
+        threads: [
+          // 1. Unread owner_mention with unknown author pubkey -> ties excerpt/author/time to mention, author=null (no 64-hex leak).
+          {
+            root: rootMention,
+            messages: 3,
+            people: ["You", "Maya"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 30,
+            lastAuthor: "Maya",
+            lastPreview: "Later reply from Maya",
+            rootPreview: "Vendor rollout plan",
+            recentReplies: [
+              { id: hex(0x701), at: NOW_SECS - 30, author: { pubkey: mayaKey, name: "Maya" }, preview: "Later reply from Maya" },
+            ],
+            agents: [],
+          },
+          // 2. No unread mention -> uses newest recentReplies event (author + timestamp tied to reply, NOT starter/lastAt).
+          {
+            root: rootReply,
+            messages: 2,
+            people: ["You", "Maya"],
+            starter: { pubkey: viewer, name: "You" },
+            startedAt: NOW_SECS - 7200,
+            participants: [{ pubkey: viewer, name: "You" }, { pubkey: mayaKey, name: "Maya" }],
+            openable: true,
+            lastAt: NOW_SECS - 120,
+            lastAuthor: "Maya",
+            lastPreview: "Fallback last preview",
+            rootPreview: "Budget approval",
+            recentReplies: [
+              { id: hex(0x702), at: NOW_SECS - 180, author: { pubkey: mayaKey, name: "Maya" }, preview: "Approve Option B? Bearer secretToken12345" },
+            ],
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 180, text: "Need decision on Option B" },
+            ],
+          },
+          // 3. No recentReplies and empty lastPreview -> falls back to rootPreview + starter + startedAt (never substitutes lastAt).
+          {
+            root: rootRootOnly,
+            messages: 1,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            startedAt: NOW_SECS - 3600,
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 60,
+            lastAuthor: "You",
+            lastPreview: "",
+            rootPreview: "Root question needing approval",
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 60, text: "https://only-a-link.example/" },
+            ],
+          },
+          // 4. Non-needs_you (ready_to_check) -> absent-block parity (`sourceOfTruth: null`, `blocks: null`).
+          {
+            root: rootReady,
+            messages: 2,
+            people: ["You", "Maya"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 300,
+            lastAuthor: "Maya",
+            lastPreview: "Draft completed",
+            rootPreview: "Quarterly memo",
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "stopped", reason: "", source: "summary", at: NOW_SECS - 300, text: "Draft completed" },
+            ],
+          },
+          // 5. Blocked agent -> emits `show` + `unstick` (`kind: "decision"`).
+          {
+            root: rootBlocked,
+            messages: 2,
+            people: ["You", "Maya"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 90,
+            lastAuthor: "Maya",
+            lastPreview: "Blocked waiting for sign-off",
+            rootPreview: "Release checklist",
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "blocked", reason: "Missing policy decision", source: "summary", at: NOW_SECS - 90, text: "Cannot proceed without approval" },
+            ],
+          },
+          // 6. Paused needs-you thread -> emits `unstick` (`kind: "access"`).
+          {
+            root: rootPaused,
+            messages: 2,
+            people: ["You", "Maya"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            paused: { pubkey: viewer, name: "You" },
+            lastAt: NOW_SECS - 150,
+            lastAuthor: "Maya",
+            lastPreview: "Paused awaiting confirmation",
+            rootPreview: "Paused vendor call",
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 150, text: "Waiting on confirmation" },
+            ],
+          },
+        ],
+      },
+      // Guest channel (`canPost: false`) -> suppresses sourceOfTruth, emits static access unstick only (no excerpt/ask).
+      {
+        directory: "guest",
+        path: "/workspaces/guest",
+        channel: guestChannel,
+        name: "guest-room",
+        canPost: false,
+        people: ["You", "Maya"],
+        threads: [
+          {
+            root: rootGuest,
+            messages: 2,
+            people: ["You", "Maya"],
+            starter: { pubkey: mayaKey, name: "Maya" },
+            participants: [{ pubkey: mayaKey, name: "Maya" }],
+            openable: true,
+            lastAt: NOW_SECS - 120,
+            lastAuthor: "Maya",
+            lastPreview: "Confidential guest excerpt must not show",
+            rootPreview: "Guest update",
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 120, text: "Secret prompt" },
+            ],
+          },
+        ],
+      },
+      // Unknown `canPost: undefined` -> suppresses both sourceOfTruth and blocks.
+      {
+        directory: "unknown-perm",
+        path: "/workspaces/unknown-perm",
+        channel: unknownPermChannel,
+        name: "unknown-perm",
+        people: ["You"],
+        threads: [
+          {
+            root: rootUnknownPerm,
+            messages: 1,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 100,
+            lastAuthor: "You",
+            lastPreview: "Unverified channel excerpt",
+            rootPreview: "Unverified channel thread",
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 100, text: "Wait" },
+            ],
+          },
+        ],
+      },
+      // Conflicted `canPost` across duplicate channel entries -> suppresses both sourceOfTruth and blocks.
+      {
+        directory: "conflict-a",
+        path: "/workspaces/conflict-a",
+        channel: conflictChannel,
+        name: "conflict",
+        canPost: true,
+        people: ["You"],
+        threads: [
+          {
+            root: rootConflicted,
+            messages: 1,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 80,
+            lastAuthor: "You",
+            lastPreview: "Conflicted excerpt",
+            rootPreview: "Conflicted thread",
+            agents: [
+              { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 80, text: "Wait" },
+            ],
+          },
+        ],
+      },
+      {
+        directory: "conflict-b",
+        path: "/workspaces/conflict-b",
+        channel: conflictChannel,
+        name: "conflict",
+        canPost: false,
+        people: ["You"],
+        threads: [],
+      },
+    ],
+  });
+
+  const liveInbox = {
+    status: "live",
+    error: null,
+    supported: true,
+    items: [
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: rootMention,
+        latest_event_id: hex(0x801),
+        latest_event_time: NOW_SECS - 30,
+        mentioning_author: unknownKey,
+        mentioned_key: viewer,
+        preview: "Earlier mention preview",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x802),
+          event_time: NOW_SECS - 600,
+          author: unknownKey,
+          preview: "@You please confirm vendor terms with token=topsecret",
+          unread: true,
+        },
+      },
+      // Unmatched older mention on writable channel -> emits event-matched sourceOfTruth + ask-mention (`Open Mentions`).
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: rootUnmatched,
+        latest_event_id: hex(0x803),
+        latest_event_time: NOW_SECS - 240,
+        mentioning_author: unknownKey,
+        mentioned_key: viewer,
+        preview: "Older thread mention",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x804),
+          event_time: NOW_SECS - 240,
+          author: unknownKey,
+          preview: "@You review older budget thread",
+          unread: true,
+        },
+      },
+      // Unmatched mention carrying Order Up worker marker ONLY in `owner_mention.preview` -> must be excluded!
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: hex(0x60b),
+        latest_event_id: hex(0x805),
+        latest_event_time: NOW_SECS - 200,
+        mentioning_author: unknownKey,
+        mentioned_key: viewer,
+        preview: "Innocent summary preview",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x806),
+          event_time: NOW_SECS - 200,
+          author: unknownKey,
+          preview: "[order-up-worker run=xyz] Internal worker ping",
+          unread: true,
+        },
+      },
+      // Unmatched mention on guest channel -> suppresses title/receipt/sourceOfTruth, emits static access unstick only.
+      {
+        type: "thread",
+        channel: guestChannel,
+        root_id: hex(0x60c),
+        latest_event_id: hex(0x807),
+        latest_event_time: NOW_SECS - 190,
+        mentioning_author: unknownKey,
+        mentioned_key: viewer,
+        preview: "Confidential guest mention title",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x808),
+          event_time: NOW_SECS - 190,
+          author: unknownKey,
+          preview: "Confidential guest mention body",
+          unread: true,
+        },
+      },
+    ],
+  };
+
+  const liveBoard = buildGhostKitchenCatchupBoard({
+    activity: makeActivity(),
+    inbox: liveInbox,
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+
+  // 1. Mention event matched: excerpt, timestamp (10m ago, NOT 1m ago reply), author=null (unknown pubkey never leaked).
+  const mentionCard = liveBoard.cards.find((c) => c.root === rootMention);
+  assert.equal(mentionCard?.sourceOfTruth?.label, "#ops mention");
+  assert.equal(mentionCard?.sourceOfTruth?.author, null);
+  assert.equal(mentionCard?.sourceOfTruth?.timestamp, "10m ago");
+  assert.match(mentionCard?.sourceOfTruth?.excerpt ?? "", /please confirm vendor terms/);
+  assert.doesNotMatch(mentionCard?.sourceOfTruth?.excerpt ?? "", /topsecret/);
+  assert.equal(mentionCard?.blocks?.some((b) => b.type === "ask"), true);
+  assert.equal(mentionCard?.canCheck, false);
+
+  // 2. Reply event matched: author Maya, timestamp 3m ago, secret scrubbed.
+  const replyCard = liveBoard.cards.find((c) => c.root === rootReply);
+  assert.equal(replyCard?.sourceOfTruth?.label, "#ops reply");
+  assert.equal(replyCard?.sourceOfTruth?.author, "Maya");
+  assert.equal(replyCard?.sourceOfTruth?.timestamp, "3m ago");
+  assert.match(replyCard?.sourceOfTruth?.excerpt ?? "", /Bearer \[redacted\]/);
+  assert.doesNotMatch(replyCard?.sourceOfTruth?.excerpt ?? "", /secretToken12345/);
+
+  // 3. Root fallback uses starter + startedAt (1h ago, NOT lastAt 1m ago) and URL-only agent text falls back to non-empty Ask prompt.
+  const rootOnlyCard = liveBoard.cards.find((c) => c.root === rootRootOnly);
+  assert.equal(rootOnlyCard?.sourceOfTruth?.author, "You");
+  assert.equal(rootOnlyCard?.sourceOfTruth?.timestamp, "1h ago");
+  assert.equal(rootOnlyCard?.sourceOfTruth?.excerpt, "Root question needing approval");
+  assert.equal(rootOnlyCard?.blocks?.find((b) => b.type === "ask")?.prompt, "Your response is needed before work can continue.");
+
+  // 4. Absent-block parity on non-needs_you cards: sourceOfTruth=null, blocks=null, byte-identical watermark.
+  const readyCard = liveBoard.cards.find((c) => c.root === rootReady);
+  assert.equal(readyCard?.bucket, "ready_to_check");
+  assert.equal(readyCard?.sourceOfTruth, null);
+  assert.equal(readyCard?.blocks, null);
+  assert.equal(readyCard?.canCheck, true);
+  const readyThread = makeActivity().channels[0].threads[3];
+  const baseReadyWm = observeThreadWatermark(readyThread, null, null);
+  const withEmptyBlocksWm = observeThreadWatermark(readyThread, null, null, []);
+  assert.equal(readyCard?.watermarkId, baseReadyWm.watermarkId);
+  assert.deepEqual(withEmptyBlocksWm, baseReadyWm);
+
+  // 5. Blocked & paused threads emit typed `unstick` blocks.
+  const blockedCard = liveBoard.cards.find((c) => c.root === rootBlocked);
+  assert.equal(blockedCard?.blocks?.find((b) => b.type === "unstick")?.kind, "decision");
+  const pausedCard = liveBoard.cards.find((c) => c.root === rootPaused);
+  assert.equal(pausedCard?.blocks?.find((b) => b.type === "unstick")?.kind, "access");
+
+  // 6. Guest channel suppresses sourceOfTruth, receipt, and preview-derived title; static access unstick only.
+  const guestCard = liveBoard.cards.find((c) => c.root === rootGuest);
+  assert.equal(guestCard?.title, "#guest-room thread");
+  assert.equal(guestCard?.receipt, null);
+  assert.equal(guestCard?.sourceOfTruth, null);
+  assert.equal(guestCard?.blocks?.length, 1);
+  assert.equal(guestCard?.blocks?.[0]?.type, "unstick");
+  assert.equal(guestCard?.blocks?.[0]?.kind, "access");
+  assert.doesNotMatch(JSON.stringify(guestCard), /Confidential|Secret prompt|Guest update/);
+
+  // 7. Unknown/conflicted canPost suppress title previews, receipt, sourceOfTruth, and blocks.
+  const unknownPermCard = liveBoard.cards.find((c) => c.root === rootUnknownPerm);
+  const conflictedCard = liveBoard.cards.find((c) => c.root === rootConflicted);
+  assert.equal(unknownPermCard?.title, "#unknown-perm thread");
+  assert.equal(unknownPermCard?.receipt, null);
+  assert.equal(unknownPermCard?.sourceOfTruth, null);
+  assert.equal(unknownPermCard?.blocks, null);
+  assert.equal(conflictedCard?.title, "#conflict thread");
+  assert.equal(conflictedCard?.receipt, null);
+  assert.equal(conflictedCard?.sourceOfTruth, null);
+  assert.equal(conflictedCard?.blocks, null);
+  assert.doesNotMatch(JSON.stringify(unknownPermCard), /Unverified channel/);
+  assert.doesNotMatch(JSON.stringify(conflictedCard), /Conflicted excerpt|Conflicted thread/);
+
+  // 8. Unmatched writable mention card emits sourceOfTruth + ask-mention; worker owner_mention excluded; guest unmatched mention hides previews.
+  const unmatchedCard = liveBoard.cards.find((c) => c.root === rootUnmatched);
+  assert.equal(unmatchedCard?.routeToInbox, true);
+  assert.equal(unmatchedCard?.sourceOfTruth?.excerpt, "@You review older budget thread");
+  assert.equal(unmatchedCard?.sourceOfTruth?.author, null);
+  assert.equal(unmatchedCard?.blocks?.[0]?.type, "ask");
+  assert.equal(unmatchedCard?.blocks?.[0]?.actionLabel, "Open Mentions");
+  assert.equal(liveBoard.cards.find((c) => c.root === hex(0x60b)), undefined, "worker marker in owner_mention.preview must be excluded");
+  const guestMentionCard = liveBoard.cards.find((c) => c.root === hex(0x60c));
+  assert.equal(guestMentionCard?.title, "#guest-room mention");
+  assert.equal(guestMentionCard?.receipt, null);
+  assert.equal(guestMentionCard?.sourceOfTruth, null);
+  assert.equal(guestMentionCard?.blocks?.[0]?.type, "unstick");
+  assert.doesNotMatch(JSON.stringify(guestMentionCard), /Confidential guest mention/);
+
+  // 9. Stale activity or stale/errored inbox suppresses unauthorized excerpts/blocks/receipts/titles cleanly.
+  const staleBoard = buildGhostKitchenCatchupBoard({
+    activity: makeActivity({ status: "stale" }),
+    inbox: liveInbox,
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  for (const card of staleBoard.cards) {
+    assert.equal(card.sourceOfTruth, null, `stale feed must omit sourceOfTruth on ${card.root}`);
+    assert.equal(card.blocks, null, `stale feed must omit blocks on ${card.root}`);
+    assert.equal(card.receipt, null, `stale feed must omit receipt on ${card.root}`);
+  }
+  const staleInboxBoard = buildGhostKitchenCatchupBoard({
+    activity: makeActivity(),
+    inbox: { ...liveInbox, status: "stale", error: "relay disconnected" },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  // Mention-only thread must NOT enter needs_you or generate ask-respond when inbox is stale!
+  const staleMentionCard = staleInboxBoard.cards.find((c) => c.root === rootMention);
+  assert.equal(staleMentionCard?.bucket, "ready_to_check", "stale inbox mention must not promote thread to needs_you");
+  assert.equal(staleMentionCard?.sourceOfTruth, null);
+  assert.equal(staleMentionCard?.blocks, null);
+  // Independently live activity decision (`rootReply`) still stays needs_you with live blocks.
+  const liveDecisionUnderStaleInbox = staleInboxBoard.cards.find((c) => c.root === rootReply);
+  assert.equal(liveDecisionUnderStaleInbox?.bucket, "needs_you");
+  assert.equal(liveDecisionUnderStaleInbox?.sourceOfTruth?.label, "#ops reply");
+  assert.equal(staleInboxBoard.cards.find((c) => c.root === rootUnmatched), undefined, "stale inbox must not synthesize unmatched mention cards");
+
+  // 10. Two-component watermark contract with block revisions + linked suffix + compaction <= 131 chars.
+  const crowdedThread = {
+    ...readyThread,
+    lastAt: NOW_SECS - 45,
+    lastAtRevision: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+    agents: Array.from({ length: 8 }, (_, idx) => ({
+      pubkey: hex(0x900 + idx),
+      name: `Agent${idx}`,
+      owner: { pubkey: viewer, name: "You" },
+      state: "stopped",
+      reason: "",
+      source: "summary",
+      at: NOW_SECS - 45,
+      text: `Done ${idx}`,
+    })),
+  };
+  const linked = {
+    viewer,
+    epoch,
+    channel: opsChannel,
+    root: rootReady,
+    runId: runA,
+    state: "waiting",
+    updatedAt: new Date((NOW_SECS - 10) * 1000).toISOString(),
+  };
+  const rev1Blocks = sanitizeCatchupBlocks([
+    { id: "evidence", revision: 1, type: "show", variant: "evidence", rows: [{ label: "A", value: "1" }] },
+    { id: "ask-respond", revision: 1, type: "ask", prompt: "Decide", actionLabel: "Open thread", actionKind: "decide" },
+  ]);
+  const rev2Blocks = sanitizeCatchupBlocks([
+    { id: "evidence", revision: 1, type: "show", variant: "evidence", rows: [{ label: "A", value: "1" }] },
+    { id: "ask-respond", revision: 2, type: "ask", prompt: "Decide v2", actionLabel: "Open thread", actionKind: "decide" },
+  ]);
+  assert.ok((blockWatermarkSegment(rev1Blocks) ?? "").length <= MAX_WATERMARK_SEGMENT_LEN);
+  const wm1 = observeThreadWatermark(crowdedThread, null, linked, rev1Blocks);
+  const wm2 = observeThreadWatermark(crowdedThread, null, linked, rev2Blocks);
+  assert.equal(wm1.activityMs, (NOW_SECS - 45) * 1000, "activityMs stays daemon-observable");
+  assert.ok(wm1.watermarkId.length <= 131 && wm2.watermarkId.length <= 131, `expected <= 131 chars, got ${wm1.watermarkId.length}`);
+  assert.match(wm1.watermarkId, /\|u:[0-9a-f]{16}:\d+$/, "linked suffix preserved after compaction");
+  assert.match(wm2.watermarkId, /\|u:[0-9a-f]{16}:\d+$/, "linked suffix preserved after compaction");
+  assert.notEqual(wm1.watermarkId, wm2.watermarkId, "same-second block revision bump changes watermarkId");
+  assert.equal(wm1.watermarkId.split("|u:")[1], wm2.watermarkId.split("|u:")[1], "linked component stays independent");
+});
+
+test("LAB-487 missing/malformed viewer fail-closed: suppresses matched/unmatched mentions, previews, receipts, source, prompts, and actions even when canPost:true", () => {
+  const mayaKey = hex(0x511);
+  const rootMatched = hex(0x611);
+  const rootUnmatched = hex(0x612);
+  const rootLegacyReady = hex(0x613);
+
+  const buildActivityWithViewer = (
+    viewerValue,
+    { includeViewerProp = true, includeCanPost = true, canPost = true } = {},
+  ) => {
+    const channelObj = {
+      directory: "ops",
+      path: "/workspaces/ops",
+      channel: opsChannel,
+      name: "ops",
+      people: ["You", "Maya"],
+      threads: [
+        {
+          root: rootMatched,
+          messages: 2,
+          people: ["You", "Maya"],
+          starter: { pubkey: mayaKey, name: "Maya" },
+          participants: [{ pubkey: mayaKey, name: "Maya" }],
+          openable: true,
+          lastAt: NOW_SECS - 45,
+          lastAuthor: "Maya",
+          lastPreview: "Sensitive matched thread preview",
+          rootPreview: "Sensitive matched thread title",
+          recentReplies: [
+            { id: hex(0x711), at: NOW_SECS - 45, author: { pubkey: mayaKey, name: "Maya" }, preview: "Sensitive matched reply" },
+          ],
+          agents: [
+            {
+              pubkey: mayaKey,
+              name: "Maya",
+              owner: { pubkey: viewer, name: "You" },
+              state: "needs-you",
+              reason: "",
+              source: "summary",
+              at: NOW_SECS - 45,
+              text: "Sensitive agent decision prompt",
+            },
+          ],
+        },
+        {
+          root: rootLegacyReady,
+          messages: 1,
+          people: ["You", "Maya"],
+          starter: { pubkey: mayaKey, name: "Maya" },
+          participants: [{ pubkey: mayaKey, name: "Maya" }],
+          openable: true,
+          lastAt: NOW_SECS - 90,
+          lastAuthor: "Maya",
+          lastPreview: "Legacy ready receipt preserved for verified viewer",
+          rootPreview: "Legacy ready title",
+          agents: [],
+        },
+      ],
+    };
+    if (includeCanPost) channelObj.canPost = canPost;
+    const base = {
+      status: "live",
+      marker: { epoch, sequence: 20 },
+      refreshedAt: NOW,
+      error: null,
+      channels: [channelObj],
+    };
+    if (includeViewerProp) base.viewer = viewerValue;
+    return base;
+  };
+
+  const liveInbox = {
+    status: "live",
+    error: null,
+    supported: true,
+    items: [
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: rootMatched,
+        latest_event_id: hex(0x811),
+        latest_event_time: NOW_SECS - 30,
+        mentioning_author: mayaKey,
+        mentioned_key: viewer,
+        preview: "Sensitive matched mention preview",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x812),
+          event_time: NOW_SECS - 30,
+          author: mayaKey,
+          preview: "@You approve sensitive matched transfer",
+          unread: true,
+        },
+      },
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: rootUnmatched,
+        latest_event_id: hex(0x813),
+        latest_event_time: NOW_SECS - 25,
+        mentioning_author: mayaKey,
+        mentioned_key: viewer,
+        preview: "Sensitive unmatched mention title",
+        unread: true,
+        owner_mention: {
+          event_id: hex(0x814),
+          event_time: NOW_SECS - 25,
+          author: mayaKey,
+          preview: "@You approve sensitive unmatched transfer",
+          unread: true,
+        },
+      },
+    ],
+  };
+
+  // 1. Positive control: valid 64-hex viewer + canPost:true emits full authorized sourceOfTruth, blocks, and unmatched mention.
+  const validBoard = buildGhostKitchenCatchupBoard({
+    activity: buildActivityWithViewer(viewer),
+    inbox: liveInbox,
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  const validMatched = validBoard.cards.find((c) => c.root === rootMatched);
+  const validUnmatched = validBoard.cards.find((c) => c.root === rootUnmatched);
+  assert.equal(validMatched?.bucket, "needs_you");
+  assert.equal(validMatched?.openable, true);
+  assert.equal(validMatched?.sourceOfTruth?.label, "#ops mention");
+  assert.match(validMatched?.sourceOfTruth?.excerpt ?? "", /approve sensitive matched transfer/);
+  assert.equal(validMatched?.blocks?.some((b) => b.type === "ask"), true);
+  assert.equal(validUnmatched?.bucket, "needs_you");
+  assert.equal(validUnmatched?.routeToInbox, true);
+  assert.match(validUnmatched?.sourceOfTruth?.excerpt ?? "", /approve sensitive unmatched transfer/);
+  assert.equal(validUnmatched?.blocks?.[0]?.type, "ask");
+
+  // 2. Legitimate non-needs_you legacy parity: verified viewer + omitted canPost preserves title/receipt with absent-block parity.
+  const legacyActivity = buildActivityWithViewer(viewer, { includeCanPost: false });
+  assert.equal("canPost" in legacyActivity.channels[0], false, "canPost must actually be omitted");
+  const legacyParityBoard = buildGhostKitchenCatchupBoard({
+    activity: legacyActivity,
+    inbox: { status: "live", error: null, supported: true, items: [] },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  const legacyReadyCard = legacyParityBoard.cards.find((c) => c.root === rootLegacyReady);
+  assert.equal(legacyReadyCard?.bucket, "ready_to_check");
+  assert.equal(legacyReadyCard?.title, "Legacy ready title");
+  assert.equal(legacyReadyCard?.receipt, "Legacy ready receipt preserved for verified viewer");
+  assert.equal(legacyReadyCard?.sourceOfTruth, null);
+  assert.equal(legacyReadyCard?.blocks, null);
+  assert.equal(legacyReadyCard?.openable, true);
+  // Needs-you card on same omitted-canPost channel still suppresses unverified context/receipt/title.
+  const legacyNeedsCard = legacyParityBoard.cards.find((c) => c.root === rootMatched);
+  assert.equal(legacyNeedsCard?.bucket, "needs_you");
+  assert.equal(legacyNeedsCard?.title, "#ops thread");
+  assert.equal(legacyNeedsCard?.receipt, null);
+  assert.equal(legacyNeedsCard?.sourceOfTruth, null);
+  assert.equal(legacyNeedsCard?.blocks, null);
+
+  // 3. Negative cases: live null, omitted, malformed string, and non-string viewer with canPost:true + live unread mentions + nonempty linkedBindings.
+  const sampleBindings = [
+    {
+      viewer,
+      epoch,
+      channel: opsChannel,
+      root: rootMatched,
+      runId: runA,
+      state: "waiting",
+      blocker: "Sensitive linked blocker",
+      updatedAt: new Date((NOW_SECS - 15) * 1000).toISOString(),
+    },
+  ];
+  const invalidViewerCases = [
+    { label: "null viewer", activity: buildActivityWithViewer(null) },
+    { label: "omitted viewer", activity: buildActivityWithViewer(undefined, { includeViewerProp: false }) },
+    { label: "malformed hex viewer", activity: buildActivityWithViewer("not-a-64-hex-pubkey") },
+    { label: "short hex viewer", activity: buildActivityWithViewer("deadbeef") },
+    { label: "non-string object viewer", activity: buildActivityWithViewer({ toString: () => viewer }) },
+  ];
+  for (const { label, activity: badActivity } of invalidViewerCases) {
+    assert.equal(
+      indexVerifiedLinkedBindings(sampleBindings, badActivity, NOW_SECS).size,
+      0,
+      `${label}: indexVerifiedLinkedBindings must reject non-string/invalid viewer without throwing`,
+    );
+    const board = buildGhostKitchenCatchupBoard({
+      activity: badActivity,
+      inbox: liveInbox,
+      linkedBindings: sampleBindings,
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    assert.equal(board.counts.needs_you, 0, `${label}: must not route any card to needs_you`);
+    assert.equal(
+      board.cards.find((c) => c.root === rootUnmatched),
+      undefined,
+      `${label}: unmatched mention must be suppressed completely`,
+    );
+    const matched = board.cards.find((c) => c.root === rootMatched);
+    assert.ok(matched, `${label}: matched thread row stays structurally tracked`);
+    assert.equal(matched.bucket, "ready_to_check");
+    assert.equal(matched.title, "#ops thread", `${label}: preview-derived title must be suppressed`);
+    assert.equal(matched.receipt, null, `${label}: receipt must be suppressed`);
+    assert.equal(matched.sourceOfTruth, null, `${label}: sourceOfTruth must be suppressed`);
+    assert.equal(matched.blocks, null, `${label}: blocks/prompts must be suppressed`);
+    assert.equal(matched.canCheck, false, `${label}: check action must be suppressed`);
+    assert.equal(matched.openable, false, `${label}: open-thread action must be suppressed`);
+    assert.equal(matched.routeToInbox, false, `${label}: open-mentions action must be suppressed`);
+    assert.doesNotMatch(
+      JSON.stringify(board.cards),
+      /Sensitive|approve sensitive|Legacy ready/,
+      `${label}: zero sensitive previews/receipts/prompts may appear in any card`,
+    );
   }
 });

@@ -15,6 +15,7 @@ import * as paseoClient from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ActivitySnapshot } from "../shared/contracts";
 import {
+  isLoopbackHost,
   isVisibleBoardThread,
   normalizedThreadKey,
   sanitizeExternalUrl,
@@ -98,23 +99,6 @@ const EMPTY_RESULT: BoardLinkedResult = Object.freeze({
 /** Default GK-only fallback: zero RPCs, zero subscriptions. */
 export const useNoLinkedRuns: UseBoardLinkedRuns = () => EMPTY_RESULT;
 
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  return (
-    lower === "localhost" ||
-    lower.endsWith(".localhost") ||
-    lower === "::1" ||
-    lower === "0:0:0:0:0:0:0:1" ||
-    lower === "0.0.0.0" ||
-    lower === "::" ||
-    /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(lower) ||
-    /^::ffff:127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(lower) ||
-    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(lower) ||
-    /^::ffff:0(?:\.0){3}$/.test(lower) ||
-    /^::ffff:0:0$/.test(lower)
-  );
-}
-
 function hasReservedRootSegment(pathname: string): boolean {
   const segments = pathname
     .split("/")
@@ -162,7 +146,8 @@ export function sanitizeLinkForDisplay(raw: string | null | undefined): string |
     if (
       (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
       parsed.username ||
-      parsed.password
+      parsed.password ||
+      isLoopbackHost(parsed.hostname)
     ) {
       return null;
     }

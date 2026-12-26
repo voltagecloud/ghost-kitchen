@@ -10,7 +10,10 @@ import {
   threadOpen,
   type CatchupStateSnapshot,
 } from "../shared/contracts";
-import type { buildGhostKitchenCatchupBoard } from "../shared/catchup-board.mjs";
+import {
+  hasBlockingBlock,
+  type buildGhostKitchenCatchupBoard,
+} from "../shared/catchup-board.mjs";
 
 export type BoardCard = ReturnType<typeof buildGhostKitchenCatchupBoard>["cards"][number];
 
@@ -173,9 +176,12 @@ export function createBoardClientStore(client: PluginClientContext) {
   }
 
   function check(
-    card: Pick<BoardCard, "key" | "channel" | "root" | "activityMs" | "watermarkId">,
+    card: Pick<BoardCard, "key" | "channel" | "root" | "activityMs" | "watermarkId"> & {
+      blocks?: BoardCard["blocks"];
+    },
     watermark?: { activityMs: number; watermarkId: string | null },
   ): Promise<void> {
+    if (hasBlockingBlock(card.blocks)) return Promise.resolve();
     const activityMs = watermark ? watermark.activityMs : card.activityMs;
     const watermarkId = watermark ? watermark.watermarkId : card.watermarkId;
     if (!activityMs || activityMs <= 0) return Promise.resolve();
@@ -301,7 +307,7 @@ export function createBoardClientStore(client: PluginClientContext) {
     const myOpenSeq = ++openSeq;
     const startOpId = latestOpByKey.get(card.key) ?? 0;
     const capturedWatermark =
-      card.canCheck && card.activityMs > 0
+      card.canCheck && !hasBlockingBlock(card.blocks) && card.activityMs > 0
         ? { activityMs: card.activityMs, watermarkId: card.watermarkId }
         : null;
     addBusy(card.key);
