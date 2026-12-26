@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { drainTurn } from "./test-assistant-stream.mjs";
 import { createHash } from "node:crypto";
 import { cpSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  MAX_CONTEXT_BYTES, readLocalTimeline, buildContinuationContext, formatContinuationContext, handoffFilePath, readHandoff, writeHandoff,
+  HandoffJournalError, MAX_CONTEXT_BYTES, MAX_HANDOFF_BYTES,
+  readLocalTimeline, buildContinuationContext, formatContinuationContext, handoffFilePath, readHandoff, writeHandoff,
 } from "./assistant-continuation.mjs";
 import { PIN, createRouter, limit, readRoster, usageStatus } from "./assistant-routing.mjs";
 import { assistantPolicy, workAccountProviders } from "./assistant-providers.mjs";
@@ -505,7 +506,14 @@ test("failed subscription or persistence keeps A connected and unwinds B", async
     assert.equal(old.session.closed, false);
     assert.equal(next.count(), 0);
     assert.equal(next.session.closed, true);
-    assert.equal(await readHandoff(home, owner, agent.id), null);
+    if (failure === "persist") {
+      // Unknown persist outcome preserves the journal candidate for restart reconciliation.
+      const preserved = await readHandoff(home, owner, agent.id);
+      assert.equal(preserved?.stage, "switched");
+      assert.equal(preserved?.toProvider, wa(b));
+    } else {
+      assert.equal(await readHandoff(home, owner, agent.id), null);
+    }
     next.session.emit({ type: "stale" });
     old.session.emit({ type: "turn_completed" });
     assert.deepEqual(received, ["turn_completed"]);
@@ -1390,7 +1398,7 @@ for (const method of ["startTurn", "stream"]) {
   test("review: cancellation during journal rename blocks native " + method, async t => {
     const { default: fs } = await import("node:fs/promises");
     const { syncBuiltinESMExports } = await import("node:module");
-    const { router, agent, journal } = await reviewFixture(t);
+    const { router, agent, home, journal } = await reviewFixture(t);
     const next = makeSession(wa(b));
     next.stream = async function* (prompt) { this.prompts.push(prompt); yield "done"; };
     const manager = makeManager({ [wa(b)]: () => next });
@@ -1416,10 +1424,12 @@ for (const method of ["startTurn", "stream"]) {
       syncBuiltinESMExports();
     }
     assert.deepEqual(next.prompts, []);
+    assert.equal((await readHandoff(home, owner, agent.id)).deliveryUncertain, false);
     await router.prepareTurn(manager, agent, { isCanceled: () => false });
     await next.startTurn("inspect");
     assert.equal(next.prompts.length, 1);
     assert.match(next.prompts[0], /Recover this context/);
+    assert.doesNotMatch(next.prompts[0], /Previous submission outcome is uncertain/);
     assert.doesNotMatch(next.prompts[0], /discard/);
   });
 }
@@ -1741,4 +1751,300 @@ test("native diagnostics and worker launches bypass the router, manager errors s
   }
   assert.throws(() => buzzProviders([{ id: "buzz-assistant", agent: owner, label: "Other" }], owner, []), /reserved/);
   await assert.rejects(launch(router), error => /verify/.test(error.message) && !error.message.includes("secret"));
+});
+
+test("LAB-486: unreadable, malformed, oversized, and non-regular handoff journals fail closed without deleting disk state", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "assistant-bad-journal-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const { router } = fixture([[a], [b]], async () => null, { paseoHome: home });
+  const launched = await launch(router);
+  const oldSession = makeSession(wa(a));
+  const agent = { id: "chat-bad-journal", provider: wa(a), config: launched.config, labels: launched.labels, session: oldSession };
+  const journal = handoffFilePath(home, owner, agent.id);
+  await mkdir(path.dirname(journal), { recursive: true });
+
+  // 1. Genuinely missing journal (ENOENT) returns null and allows turn preparation.
+  assert.equal(await readHandoff(home, owner, agent.id), null);
+  assert.equal((await router.prepareTurn(makeManager(), agent)).action, "keep");
+
+  // 2. Malformed JSON, invalid schema, wrong owner/version, invalid previous, and oversized bytes fail closed.
+  const cases = [
+    ["truncated JSON", '{"version":1,"stage":"switched"'],
+    ["literal null JSON", "null"],
+    ["non-object JSON", "[]"],
+    ["wrong version", JSON.stringify({ version: 2, owner, agentId: agent.id, stage: "switched", handoffId: "h1", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false, context: {} })],
+    ["wrong owner", JSON.stringify({ version: 1, owner: "b".repeat(64), agentId: agent.id, stage: "switched", handoffId: "h1", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false, context: {} })],
+    ["invalid stage", JSON.stringify({ version: 1, owner, agentId: agent.id, stage: "unknown", handoffId: "h1", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false, context: {} })],
+    ["missing context on undelivered switch", JSON.stringify({ version: 1, owner, agentId: agent.id, stage: "switched", handoffId: "h1", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false })],
+    ["corrupted switched toPin", JSON.stringify({ version: 1, owner, agentId: agent.id, stage: "switched", handoffId: "h1", toProvider: wa(a), toPin: "corrupted-pin", contextDelivered: false, context: {} })],
+    ["corrupted nested previous toPin", JSON.stringify({ version: 1, owner, agentId: agent.id, stage: "switched", handoffId: "h2", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false, context: {}, previous: { version: 1, owner, agentId: agent.id, stage: "switched", handoffId: "h1", toProvider: wa(a), toPin: "corrupted-prev-pin", contextDelivered: false, context: {} } })],
+    ["invalid nested previous", JSON.stringify({ version: 1, owner, agentId: agent.id, stage: "switched", handoffId: "h2", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false, context: {}, previous: { version: 1, stage: "bogus" } })],
+    ["oversized journal", JSON.stringify({ version: 1, owner, agentId: agent.id, stage: "switched", handoffId: "h3", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false, context: { goal: "x".repeat(MAX_HANDOFF_BYTES) } })],
+  ];
+  for (const [label, payload] of cases) {
+    await writeFile(journal, payload, { mode: 0o600 });
+    await assert.rejects(readHandoff(home, owner, agent.id), HandoffJournalError, label);
+    await assert.rejects(router.prepareTurn(makeManager(), agent), HandoffJournalError, label);
+    assert.equal(await readFile(journal, "utf8"), payload, `${label}: corrupt journal must remain untouched on disk`);
+    assert.deepEqual(oldSession.prompts, [], `${label}: must not dispatch a native turn`);
+  }
+
+  // 3. Unreadable journal (EACCES on lstat, EIO on readFile) wraps in HandoffJournalError with sanitized message.
+  const validPayload = JSON.stringify({ version: 1, owner, agentId: agent.id, stage: "switched", handoffId: "h-fs", toProvider: wa(a), toPin: launched.labels[PIN], contextDelivered: false, context: {} });
+  await writeFile(journal, validPayload, { mode: 0o600 });
+  const { default: fs } = await import("node:fs/promises");
+  const { syncBuiltinESMExports } = await import("node:module");
+  for (const [method, code] of [["lstat", "EACCES"], ["readFile", "EIO"]]) {
+    const orig = fs[method];
+    t.mock.method(fs, method, async (file, ...args) => {
+      if (file === journal) throw Object.assign(new Error(`${code}: ${journal}`), { code });
+      return orig(file, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const checkErr = err => err instanceof HandoffJournalError && err.cause?.code === code && !err.message.includes(home);
+      await assert.rejects(readHandoff(home, owner, agent.id), checkErr, `${method} ${code} readHandoff`);
+      await assert.rejects(router.prepareTurn(makeManager(), agent), checkErr, `${method} ${code} prepareTurn`);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(await readFile(journal, "utf8"), validPayload, `${method} ${code}: journal preserved on disk`);
+    assert.deepEqual(oldSession.prompts, [], `${method} ${code}: no dispatch`);
+  }
+
+  // 4. Non-regular file (symlink) fails closed without touching target.
+  const target = path.join(home, "target.json");
+  await writeFile(target, '{"version":1}', { mode: 0o600 });
+  await rm(journal);
+  await symlink(target, journal);
+  await assert.rejects(readHandoff(home, owner, agent.id), HandoffJournalError, "symlink must fail closed");
+  await assert.rejects(router.prepareTurn(makeManager(), agent), HandoffJournalError, "symlink prepareTurn must fail closed");
+  assert.equal(await readFile(target, "utf8"), '{"version":1}');
+});
+
+test("LAB-486: uncertain persistSnapshot failure (before or after disk commit) preserves both candidates, original error, and warning across restart", async t => {
+  for (const commitBeforeThrow of [true, false]) {
+    const sessionB = makeSession(wa(b));
+    sessionB.startTurn = async prompt => {
+      sessionB.prompts.push(prompt);
+      throw new Error("lost acknowledgment on B");
+    };
+    const { home, snapshot, restart, router, state, agent } = await deliveryFixture(t, sessionB);
+    await assert.rejects(sessionB.startTurn("submit-receipt-42"), /lost acknowledgment on B/);
+    assert.equal((await readHandoff(home, owner, agent.id)).deliveryUncertain, true);
+
+    // Exhaust B so prepareTurn switches B -> C with existing uncertain handoff for B.
+    state.roster.accounts[1].exhausted_until = baseNow / 1000 + 600;
+    const sessionC = makeSession(wa(c));
+    const recordPath = path.join(home, "agents", "chat.json");
+    const manager = makeManager({ [wa(c)]: () => sessionC }, {
+      async onPersist(data) {
+        if (commitBeforeThrow) await writeFile(recordPath, JSON.stringify(data));
+        throw new Error("ambiguous storage rename error");
+      },
+    });
+
+    await assert.rejects(router.prepareTurn(manager, agent), /ambiguous storage rename error/);
+    // Original error surfaced; replacement session closed with zero dispatch; in-memory agent stayed on B.
+    assert.equal(sessionC.closed, true);
+    assert.deepEqual(sessionC.prompts, []);
+    assert.equal(agent.provider, wa(b));
+    assert.equal(sessionB.prompts.length, 1);
+
+    // Journal MUST preserve BOTH C and previous B (with deliveryUncertain: true).
+    const journal = await readHandoff(home, owner, agent.id);
+    assert.equal(journal.stage, "switched");
+    assert.equal(journal.toProvider, wa(c));
+    assert.equal(journal.deliveryUncertain, true);
+    assert.equal(journal.previous?.toProvider, wa(b));
+    assert.equal(journal.previous?.deliveryUncertain, true);
+
+    // An in-process retry before restart MUST fail closed and NEVER collapse the journal using stale in-memory B.
+    state.roster.accounts[1].exhausted_until = 0;
+    await assert.rejects(router.prepareTurn(manager, agent), /binding persistence is uncertain/);
+    const afterRetry = await readHandoff(home, owner, agent.id);
+    assert.equal(afterRetry.toProvider, wa(c));
+    assert.equal(afterRetry.previous?.toProvider, wa(b));
+    assert.equal(afterRetry.deliveryUncertain, true);
+    assert.equal(sessionB.prompts.length, 1);
+
+    // Snapshot crash image and verify restart recovers whichever binding is on disk without losing the warning.
+    cpSync(home, snapshot, { recursive: true });
+    const expectedProvider = commitBeforeThrow ? wa(c) : wa(b);
+    const recoveredPrompt = await restart(snapshot, expectedProvider);
+    assert.match(recoveredPrompt, /Previous submission outcome is uncertain/);
+    assert.match(recoveredPrompt, /Audit the receipt ledger/);
+    assert.equal(await readHandoff(snapshot, owner, agent.id), null);
+  }
+});
+
+test("LAB-486: pre-commit rollback failure preserves original error (including cancel) and emits warning", async t => {
+  const { default: fs } = await import("node:fs/promises");
+  const { syncBuiltinESMExports } = await import("node:module");
+
+  for (const mode of ["cancel-after-write", "pre-persist-validate"]) {
+    const { router, agent, state, journal } = await reviewFixture(t);
+    const warnings = [];
+    t.mock.method(process, "emitWarning", warning => warnings.push(String(warning)));
+    const unlink = fs.unlink;
+    let cancelNow = false;
+    class CustomCancelError extends Error {}
+    let rollbackFailed = false;
+    t.mock.method(fs, "unlink", async (file, ...args) => {
+      if (file === journal) {
+        rollbackFailed = true;
+        throw Object.assign(new Error("unlink rollback EIO"), { code: "EIO" });
+      }
+      return unlink(file, ...args);
+    });
+    const rename = fs.rename;
+    if (mode === "cancel-after-write") {
+      t.mock.method(fs, "rename", async (from, to) => {
+        await rename(from, to);
+        if (to === journal) cancelNow = true;
+      });
+    }
+    syncBuiltinESMExports();
+    try {
+      const manager = makeManager({}, {
+        onCreate() {
+          if (mode === "pre-persist-validate") state.roster.accounts[1].status = "revoked";
+        },
+      });
+      await assert.rejects(
+        router.prepareTurn(manager, agent, {
+          isCanceled: () => cancelNow,
+          createCanceledError: () => new CustomCancelError("original-cancel"),
+        }),
+        mode === "cancel-after-write" ? CustomCancelError : /subscription is unavailable/,
+        `${mode}: rollback failure must never mask the original error`,
+      );
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(rollbackFailed, true, `${mode}: rollback failure fault was injected`);
+    assert.ok(warnings.some(msg => /roll back uncommitted continuation handoff/i.test(msg)), `${mode}: warning emitted`);
+    assert.equal(agent.provider, wa(a));
+  }
+});
+
+test("LAB-486: pre-send cancellation skips journal uncertainty write and preserves pending context without journal", async t => {
+  for (const method of ["startTurn", "stream"]) {
+    // 1. With durable journal: already-canceled BEFORE send throws before recordDelivery(false),
+    //    leaving deliveryUncertain=false so the next non-canceled turn carries no spurious warning.
+    const { router, agent, home } = await reviewFixture(t);
+    const next = makeSession(wa(b));
+    next.stream = async function* (prompt) { this.prompts.push(prompt); yield "ok"; };
+    const manager = makeManager({ [wa(b)]: () => next });
+    const pending = { canceled: false };
+    agent.timeline = [{ type: "user_message", text: "Clean pre-send cancel check" }];
+    await router.prepareTurn(manager, agent, { isCanceled: () => pending.canceled });
+    assert.equal((await readHandoff(home, owner, agent.id)).deliveryUncertain, false);
+
+    pending.canceled = true;
+    const call = method === "stream" ? next.stream("never-sent").next() : next.startTurn("never-sent");
+    await assert.rejects(call, /canceled/);
+    assert.deepEqual(next.prompts, [], `${method}: canceled turn must never reach native session`);
+    assert.equal((await readHandoff(home, owner, agent.id)).deliveryUncertain, false, `${method}: pre-send cancel must not flip deliveryUncertain`);
+
+    pending.canceled = false;
+    await router.prepareTurn(manager, agent, { isCanceled: () => false });
+    if (method === "stream") {
+      const it = next.stream("real-prompt");
+      assert.deepEqual(await it.next(), { done: false, value: "ok" });
+      assert.equal((await it.next()).done, true);
+    } else {
+      await next.startTurn("real-prompt");
+    }
+    assert.equal(next.prompts.length, 1);
+    assert.match(next.prompts[0], /Clean pre-send cancel check/);
+    assert.doesNotMatch(next.prompts[0], /Previous submission outcome is uncertain/);
+    assert.equal(await readHandoff(home, owner, agent.id), null);
+
+    // 2. Without durable journal (paseoHome=null): pre-send cancel restores pending=true so context is not lost.
+    const noJournal = fixture([[a], [b]], async () => null, { paseoHome: null });
+    const launched = await launch(noJournal.router);
+    const nextNoJ = makeSession(wa(b));
+    nextNoJ.stream = async function* (prompt) { this.prompts.push(prompt); yield "ok"; };
+    const agentNoJ = {
+      id: "chat-no-journal-" + method,
+      provider: wa(a),
+      config: launched.config,
+      labels: launched.labels,
+      timeline: [{ type: "user_message", text: "Keep context without journal" }],
+      session: makeSession(wa(a)),
+    };
+    noJournal.state.roster.accounts[0].exhausted_until = baseNow / 1000 + 600;
+    const flag = { canceled: false };
+    await noJournal.router.prepareTurn(makeManager({ [wa(b)]: () => nextNoJ }), agentNoJ, { isCanceled: () => flag.canceled });
+    // 2a. Already canceled before invocation.
+    flag.canceled = true;
+    await assert.rejects(method === "stream" ? nextNoJ.stream("skip").next() : nextNoJ.startTurn("skip"), /canceled/);
+    assert.deepEqual(nextNoJ.prompts, []);
+    // 2b. Canceled immediately after invocation (after begin() resolves, before final pre-dispatch check).
+    flag.canceled = false;
+    const microtaskCanceled = method === "stream"
+      ? nextNoJ.stream("skip-microtask").next()
+      : nextNoJ.startTurn("skip-microtask");
+    flag.canceled = true;
+    await assert.rejects(microtaskCanceled, /canceled/);
+    assert.deepEqual(nextNoJ.prompts, []);
+    flag.canceled = false;
+    await noJournal.router.prepareTurn(makeManager(), agentNoJ, { isCanceled: () => false });
+    if (method === "stream") {
+      const it = nextNoJ.stream("deliver-now");
+      assert.deepEqual(await it.next(), { done: false, value: "ok" });
+      assert.equal((await it.next()).done, true);
+    } else {
+      await nextNoJ.startTurn("deliver-now");
+    }
+    assert.equal(nextNoJ.prompts.length, 1);
+    assert.match(nextNoJ.prompts[0], /Keep context without journal/);
+    assert.doesNotMatch(nextNoJ.prompts[0], /Previous submission outcome is uncertain/);
+    assert.match(nextNoJ.prompts[0], /deliver-now$/);
+  }
+});
+
+test("LAB-486: flag-only cancellation wakes queued waiter and cleans up its poll interval", async t => {
+  const activeTimers = new Set();
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  t.mock.method(globalThis, "setInterval", (...args) => {
+    const handle = realSetInterval(...args);
+    activeTimers.add(handle);
+    return handle;
+  });
+  t.mock.method(globalThis, "clearInterval", handle => {
+    activeTimers.delete(handle);
+    return realClearInterval(handle);
+  });
+
+  const { state, router } = fixture([[a], [b]], async () => null);
+  const launched = await launch(router);
+  const agent = { id: "chat-flag-timer", provider: wa(a), config: launched.config, labels: launched.labels, session: makeSession(wa(a)) };
+  state.roster.accounts[0].exhausted_until = baseNow / 1000 + 600;
+
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const manager = makeManager({}, {
+    onCreate: async () => { entered.resolve(); await release.promise; },
+  });
+  const first = router.prepareTurn(manager, agent);
+  await entered.promise;
+  let canceled = false;
+  const waiter = router.prepareTurn(manager, agent, {
+    isCanceled: () => canceled,
+    createCanceledError: () => new Error("flag-only-canceled"),
+  });
+  // Allow the waiter to register its 25ms poll interval, then flip flag only (no AbortSignal).
+  await new Promise(resolve => realSetInterval(function once() { realClearInterval(this); resolve(); }, 5));
+  assert.equal(activeTimers.size, 1, "flag-only waiter registered poll interval");
+  canceled = true;
+  await assert.rejects(waiter, /flag-only-canceled/);
+  assert.equal(activeTimers.size, 0, "poll interval cleaned up immediately on flag-only cancel");
+  release.resolve();
+  assert.equal((await first).action, "continued");
+  assert.equal(activeTimers.size, 0, "no dangling poll timers remain");
 });

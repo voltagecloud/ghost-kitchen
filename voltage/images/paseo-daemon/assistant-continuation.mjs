@@ -30,6 +30,7 @@ const wrappedSessions = new WeakMap();
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const digest = (value) => createHash("sha256").update(value).digest("hex");
+export const handoffBinding = (owner, provider) => digest(`${owner}/${provider}`);
 
 function normalizeWhitespace(value, singleLine = false) {
   if (typeof value !== "string") return "";
@@ -195,16 +196,50 @@ export async function readLocalTimeline(manager, agent) {
   return { entries, truncated: true, unavailable: entries.length === 0 };
 }
 
-async function readBoundedJson(file, maxBytes) {
+export class HandoffJournalError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = "HandoffJournalError";
+  }
+}
+
+const MISSING_FILE = Symbol("missing-file");
+
+async function readBoundedJson(file, maxBytes, { strict = false, missing = null } = {}) {
   let info;
   try { info = await lstat(file); } catch (error) {
-    if (error?.code === "ENOENT") return null;
+    if (error?.code === "ENOENT") return missing;
+    if (strict) throw new HandoffJournalError("Could not inspect continuation handoff journal.", { cause: error });
     throw error;
   }
-  if (!info.isFile() || info.size > maxBytes) return null;
-  const text = await readFile(file, "utf8");
-  if (Buffer.byteLength(text, "utf8") > maxBytes) return null;
-  return JSON.parse(text);
+  if (!info.isFile()) {
+    if (strict) throw new HandoffJournalError("Continuation handoff journal is not a regular file.");
+    return null;
+  }
+  if (info.size > maxBytes) {
+    if (strict) throw new HandoffJournalError("Continuation handoff journal exceeds byte limit.");
+    return null;
+  }
+  let text;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return missing;
+    if (strict) throw new HandoffJournalError("Could not read continuation handoff journal.", { cause: error });
+    throw error;
+  }
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    if (strict) throw new HandoffJournalError("Continuation handoff journal exceeds byte limit.");
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (strict && error instanceof SyntaxError) {
+      throw new HandoffJournalError("Continuation handoff journal is malformed.", { cause: error });
+    }
+    throw error;
+  }
 }
 
 // Shared roots survive unsharing. Only the recorder can supply a transcript.
@@ -523,21 +558,33 @@ export function handoffFilePath(paseoHome, owner, agentId) {
   return path.join(paseoHome, HANDOFF_DIR, `${digest(`${owner}\0${agentId}`)}.json`);
 }
 
-/** Read durable handoff state for `(owner, agentId)`, or null when absent/invalid. */
+function isValidHandoffEntry(entry, owner, agentId, allowPrevious = true) {
+  if (!record(entry)) return false;
+  if (entry.version !== HANDOFF_VERSION || entry.owner !== owner || entry.agentId !== agentId) return false;
+  if (entry.stage !== "preparing" && entry.stage !== "switched") return false;
+  if (typeof entry.handoffId !== "string" || !entry.handoffId) return false;
+  if (typeof entry.toProvider !== "string" || !entry.toProvider) return false;
+  if (typeof entry.toPin !== "string" || !entry.toPin) return false;
+  if (entry.stage === "switched" && entry.toPin !== handoffBinding(owner, entry.toProvider)) return false;
+  if (typeof entry.contextDelivered !== "boolean") return false;
+  if (entry.deliveryUncertain !== undefined && typeof entry.deliveryUncertain !== "boolean") return false;
+  if (!entry.contextDelivered && !record(entry.context)) return false;
+  if (entry.previous !== undefined) {
+    if (!allowPrevious || !isValidHandoffEntry(entry.previous, owner, agentId, false)) return false;
+  }
+  return true;
+}
+
+/** Read durable handoff state for `(owner, agentId)`, null only when absent, or throw fail-closed on unreadable/invalid journals. */
 export async function readHandoff(paseoHome, owner, agentId) {
   const file = handoffFilePath(paseoHome, owner, agentId);
   if (!file) return null;
-  try {
-    const parsed = await readBoundedJson(file, MAX_HANDOFF_BYTES);
-    if (!record(parsed) || parsed.version !== HANDOFF_VERSION || parsed.owner !== owner || parsed.agentId !== agentId) {
-      return null;
-    }
-    if (parsed.stage !== "preparing" && parsed.stage !== "switched") return null;
-    return parsed;
-  } catch (error) {
-    if (error instanceof SyntaxError || error?.code === "ENOENT") return null;
-    throw error;
+  const parsed = await readBoundedJson(file, MAX_HANDOFF_BYTES, { strict: true, missing: MISSING_FILE });
+  if (parsed === MISSING_FILE) return null;
+  if (!isValidHandoffEntry(parsed, owner, agentId, true)) {
+    throw new HandoffJournalError("Continuation handoff journal has invalid structure.");
   }
+  return parsed;
 }
 
 // AgentStorage is the commit point. A second switch journals both candidates
@@ -608,17 +655,31 @@ export function wrapSessionWithContext(session, handoff, recordDelivery, checkCa
   // wrapped method on the same session.
   const binding = { checkCanceled };
   let pending = true;
-  let uncertain = handoff.deliveryUncertain;
-  async function begin(prompt) {
+  let uncertain = Boolean(handoff.deliveryUncertain);
+  async function rollbackPreDispatch(priorUncertain, markedUncertain) {
+    pending = true;
+    uncertain = priorUncertain;
+    if (markedUncertain && !priorUncertain) {
+      await recordDelivery("cancel", priorUncertain);
+    }
+  }
+  async function begin(prompt, check) {
+    check?.();
     pending = false;
+    const priorUncertain = uncertain;
+    let markedUncertain = false;
     try {
-      const context = formatContinuationContext(handoff.context, uncertain);
+      const context = formatContinuationContext(handoff.context, priorUncertain);
       const next = prependContinuationPrompt(prompt, context);
-      await recordDelivery?.(false);
+      if (recordDelivery) {
+        await recordDelivery(false);
+        markedUncertain = true;
+      }
       uncertain = true;
-      return next;
+      check?.();
+      return { next, priorUncertain, markedUncertain };
     } catch (error) {
-      pending = true;
+      await rollbackPreDispatch(priorUncertain, markedUncertain);
       throw error;
     }
   }
@@ -629,13 +690,19 @@ export function wrapSessionWithContext(session, handoff, recordDelivery, checkCa
     session[method] = async function wrappedTurn(prompt, ...rest) {
       if (!pending) return original.call(this, prompt, ...rest);
       const check = binding.checkCanceled;
-      const next = await begin(prompt);
+      const { next, priorUncertain, markedUncertain } = await begin(prompt, check);
+      let submitted = false;
       let result;
       try {
         check?.();
+        submitted = true;
         result = await original.call(this, next, ...rest);
       } catch (error) {
-        pending = Boolean(recordDelivery);
+        if (!submitted) {
+          await rollbackPreDispatch(priorUncertain, markedUncertain);
+        } else {
+          pending = Boolean(recordDelivery);
+        }
         throw error;
       }
       await recordDelivery?.(true);
@@ -647,17 +714,26 @@ export function wrapSessionWithContext(session, handoff, recordDelivery, checkCa
     session.stream = async function* wrappedStream(prompt, ...rest) {
       if (!pending) return yield* await original.call(this, prompt, ...rest);
       const check = binding.checkCanceled;
-      const next = await begin(prompt);
+      let begun = null;
+      let submitted = false;
       let completed = false;
       try {
+        begun = await begin(prompt, check);
         check?.();
-        const result = yield* await original.call(this, next, ...rest);
+        submitted = true;
+        const result = yield* await original.call(this, begun.next, ...rest);
         completed = true;
         await recordDelivery?.(true);
         return result;
       } finally {
         // Includes consumer cancellation via iterator.return().
-        if (!completed) pending = Boolean(recordDelivery);
+        if (!completed) {
+          if (!submitted && begun) {
+            await rollbackPreDispatch(begun.priorUncertain, begun.markedUncertain);
+          } else if (submitted) {
+            pending = Boolean(recordDelivery);
+          }
+        }
       }
     };
   }
