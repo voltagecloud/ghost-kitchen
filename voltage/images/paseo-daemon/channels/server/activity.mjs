@@ -2,7 +2,7 @@
 // The CLI owns signatures, membership and channel policy; this module only groups the
 // messages it returns into per-thread summaries.
 import { isOrderUpWorkerText } from "../shared/threads.mjs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -160,7 +160,7 @@ export function summarize(events, nameOf, trusted = new Set()) {
     // messages: they change no count, preview, participant or thread time.
     if (isTagged(event)) continue;
     const root = threadRoot(event);
-    const thread = threads.get(root) ?? { root, messages: 0, authors: new Set(), starter: null, rootKind: null, rootPreview: "", workspace: null, replies: [], chat: true, startedAt: null, lastReplyAt: null, lastAt: 0, lastAuthor: null, lastPreview: "" };
+    const thread = threads.get(root) ?? { root, messages: 0, authors: new Set(), starter: null, rootKind: null, rootPreview: "", workspace: null, replies: [], chat: true, startedAt: null, lastReplyAt: null, lastAt: 0, lastAtIds: new Set(), lastAuthor: null, lastPreview: "" };
     thread.messages += 1;
     thread.authors.add(event.pubkey);
     thread.chat &&= event.kind === 9;
@@ -176,7 +176,16 @@ export function summarize(events, nameOf, trusted = new Set()) {
       thread.replies.sort((a, b) => b.at - a.at || b.id.localeCompare(a.id));
       thread.replies.length = Math.min(thread.replies.length, MAX_RECENT_REPLIES);
     }
-    if (at >= thread.lastAt) { thread.lastAt = at; thread.lastAuthor = event.pubkey; thread.lastPreview = snippet; }
+    if (at > thread.lastAt) {
+      thread.lastAt = at;
+      thread.lastAtIds = new Set([event.id.toLowerCase()]);
+      thread.lastAuthor = event.pubkey;
+      thread.lastPreview = snippet;
+    } else if (at === thread.lastAt) {
+      thread.lastAtIds.add(event.id.toLowerCase());
+      thread.lastAuthor = event.pubkey;
+      thread.lastPreview = snippet;
+    }
     threads.set(root, thread);
   }
   const people = new Set();
@@ -193,6 +202,11 @@ export function summarize(events, nameOf, trusted = new Set()) {
       // when every message of the thread in the window is kind 9.
       openable: thread.rootKind === null ? thread.chat : thread.rootKind === 9,
       lastAt: thread.lastAt,
+      // Stable revision across ALL event IDs observed at `lastAt` before `recentReplies` truncation,
+      // independent of older messages expiring out of the rolling 24h window.
+      lastAtRevision: thread.lastAtIds.size > 0
+        ? createHash("sha256").update([...thread.lastAtIds].sort().join(",")).digest("hex").slice(0, 32)
+        : null,
       // When the root was posted, if it is inside the window, and when the newest reply was.
       startedAt: thread.startedAt,
       lastReplyAt: thread.lastReplyAt,

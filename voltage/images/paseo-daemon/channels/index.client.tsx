@@ -23,6 +23,7 @@ import { requestThread } from "./client/open-thread";
 import { plainText } from "./shared/status.mjs";
 import { contributePeople } from "./client/people";
 import { contributeShareChat } from "./client/share-chat";
+import { contributeCatchupBoard } from "./client/catchup-board";
 
 // One subscription per host feeds every surface of this plugin.
 let snapshot: ActivitySnapshot | null = null;
@@ -65,6 +66,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
     for (const listener of listeners) listener();
   });
   const cleanups = [
+    contributeCatchupBoard(client, useActivity, useInbox),
     contributeInbox(client, useActivity),
     contributeRecentSidebar(client),
     client.addScreen({ id: "team-workspaces", title: "Workspaces", Component: props => <WorkspaceScreen {...props} activity={useActivity()} /> }),
