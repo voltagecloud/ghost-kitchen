@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
-  buildContinuationContext, clearHandoff, clearPendingPermissions,
+  buildContinuationContext, clearHandoff, clearPendingPermissions, handoffBinding,
   refreshSubmissionCheck, readHandoff, recoverHandoff, snapshotPendingPermissions,
   stageSessionSubscription, wrapSessionWithContext, writeHandoff,
 } from "./assistant-continuation.mjs";
@@ -124,7 +124,7 @@ async function current(env) {
 }
 
 function binding(owner, provider) {
-  return createHash("sha256").update(owner + "/" + provider).digest("hex");
+  return handoffBinding(owner, provider);
 }
 
 function spread(seed, count) {
@@ -159,7 +159,9 @@ function quotaExhaustedError(earliest) {
 // A turn is already pending, so we cannot use the idle-only provider switch.
 // Keep the existing agent registered and use the manager's normal launch path.
 // Persist the new binding through AgentStorage before retiring the old session.
-async function replaceSession(manager, agent, config, labels, { stage, validate, checkCanceled }) {
+async function replaceSession(manager, agent, config, labels, {
+  stage, validate, checkCanceled, onPersistAttempt, onPersistCommitted, onPersistUncertain,
+}) {
   if (!manager.registry || agent.internal) throw new Error("Agent storage unavailable");
   const { id, session: oldSession, unsubscribeSession: unsubscribeOld } = agent;
   const policies = manager.paseoToolPolicies;
@@ -170,6 +172,8 @@ async function replaceSession(manager, agent, config, labels, { stage, validate,
     const client = await manager.requireAvailableClient({ provider: config.provider });
     const { storedConfig, launchConfig, paseoToolPolicy } = await manager.prepareSessionConfig(config);
     let session, unsubscribeSession;
+    let persistedAttempt = false;
+    let committed = false;
     try {
       policies.set(id, paseoToolPolicy);
       const { launchContext, paseoToolsDelivery } = await manager.buildLaunchContext(
@@ -199,22 +203,49 @@ async function replaceSession(manager, agent, config, labels, { stage, validate,
       if (agent.session !== oldSession || agent.inFlightPermissionResponses?.size || agent.policyAnsweredPermissions?.size) {
         throw new Error("The active session or a permission response changed during continuation.");
       }
+      if (manager.registry.deleting?.has?.(id)) {
+        throw new Error("Agent is being deleted; continuation aborted.");
+      }
 
       const update = {
         session, unsubscribeSession, persistence, provider: config.provider, config: storedConfig, labels,
         effectiveOptions, launchEnv: undefined, runtimeInfo: undefined, lastModeId: undefined, lastError: null,
         currentModeId: null, availableModes: [], controls: [], attention: { requiresAttention: false },
       };
+      const replacementSnapshot = { ...agent, ...update };
       agent.assistantSwitching = true;
-      await manager.persistSnapshot({ ...agent, ...update });
-      clearPendingPermissions(manager, agent);
+      persistedAttempt = true;
+      onPersistAttempt?.(replacementSnapshot);
+      await manager.persistSnapshot(replacementSnapshot);
+      if (manager.registry.deleting?.has?.(id)) {
+        throw new Error("Agent deletion interrupted continuation persistence.");
+      }
+      if (typeof manager.registry.get === "function") {
+        const stored = await manager.registry.get(id);
+        const persistenceMatches = persistence === null
+          ? (stored?.persistence ?? null) === null
+          : stored?.persistence?.provider === persistence.provider &&
+            stored?.persistence?.sessionId === persistence.sessionId;
+        if (!stored || stored.provider !== config.provider || stored.labels?.[PIN] !== labels[PIN] || !persistenceMatches) {
+          throw new Error("Continuation snapshot did not commit to agent storage.");
+        }
+      }
+      committed = true;
       Object.assign(agent, update);
+      onPersistCommitted?.();
+      try {
+        clearPendingPermissions(manager, agent);
+      } catch {
+        /* Best-effort stale permission cleanup after durable commit. */
+      }
     } catch (error) {
-      if (oldPolicy === undefined) policies.delete(id);
-      else policies.set(id, oldPolicy);
-      if (!hadToken) manager.mcpTokenRegistry?.revoke(id);
-      try { unsubscribeSession?.(); } finally {
-        await Promise.resolve(session?.close?.()).catch(() => {});
+      if (!committed) {
+        if (persistedAttempt) onPersistUncertain?.();
+        if (oldPolicy === undefined) policies.delete(id);
+        else policies.set(id, oldPolicy);
+        if (!hadToken) manager.mcpTokenRegistry?.revoke(id);
+        try { unsubscribeSession?.(); } catch { /* Best-effort cleanup of uncommitted listener. */ }
+        try { await Promise.resolve(session?.close?.()).catch(() => {}); } catch { /* Best-effort close. */ }
       }
       throw error;
     } finally {
@@ -268,6 +299,55 @@ export function createRouter({
   // Serialize turn admission and continuation per chat id so concurrent turns
   // on one exhausted chat never spawn duplicate replacement sessions.
   const activeChats = new Map();
+  // Fence chats while replacement persistence is in flight or uncertain until
+  // adoption succeeds or daemon restart reconciles the authoritative binding.
+  const activeReplacementSnapshots = new Map();
+  const uncertainBindings = new Set();
+  const fencedSnapshotTargets = new WeakSet();
+  function assertSnapshotAllowed(target) {
+    const id = target?.id;
+    if (!id) return;
+    if (uncertainBindings.has(id)) {
+      throw new Error("Continuation binding persistence is uncertain; refusing stale snapshot write.");
+    }
+    const allowed = activeReplacementSnapshots.get(id);
+    if (allowed !== undefined && target !== allowed) {
+      throw new Error("Continuation replacement persistence is in progress; refusing stale snapshot write.");
+    }
+  }
+  function ensureSnapshotFence(manager) {
+    if (manager && typeof manager.persistSnapshot === "function" && !fencedSnapshotTargets.has(manager)) {
+      const origPersist = manager.persistSnapshot.bind(manager);
+      manager.persistSnapshot = async function fencedPersistSnapshot(target, ...rest) {
+        assertSnapshotAllowed(target);
+        return origPersist(target, ...rest);
+      };
+      fencedSnapshotTargets.add(manager);
+    }
+    const registry = manager?.registry;
+    if (registry && typeof registry.applySnapshot === "function" && !fencedSnapshotTargets.has(registry)) {
+      const origApply = registry.applySnapshot.bind(registry);
+      registry.applySnapshot = async function fencedApplySnapshot(target, ...rest) {
+        assertSnapshotAllowed(target);
+        return origApply(target, ...rest);
+      };
+      fencedSnapshotTargets.add(registry);
+    }
+  }
+  function beginReplacementPersistFence(manager, agentId, replacementSnapshot) {
+    if (!agentId) return;
+    ensureSnapshotFence(manager);
+    activeReplacementSnapshots.set(agentId, replacementSnapshot);
+  }
+  function releaseReplacementPersistFence(agentId) {
+    if (agentId) activeReplacementSnapshots.delete(agentId);
+  }
+  function fenceUncertainSnapshotWrites(manager, agentId) {
+    if (!agentId) return;
+    ensureSnapshotFence(manager);
+    uncertainBindings.add(agentId);
+    activeReplacementSnapshots.delete(agentId);
+  }
 
   const homeDir = () => paseoHome !== undefined ? paseoHome : env?.PASEO_HOME;
 
@@ -291,14 +371,20 @@ export function createRouter({
   function bindHandoff(session, home, handoff, checkCanceled) {
     const { owner, agentId, handoffId } = handoff;
     // Serialize journal updates with switches, never the native turn itself.
-    const recordDelivery = delivered => serializeChat(agentId, {}, async () => {
+    const recordDelivery = (state, priorUncertain = false) => serializeChat(agentId, {}, async () => {
       const current = await readHandoff(home, owner, agentId);
       if (current?.handoffId !== handoffId || current.stage !== "switched" || current.contextDelivered) {
-        if (delivered) return; // Late completion must not erase a newer switch.
+        if (state === true || state === "cancel") return; // Late completion/cancel must not erase a newer switch.
         throw new Error("Continuation handoff is no longer current.");
       }
-      if (!delivered) {
+      if (state === false) {
         await writeHandoff(home, { ...current, previous: undefined, deliveryUncertain: true });
+        return;
+      }
+      if (state === "cancel") {
+        if (current.deliveryUncertain !== priorUncertain) {
+          await writeHandoff(home, { ...current, deliveryUncertain: priorUncertain });
+        }
         return;
       }
       // A failed unlink must leave an acknowledged record. A failed write
@@ -308,8 +394,16 @@ export function createRouter({
       });
       await clearHandoff(home, owner, agentId);
     });
-    wrapSessionWithContext(session, handoff, home ? async delivered => {
-      if (!delivered) return recordDelivery(false);
+    wrapSessionWithContext(session, handoff, home ? async (state, priorUncertain) => {
+      if (state === false) return recordDelivery(false);
+      if (state === "cancel") {
+        try {
+          await recordDelivery("cancel", priorUncertain);
+        } catch {
+          process.emitWarning("Could not restore continuation handoff uncertainty after pre-send cancellation.");
+        }
+        return;
+      }
       try {
         await recordDelivery(true);
       } catch {
@@ -380,6 +474,9 @@ export function createRouter({
       checkCanceled();
       const currentPin = agent?.labels?.[PIN];
       if (currentPin === undefined) return;
+      if (uncertainBindings.has(agent.id)) {
+        throw new Error("Continuation binding persistence is uncertain; restart the daemon to reconcile from storage.");
+      }
       let state, tiers;
       try {
         state = await snapshot();
@@ -522,17 +619,31 @@ export function createRouter({
                 await clearHandoff(home, state.owner, agent.id);
               }
             };
+            const safeRestoreOrClearHandoff = async () => {
+              try {
+                await restoreOrClearHandoff();
+              } catch {
+                process.emitWarning("Could not roll back uncommitted continuation handoff journal.");
+              }
+            };
             await writeHandoff(home, handoffRecord);
             if (isCanceled()) {
-              await restoreOrClearHandoff();
+              await safeRestoreOrClearHandoff();
               throw createCanceledError();
             }
 
             const fromProvider = agent.provider;
             const switched = { ...handoffRecord, stage: "switched" };
+            let persistAttempted = false;
             try {
               await replaceSession(manager, agent, nextConfig, nextLabels, {
                 checkCanceled,
+                onPersistAttempt(replacementSnapshot) {
+                  persistAttempted = true;
+                  beginReplacementPersistFence(manager, agent.id, replacementSnapshot);
+                },
+                onPersistCommitted() { releaseReplacementPersistFence(agent.id); },
+                onPersistUncertain() { fenceUncertainSnapshotWrites(manager, agent.id); },
                 async stage(session) {
                   bindHandoff(session, home, switched, checkCanceled);
                   await writeHandoff(home, switched);
@@ -558,7 +669,14 @@ export function createRouter({
                 },
               });
             } catch (error) {
-              if (agent.provider === fromProvider) await restoreOrClearHandoff();
+              // Once persistSnapshot is invoked, disk commit outcome may be unknown.
+              // Preserve both candidates in the journal and fence in-process recovery
+              // until the authoritative binding is reloaded from storage.
+              if (persistAttempted && agent.provider === fromProvider) {
+                fenceUncertainSnapshotWrites(manager, agent.id);
+              } else if (!persistAttempted && agent.provider === fromProvider) {
+                await safeRestoreOrClearHandoff();
+              }
               throw error;
             }
 
