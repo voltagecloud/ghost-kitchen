@@ -2,6 +2,7 @@
 use std::ffi::OsStr;
 use tokio::process::Command;
 
+pub(super) const USAGE_ROLE: &str = "BUZZ_JOB_EVENT_USAGE_ROLE";
 pub(super) const SOCKET: &str = "BUZZ_JOB_EVENT_SOCKET";
 pub(super) const OWNER: &str = "BUZZ_JOB_EVENT_OWNER";
 pub(super) const SCOPE: &str = "BUZZ_JOB_EVENT_SCOPE";
@@ -14,6 +15,7 @@ pub(super) const REPOSITORY: &str = "BUZZ_JOB_EVENT_REPOSITORY";
 
 pub(super) fn remove_private_settings(command: &mut Command) {
     command
+        .env_remove(USAGE_ROLE)
         .env_remove(OWNER)
         .env_remove(SCOPE)
         .env_remove(GRANT)

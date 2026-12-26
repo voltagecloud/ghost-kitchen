@@ -174,7 +174,19 @@ struct CommitEventRow<'a> {
 
 #[derive(Serialize)]
 struct CommitEventPayload<'a> {
-    job_observation: &'a buzz_sdk::job_events::Body,
+    job_observation: JobObservation<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum JobObservation<'a> {
+    Plain(&'a buzz_sdk::job_events::Body),
+    Usage {
+        #[serde(flatten)]
+        body: &'a buzz_sdk::job_events::Body,
+        session: &'a str,
+        project: &'a str,
+    },
 }
 
 impl OrderUpClient {
@@ -259,7 +271,15 @@ impl OrderUpClient {
             attempt: issued.binding.attempt_number,
             source_time_ns,
             payload: CommitEventPayload {
-                job_observation: &observation.body,
+                job_observation: match &observation.body {
+                    // Only the verified binding supplies usage scope.
+                    body @ buzz_sdk::job_events::Body::TurnUsage(_) => JobObservation::Usage {
+                        body,
+                        session: &issued.binding.scope.session,
+                        project: &issued.binding.scope.project,
+                    },
+                    body => JobObservation::Plain(body),
+                },
             },
         };
 
@@ -462,7 +482,7 @@ mod tests {
             attempt: 2,
             source_time_ns: 1_700_000_000_000_000_000,
             payload: CommitEventPayload {
-                job_observation: &body,
+                job_observation: super::JobObservation::Plain(&body),
             },
         };
         let actual: serde_json::Value =

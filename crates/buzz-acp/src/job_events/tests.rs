@@ -8,6 +8,9 @@ use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
+#[path = "usage_tests.rs"]
+mod usage_tests;
+
 struct Fixture {
     _dir: TempDir,
     socket: PathBuf,
@@ -163,6 +166,7 @@ async fn socket_rejects_argv_scope_injection_and_extra_frames() {
     let mut tasks = JoinSet::new();
     tasks.spawn(producer.clone().listen(listener));
     for bad in [
+        format!("{}\n", usage_tests::fixture()),
         RESULT.replace("worker", "secret"),
         RESULT.replace("43", "43,\"project\":\"other\""),
         RESULT.repeat(2),
@@ -782,7 +786,12 @@ async fn direct_http_ingest_posts_batched_observations_retries_and_drains() {
                     }
                     let events = body["events"].as_array().cloned().unwrap_or_default();
                     st.received.lock().unwrap().push(body);
-                    if attempt == 1 && events.len() >= 2 {
+                    if attempt == 1 {
+                        // A legacy success without a storage acknowledgement cannot
+                        // retire a batch containing usage.
+                        return (StatusCode::OK, Json(json!({"ok": true})));
+                    }
+                    if attempt == 2 && events.len() >= 2 {
                         // Partial acknowledgement: only ack first seq so second retries.
                         let first = events[0]["seq"].as_u64().unwrap();
                         return (
@@ -851,35 +860,43 @@ async fn direct_http_ingest_posts_batched_observations_retries_and_drains() {
 
     let mut tasks = JoinSet::new();
     tasks.spawn(producer.clone().listen(unix_listener));
-    // Enqueue two observations BEFORE starting delivery so first batch has both.
+    // Queue a backlog larger than one request before starting delivery.
     assert_eq!(submit(&f.socket, RESULT.as_bytes()).await, b"OK\n");
     let work_split =
         "{\"kind\":\"work_split\",\"observed_ms\":10,\"managed_ms\":33,\"idle_ms\":0}\n";
     assert_eq!(submit(&f.socket, work_split.as_bytes()).await, b"OK\n");
+    let mut handle = JobEventsHandle {
+        producer: producer.clone(),
+        tasks,
+    };
+    usage_tests::record_oversized_turns(&handle).await;
     assert_eq!(producer.outbox.lock().unwrap().pending(), 2);
-
-    tasks.spawn(
+    usage_tests::publish(&handle).await;
+    let filler: Body = serde_json::from_str(work_split).unwrap();
+    producer.enqueue(vec![filler; 255]).await.unwrap();
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 258);
+    handle.tasks.spawn(
         producer
             .clone()
             .deliver_http(Duration::from_millis(20), Duration::from_millis(100)),
     );
-    let handle = JobEventsHandle {
-        producer: producer.clone(),
-        tasks,
-    };
-    handle.drain(Duration::from_secs(5)).await;
+    handle.drain(Duration::from_secs(5)).await.unwrap();
     server_task.abort();
 
     assert_eq!(producer.outbox.lock().unwrap().pending(), 0);
     assert!(
-        attempts.load(Ordering::SeqCst) >= 3,
-        "expected 500 retry + partial ack + final ack"
+        attempts.load(Ordering::SeqCst) >= 5,
+        "expected 500, legacy reply, partial ack and two remaining batches"
     );
     let batches = received.lock().unwrap();
-    assert_eq!(batches.len(), 2);
-    // First accepted batch had both seq=0 and seq=1; only seq=0 was acked.
-    let first_events = batches[0]["events"].as_array().unwrap();
-    assert_eq!(first_events.len(), 2);
+    assert_eq!(batches.len(), 4);
+    assert_eq!(batches[0]["events"][0]["seq"], 0);
+    // The legacy response did not retire any observations.
+    let first_events = batches[1]["events"].as_array().unwrap();
+    assert_eq!(first_events.len(), 256);
+    assert_eq!(first_events[2]["kind"], "turn_usage");
+    assert_eq!(first_events[2]["payload"], usage_tests::fixture());
+    assert_eq!(first_events[2]["scope"], first_events[0]["scope"]);
     assert_eq!(first_events[0]["seq"], 0);
     assert_eq!(first_events[0]["kind"], "runner_result");
     assert_eq!(first_events[0]["payload"]["kind"], "runner_result");
@@ -895,9 +912,14 @@ async fn direct_http_ingest_posts_batched_observations_retries_and_drains() {
             .is_ok()
     );
 
-    // Second accepted batch retried only the unacknowledged seq=1.
-    let second_events = batches[1]["events"].as_array().unwrap();
-    assert_eq!(second_events.len(), 1);
+    // Only seq=0 was acknowledged. The next batch fills the free slot.
+    let second_events = batches[2]["events"].as_array().unwrap();
+    assert_eq!(second_events.len(), 256);
+    assert_eq!(second_events[255]["seq"], 256);
+    assert_eq!(batches[3]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(batches[3]["events"][0]["seq"], 257);
+    assert_eq!(second_events[1]["seq"], 2);
+    assert_eq!(second_events[1]["payload"], usage_tests::fixture());
     assert_eq!(second_events[0]["seq"], 1);
     assert_eq!(second_events[0]["kind"], "work_split");
     assert_eq!(second_events[0]["payload"]["managed_ms"], 33);

@@ -36,6 +36,8 @@ use url::Url;
 use zeroize::Zeroizing;
 
 mod isolated;
+mod usage;
+pub(super) use usage::UsageSink;
 
 const FRAME_LIMIT: u64 = 512;
 const ACK_WINDOW: Duration = Duration::from_secs(10);
@@ -43,6 +45,8 @@ const MIN_DELIVERY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_DELIVERY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_INGEST_URL_BYTES: usize = 2048;
 const MAX_INGEST_TOKEN_BYTES: u64 = 4096;
+// Match the controller's per-request limit even when a journal reopens full.
+const MAX_HTTP_EVENTS: usize = 256;
 const MAX_HTTP_REPLY_BYTES: usize = 64 * 1024;
 
 fn max_concurrent_accepts() -> usize {
@@ -61,7 +65,7 @@ pub(super) struct JobEventsHandle {
 impl JobEventsHandle {
     /// Give pending outbox observations a bounded window to flush and receive
     /// owner receipts before tearing down the harness.
-    pub(super) async fn drain(mut self, budget: Duration) {
+    pub(super) async fn drain(mut self, budget: Duration) -> Result<()> {
         self.producer.wake.notify_one();
         let deadline = tokio::time::Instant::now() + budget;
         while tokio::time::Instant::now() < deadline {
@@ -86,6 +90,11 @@ impl JobEventsHandle {
         }
         self.tasks.abort_all();
         while self.tasks.join_next().await.is_some() {}
+        ensure!(
+            self.producer.usage_failure.get().is_none(),
+            "job turn usage was not journaled"
+        );
+        Ok(())
     }
 }
 
@@ -272,6 +281,7 @@ struct Producer {
     http_ingest: Option<HttpIngest>,
     expires_at: u64,
     outbox: Mutex<Outbox>,
+    usage_failure: std::sync::OnceLock<()>,
     wake: Notify,
     drained: Notify,
     socket: PathBuf,
@@ -558,6 +568,7 @@ impl Producer {
                 http_ingest,
                 expires_at,
                 outbox: Mutex::new(outbox),
+                usage_failure: std::sync::OnceLock::new(),
                 wake: Notify::new(),
                 drained: Notify::new(),
                 socket: socket.into(),
@@ -628,6 +639,7 @@ impl Producer {
         })
         .await??;
         for body in &bodies {
+            ensure!(!matches!(body, Body::TurnUsage(_)), "usage is harness-only");
             if let Body::RunnerResult(result) = body {
                 ensure!(
                     matches!(result.runner.as_str(), "cargo" | "go" | "heavy" | "worker"),
@@ -635,6 +647,13 @@ impl Producer {
                 );
             }
         }
+        self.enqueue(bodies).await?;
+        stream.write_all(b"OK\n").await?;
+        stream.shutdown().await?;
+        Ok(())
+    }
+
+    async fn enqueue(self: &Arc<Self>, bodies: Vec<Body>) -> Result<()> {
         self.journal(move |p, outbox| {
             p.check_live(Timestamp::now().as_secs())?;
             if let Some(grant) = &p.grant {
@@ -646,8 +665,6 @@ impl Producer {
         })
         .await?;
         self.wake.notify_one();
-        stream.write_all(b"OK\n").await?;
-        stream.shutdown().await?;
         Ok(())
     }
 
@@ -740,7 +757,9 @@ impl Producer {
                     if outbox.pending() == 0 {
                         return Ok(None);
                     }
-                    Ok(Some(outbox.pending_observations(&p.scope)?))
+                    let mut batch = outbox.pending_observations(&p.scope)?;
+                    batch.truncate(MAX_HTTP_EVENTS);
+                    Ok(Some(batch))
                 })
                 .await
             {
@@ -785,6 +804,9 @@ impl Producer {
         self.check_live(Timestamp::now().as_secs())?;
         let token = http.auth.load_token().await?;
         let observed_at = chrono::Utc::now().to_rfc3339();
+        let has_usage = pending
+            .iter()
+            .any(|obs| matches!(obs.body, Body::TurnUsage(_)));
         let sent_seqs: Vec<u64> = pending.iter().map(|obs| obs.seq).collect();
         let batch = HttpIngestBatch {
             events: pending
@@ -840,6 +862,7 @@ impl Producer {
             body.extend_from_slice(&chunk);
         }
         let acked = if body.iter().all(|b| b.is_ascii_whitespace()) {
+            ensure!(!has_usage, "usage requires explicit HTTP acknowledgements");
             sent_seqs
         } else {
             let reply: HttpIngestReply =
@@ -858,6 +881,7 @@ impl Producer {
                     );
                     filtered
                 }
+                None if has_usage => bail!("usage requires explicit HTTP acknowledgements"),
                 None => sent_seqs,
             }
         };
