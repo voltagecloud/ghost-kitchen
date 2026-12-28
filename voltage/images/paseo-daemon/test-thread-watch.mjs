@@ -206,10 +206,12 @@ test("an incomplete agent scan retains work and warns once until recovery", asyn
   const f = await fixture();
   f.live(2001, "claude");
   const root = f.root(owned, NOW - 1);
+  const list = f.paseo.agents.list;
+  f.paseo.agents.list = query => query.page.cursor ? { entries: [], pageInfo: { hasMore: true } } : list(query);
   const watch = f.watch();
   await settle(watch);
   assert.equal(f.imports.length, 0);
-  assert.equal(f.logs.filter((line) => line.includes("scan limit")).length, 1);
+  assert.equal(f.logs.filter((line) => line.includes("cannot count sessions")).length, 1);
   assert.ok(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root]);
   f.agents[0].archivedAt = "x";
   for (let i = 0; i < 6; i++) {
@@ -217,7 +219,7 @@ test("an incomplete agent scan retains work and warns once until recovery", asyn
     await watch.tick();
   }
   assert.deepEqual(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root], { at: NOW - 1 });
-  f.agents.length = 105;
+  f.paseo.agents.list = list;
   await settle(watch);
   await watch.close();
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
@@ -226,6 +228,7 @@ test("an incomplete agent scan retains work and warns once until recovery", asyn
 test("expired work is pruned while a newer root waits at capacity", async () => {
   const f = await fixture();
   f.live(2001, "claude");
+  f.live(MAX_LIVE);
   f.root(owned, NOW - 1);
   const watch = f.watch();
   await settle(watch);
@@ -510,25 +513,26 @@ test("a truncated steady-state read keeps a continuation for the unread roots", 
 
 for (const [limit, count, provider] of [
   ["bridge budget", MAX_LIVE - 1, "worker"],
-  ["session scan limit", 1999, "claude"],
+  ["bridge budget at 2000", 1999, "claude"],
 ]) {
   test(`a created session consumes the last slot despite metadata failure (${limit})`, async () => {
     const f = await fixture();
     f.live(count, provider);
+    const maxLive = provider === "claude" ? 1 : MAX_LIVE;
     const first = f.root(owned, NOW - 1), waiting = f.root(owned, NOW - 2);
     f.onMetadata = () => { throw new Error("metadata unavailable"); };
-    const watch = f.watch();
+    const watch = f.watch({ maxLive });
     await settle(watch);
     await watch.close();
     assert.equal(f.imports.length, 1);
     assert.equal(f.imports[0].sessionId, first);
     const state = JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned];
     assert.deepEqual(state.work, { [waiting]: { at: NOW - 2 } });
-    assert.ok(f.logs.some((line) => line.includes(limit)));
+    assert.ok(f.logs.some((line) => line.includes("bridge budget")));
     f.onMetadata = null;
-    f.agents.shift();
+    f.agents.at(-1).archivedAt = "closed";
     f.clock += 120_000;
-    const restarted = f.watch();
+    const restarted = f.watch({ maxLive });
     await settle(restarted);
     await restarted.close();
     assert.deepEqual(f.imports.map(({ sessionId }) => sessionId), [first, waiting]);
@@ -654,7 +658,7 @@ test("a reopen wins slot 40 and exits before recheck: the root survives contenti
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
 });
 
-test("managed admission fails closed on an invalid snapshot and still stops at 2000 records", async () => {
+test("managed admission fails closed on an invalid snapshot and then crosses 2000 records", async () => {
   const f = await fixture();
   const capacity = { free: 41 };
   f.root(owned, NOW - 1);
@@ -666,11 +670,11 @@ test("managed admission fails closed on an invalid snapshot and still stops at 2
   capacity.free = 40;
   await settle(watch);
   await watch.close();
-  assert.equal(f.imports.length, 1);
-  assert.equal(f.agents.length, 2000);
+  assert.equal(f.imports.length, 2);
+  assert.equal(f.agents.length, 2001);
 });
 
-test("restore and watcher share the final record at 1999 and preserve queued work", async () => {
+test("restore and watcher serialize at 1999 and preserve queued work", async () => {
   const { restore } = await import("./restore.mjs");
   const { mkdir, link } = await import("node:fs/promises");
   const f = await fixture();
@@ -700,17 +704,15 @@ test("restore and watcher share the final record at 1999 and preserve queued wor
   });
   assert.equal(results[0].state, "imported");
   assert.equal(attempts, 1);
-  await settle(watch);
   assert.equal(f.agents.length, 2000);
   assert.equal(f.imports.length, 0);
   assert.ok(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root]);
-  f.agents.shift();
   await settle(watch);
   await watch.close();
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
 });
 
-test("a timed-out import still owns record 2000 across watcher restart until the daemon commits", async () => {
+test("a timed-out import still reserves the last bridge slot across watcher restart until the daemon commits", async () => {
   const f = await fixture();
   f.live(1999, "claude");
   const late = f.root(owned, NOW - 1);
@@ -723,17 +725,16 @@ test("a timed-out import still owns record 2000 across watcher restart until the
     commit = () => f.exec(command, args);
     return { code: -1, stdout: "", stderr: "timeout" };
   } });
-  const watch = managed(f, { free: 40 });
+  const watch = managed(f, { free: 1 });
   await watch.tick();
   await watch.close();
-  const restarted = managed(f, { free: 40 });
+  const restarted = managed(f, { free: 1 });
   await settle(restarted);
   assert.deepEqual(attempts, [late]);
   assert.equal(f.imports.length, 0);
   await commit();
   await settle(restarted);
-  assert.equal(f.agents.length, 2000);
-  f.agents.shift();
+  assert.equal(f.agents.length, 2001);
   await settle(restarted);
   await restarted.close();
   assert.deepEqual(f.imports.map(i => i.sessionId), [late, waiting]);
@@ -785,19 +786,18 @@ test("a rejected restore lane retains the lock until the sibling finishes", asyn
   assert.equal((await restoreSessions(f, ["other"], () => ok({})))[0].state, "imported");
 });
 
-test("restore timeout reserves the last record against watcher dispatch until visible", async () => {
+test("restore timeout reserves the last bridge slot against watcher dispatch until visible", async () => {
   const f = await fixture();
   f.live(1999, "claude");
   const root = f.root(owned, NOW - 1);
   const results = await restoreSessions(f, ["s0"], () => ({ code: -1 }));
   assert.equal(results[0].state, "import_failed");
-  const watch = managed(f, { free: 40 });
+  const watch = managed(f, { free: 1 });
   await settle(watch);
   assert.equal(f.imports.length, 0);
   f.live(1, "worker");
   await settle(watch);
-  assert.equal(f.agents.length, 2000);
-  f.agents.shift();
+  assert.equal(f.agents.length, 2001);
   await settle(watch);
   await watch.close();
   assert.deepEqual(f.imports.map(i => i.sessionId), [root]);
@@ -815,7 +815,7 @@ async function history(f, count) {
 
 const freeSlot = () => ok({ free: 1, limit: 40, contention: owned });
 
-test("restore counts native creation before or during its probe, and imports once without it", async () => {
+test("restore tolerates native creation before or during its probe, and imports once without it", async () => {
   const { restore } = await import("./restore.mjs");
   const { rm } = await import("node:fs/promises");
   const f = await fixture();
@@ -838,10 +838,10 @@ test("restore counts native creation before or during its probe, and imports onc
         return ok({});
       },
     });
-    assert.equal(attempts, Number(timing === "never"), timing);
-    assert.equal(result.state, attempts ? "imported" : "capacity");
-    assert.equal((await readdir(dir)).length, 2000);
-    if (!attempts) await rm(file);
+    assert.equal(attempts, 1, timing);
+    assert.equal(result.state, "imported");
+    assert.equal((await readdir(dir)).length, timing === "never" ? 2000 : 2001);
+    if (timing !== "never") await rm(file);
   }
 });
 
@@ -870,7 +870,7 @@ test("a moved hex alias does not block older managed imports, and is rechecked u
     } });
     await settle(watch);
     await watch.close();
-    assert.deepEqual(f.imports.map(item => item.sessionId), changed === "full" ? [] : changed ? [older] : [root, older]);
+    assert.deepEqual(f.imports.map(item => item.sessionId), changed === true ? [older] : [root, older]);
   }
 });
 
@@ -895,7 +895,7 @@ test("watcher recounts after the final probe, including native and same-thread c
     await watch.tick();
     await watch.close();
     assert.equal(probes, 2);
-    assert.equal(f.imports.length, 0);
+    assert.equal(f.imports.length, same ? 0 : 1);
   }
 });
 
@@ -979,11 +979,11 @@ test("fallback inbox import sees a native record created during its probe", asyn
       await writeFile(join(dir, "native.json"), JSON.stringify({ provider: "claude" }));
       return freeSlot();
     }
-    if (args[0] === "import") imports++;
+    if (args[0] === "import") { imports++; return ok({ agentId: owned }); }
     return ok([]);
   } });
-  await assert.rejects(push({}), /inbox import deferred/);
-  assert.equal(imports, 0);
+  await push({ mentioning_author: owner, mentioned_key: owner, preview: "", channel: owned });
+  assert.equal(imports, 1);
 });
 
 test("a stalled final history read releases restore's lock without a late dispatch", { timeout: 3000 }, async () => {
@@ -1058,8 +1058,8 @@ test("restore sees an archived native record created during working directory re
   assert.deepEqual(calls, []);
   await writeFile(join(dir, "native.json"), JSON.stringify({ provider: "claude", archivedAt: "2026-01-01" }));
   resume.resolve();
-  assert.equal((await pass)[0].state, "capacity");
-  assert.deepEqual(calls, ["buzz"]);
+  assert.equal((await pass)[0].state, "imported");
+  assert.deepEqual(calls, ["buzz", "paseo"]);
 });
 
 test("later restore lanes recount after the previous pair and a native writer commit", async () => {
@@ -1074,18 +1074,18 @@ test("later restore lanes recount after the previous pair and a native writer co
       if (command === "buzz") return ok({ free: 3, limit: 40, contention: owned });
       const sessionId = args.at(-1);
       launched.push(sessionId);
-      if (sessionId === "first") await writeFile(join(dir, "native.json"), JSON.stringify({ provider: "claude" }));
+      if (sessionId === "first") await writeFile(join(dir, "native.json"), JSON.stringify({ persistence: { provider: "worker", sessionId: "waiting" } }));
       await writeFile(join(dir, sessionId + ".json"), JSON.stringify({ persistence: { provider: "worker", sessionId } }));
       return ok({});
     },
   });
   assert.deepEqual(launched, ["first", "second"]);
   assert.equal((await readdir(dir)).length, 2000);
-  assert.equal(results[2].state, "capacity");
-  assert.deepEqual(failures(results).get("worker").sessions.map(s => s.sessionId), ["waiting"]);
+  assert.equal(results[2].state, "known");
+  assert.equal(failures(results).size, 0);
 });
 
-test("an independent native commit after dispatch can cross 2000 and further automatic work defers", async () => {
+test("an independent native commit after dispatch can cross 2000 and automatic work continues", async () => {
   const f = await fixture();
   const dir = await history(f, 1999);
   const dispatched = Promise.withResolvers(), commit = Promise.withResolvers();
@@ -1101,8 +1101,8 @@ test("an independent native commit after dispatch can cross 2000 and further aut
   assert.equal((await pass)[0].state, "imported");
   assert.equal((await readdir(dir)).length, 2001);
   let launches = 0;
-  await assert.rejects(restoreSessions(f, ["later"], () => { launches++; return ok({}); }), /scan budget/);
-  assert.equal(launches, 0);
+  assert.equal((await restoreSessions(f, ["later"], () => { launches++; return ok({}); }))[0].state, "imported");
+  assert.equal(launches, 1);
 });
 
 test("incomplete records defer restore until the duplicate can be identified", async () => {
@@ -1456,4 +1456,40 @@ test("three member instances discover shared conversations without mentions, eve
   assert.equal(clients[2].f.reads.length, before);
   assert.equal(clients[3].f.reads.length, 0);
   assert.deepEqual(clients.map(({ f }) => f.imports.length), [3, 3, 2, 0]);
+});
+
+test("managed recount resumes beyond one slice with free capacity and never imports twice", async () => {
+  const f = await fixture();
+  f.live(10001, "claude");
+  const root = f.root(owned, NOW - 1);
+  const capacity = { free: 0 };
+  const watch = managed(f, capacity);
+  await settle(watch);
+  assert.equal(f.imports.length, 0);
+  capacity.free = 2;
+  await watch.tick();
+  assert.equal(f.imports.length, 0);
+  await settle(watch);
+  await watch.close();
+  assert.deepEqual(f.imports.map(i => i.sessionId), [root]);
+});
+
+test("pending root survives restart even with other slots free", async () => {
+  const f = await fixture();
+  const root = f.root(owned, NOW - 1);
+  let attempts = 0;
+  f.threads = createThreads({ owner, home, exec: (command, args) => {
+    if (command !== "paseo") return f.exec(command, args);
+    attempts++;
+    return { code: -1, stderr: "timeout" };
+  } });
+  const first = managed(f, { free: 40 });
+  await first.tick();
+  await first.close();
+  f.clock += 3600_000;
+  const restarted = managed(f, { free: 40 });
+  await settle(restarted);
+  await restarted.close();
+  assert.equal(attempts, 1);
+  assert.ok(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root]);
 });

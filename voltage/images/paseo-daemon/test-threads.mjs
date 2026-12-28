@@ -1256,3 +1256,63 @@ console.log("test-threads: ok");
   assert.deepEqual(skipped, { agentId: null, imported: false, background: true });
   assert.equal(f2.imports.length, 0, "owner-authored Order Up worker thread must not auto-import into foreground");
 }
+
+function largeHome(count) {
+  const f = fixture();
+  f.agents = Array.from({ length: count }, (_, i) => ({
+    id: `native-${i}`, provider: "native", metadata: {}, archivedAt: i % 2 ? "old" : null,
+    persistence: { provider: "native", sessionId: String(i) },
+  }));
+  return f;
+}
+
+for (const size of [1999, 2000, 2001, 2085, 10001]) {
+  test(`Open at ${size} records prefers the last live binding and revalidates repeat opens`, async () => {
+    const f = largeHome(size);
+    f.events[root].pubkey = owner;
+    f.events[root].tags.push(["d", `buzz-acp:${alias}`]);
+    const live = { id: "live", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+      persistence: { provider: PROVIDER, sessionId: root } };
+    f.agents[size - 2] = { ...live, id: "old", archivedAt: "old", persistence: { provider: PROVIDER, sessionId: alias } };
+    f.agents[size - 1] = live;
+    const open = () => f.threads.open({ channel, root }, f.paseo);
+    assert.equal((await open()).agentId, live.id);
+    const list = f.paseo.agents.list;
+    f.paseo.agents.list = () => assert.fail("verified repeat needs no list");
+    assert.equal((await open()).agentId, live.id);
+    f.paseo.agents.list = list;
+    live.metadata[THREAD_KEY] = `buzz://message?channel=${other}&id=${hex(99)}`;
+    await assert.rejects(open(), /moved/);
+    assert.equal(f.imports.length, 0);
+  });
+}
+
+test("resumed missing and archived opens import only once after a complete search", async () => {
+  for (const archived of [true, false]) {
+    const f = largeHome(13001);
+    if (archived) f.agents[500] = { id: "archive", provider: PROVIDER, cwd: home, archivedAt: "old",
+      metadata: {}, persistence: { provider: PROVIDER, sessionId: root } };
+    const open = () => f.threads.open({ channel, root }, f.paseo);
+    await assert.rejects(open(), /Retry to continue/);
+    assert.equal(f.imports.length, 0);
+    const [a, b] = await Promise.all([open(), open()]);
+    assert.equal(a.agentId, archived ? "archive" : "agent-1");
+    assert.deepEqual(a, b);
+    assert.equal(f.imports.length, 1);
+    assert.equal(f.agents.filter(agent => agent.persistence.sessionId === root && !agent.archivedAt).length, 1);
+  }
+});
+
+test("invalidated continuation, changed generation and truncated totals cannot authorize import", async () => {
+  const f = largeHome(13001);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  f.agents[0].id = "replaced";
+  await assert.rejects(open(), /history changed/);
+  const list = f.paseo.agents.list;
+  f.paseo.agents.list = async query => ({ ...await list(query), sync: { generation: query.page.cursor ?? "first" } });
+  await assert.rejects(open(), /history changed/);
+  f.paseo.agents.list = async () => ({ entries: [], pageInfo: { hasMore: false, totalCount: 1 } });
+  await assert.rejects(open(), /history changed/);
+  assert.equal(f.imports.length, 0);
+});

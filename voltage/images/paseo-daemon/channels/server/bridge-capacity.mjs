@@ -7,7 +7,6 @@ const configuredMaxBridges = Number.parseInt(process.env.BUZZ_MAX_BRIDGES ?? "",
 export const MAX_BRIDGES = Number.isInteger(configuredMaxBridges) && configuredMaxBridges > 0
   ? configuredMaxBridges
   : 10000;
-export const MAX_RECORDS = 2000;
 
 // Race only reads. The losing continuation has no journal or dispatch access.
 export async function boundedRead(read, timeoutMs = 10_000, stop) {
@@ -58,9 +57,11 @@ export async function withImportLock(paseoHome, work) {
     journal = new DatabaseSync(`${paseoHome}/buzz-import-pending.sqlite`);
     journal.exec("CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY)");
     const remove = journal.prepare("DELETE FROM pending WHERE id = ?");
+    const pending = new Set(journal.prepare("SELECT id FROM pending ORDER BY id").all().map(row => row.id));
     return await work({
+      version: digest([...pending].join("")),
+      pending: key => pending.size > 0 && pending.has(digest(key)),
       reconcile(sessions) {
-        const pending = new Set(journal.prepare("SELECT id FROM pending").all().map(row => row.id));
         for (const session of sessions) {
           if (!pending.size) break;
           const id = digest(session);
@@ -68,9 +69,10 @@ export async function withImportLock(paseoHome, work) {
         }
         return pending.size;
       },
-      async dispatch(provider, sessionId, launch, { json = false } = {}) {
+      async dispatch(provider, sessionId, launch, { json = false, contention, exec, signal } = {}) {
         const id = digest(`${provider}\0${sessionId}`);
         const { changes } = journal.prepare("INSERT OR IGNORE INTO pending VALUES (?)").run(id);
+        pending.add(id);
         // A failed spawn must never cancel a previous uncertain attempt.
         const result = await launch();
         let confirmed = result.code === 0;
@@ -80,7 +82,14 @@ export async function withImportLock(paseoHome, work) {
             confirmed = typeof id === "string" && !!id;
           } catch { confirmed = false; }
         }
-        if (confirmed || (changes && result.notStarted)) remove.run(id);
+        // A rejected bridge launch is retryable after contention. Never
+        // infer rejection from timeout, process death or malformed success.
+        const rejected = changes && result.code === 1 && contention &&
+          (await bridgeCapacity(exec, signal)).contention !== contention;
+        if (confirmed || (changes && result.notStarted) || rejected) {
+          remove.run(id);
+          pending.delete(id);
+        }
         return result;
       },
     });

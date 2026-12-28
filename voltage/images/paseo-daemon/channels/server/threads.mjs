@@ -5,6 +5,7 @@
 // daemon the same import request, and the bridge's `session/load` replays the
 // thread from its root id. The plugin process is a fork of the daemon, so the
 // CLI reaches it with the daemon's own PASEO_HOME.
+import { pageSearch } from "./agent-pages.mjs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { rootWorkspace, run, threadRoot } from "./activity.mjs";
@@ -18,7 +19,6 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALIAS = /^buzz-acp:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const IMPORT_TIMEOUT_MS = 60_000;
 const AGENT_PAGE = 200;
-const AGENT_PAGES = 10;
 const MAX_MEMBERS = 1000;
 const PROFILE_BATCH = 200;
 /** Requests that run CLI helpers at once, and requests that may wait for a slot. */
@@ -75,6 +75,8 @@ function parse(what, stdout) {
  * until its helpers finish; `close()` stops them all.
  */
 export function createThreads({ owner, exec = run, home = homedir(), providers = reusedProviders(), startupReceiptLookup }) {
+  const pages = pageSearch();
+  const hits = new Map();
   const opening = new Map();
   const reading = new Map();
   const waiting = [];
@@ -213,7 +215,8 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
   /** The thread's agent, preferring a live one to an archived one; null when there is none. */
   const findAgent = async (paseo, sessions, channel, worker = false, revive = true, { recovering, aliasFound } = {}) => {
     const thread = `buzz://message?channel=${channel}&id=${sessions[0]}`;
-    // Bound the entire search, including older pages of unrelated workers.
+    // Bound each slice, including older pages of unrelated workers.
+    const deadline = Date.now() + 9_000;
     const { check, read } = readBudget(stopping.signal);
     const abandoned = worker && !recovering && startupReceiptLookup ? await read(startupReceiptLookup) : undefined;
     let remaining = 128;
@@ -221,11 +224,25 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       if (--remaining < 0) throw new Error("Worker search incomplete. Try again.");
       return read(run);
     };
-    let moved = false, unresolved = false;
-    let cursor, archived = null;
-    for (let page = 0; page < AGENT_PAGES; page++) {
-      const listed = await read(() => paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } }));
-      const entries = [...(listed?.entries ?? [])];
+    const key = JSON.stringify([channel, sessions, worker, revive, !!recovering]);
+    // Only index verified foreground bindings. A stale hint can never prove absence.
+    const hint = hits.get(key);
+    if (hint) {
+      hits.delete(key);
+      const live = await liveBinding(paseo, hint, { read, ordinaryRoot: sessions[0] }).catch(() => null);
+      check();
+      if (live && (live.recorded === thread || (!live.recorded &&
+          sessionIdOf(live.current.persistence) === sessions[0] &&
+          (!live.current.metadata?.[CHANNEL_KEY] || live.current.metadata[CHANNEL_KEY] === channel))) &&
+          !live.pending && live.current.provider === PROVIDER &&
+          live.current.persistence?.provider === PROVIDER && !isOrderUpManagedAgent(live.current)) {
+        hits.set(key, hint);
+        return live.current;
+      }
+    }
+    for await (const { entries: rows, state, last, suspend } of pages(paseo, key, read, AGENT_PAGE, { archived: null })) {
+      let { moved, unresolved, archived } = state;
+      const entries = [...rows];
       // Reconcile the exact import before any timeline work. An unrelated
       // stalled alias must not hide a committed session on a later page.
       if (recovering) {
@@ -236,8 +253,13 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       }
       const priority = ({ agent }) => storedThread(agent) === thread || sessions.includes(sessionIdOf(agent?.persistence));
       if (worker) entries.sort((a, b) => Number(priority(b)) - Number(priority(a)));
-      for (const { agent } of entries) {
+      for (let index = state.offset ?? 0; index < entries.length; index++) {
+        const { agent } = entries[index];
         check();
+        if (Date.now() >= deadline) {
+          Object.assign(state, { moved, unresolved, archived, offset: index });
+          suspend("Session search incomplete. Retry to continue.");
+        }
         const handle = agent?.persistence;
         // Order Up managed workers live in background workspaces and must never
         // be revived or duplicated into visible foreground sessions.
@@ -257,7 +279,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         // Even idle bridges can be ahead of the metadata recorder. A failed
         // read must not hide a later verified match or allow a duplicate import.
         const handles = [sessionIdOf(handle), handle?.nativeHandle];
-        if (!dedicated && HEX64.test(sessions[1]) && handles.includes(sessions[1])) aliasFound?.(agent);
+        if (!dedicated && HEX64.test(sessions[1]) && handles.includes(sessions[1])) state.alias = agent;
         const matches = handles.some((id) => sessions.includes(id));
         let recorded = storedThread(agent);
         if (!agent.archivedAt && (worker || matches || recorded === thread)) {
@@ -281,7 +303,10 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
             check();
             // A failed switch cannot own an unrelated relay root. Only a
             // matching route, native handle or trusted alias can collide.
-            if (remaining < 0) throw new Error("Worker search incomplete. Try again.");
+            if (remaining < 0) {
+              Object.assign(state, { moved, unresolved, archived, offset: index });
+              suspend("Worker search incomplete. Retry to continue.");
+            }
             // A later unconfirmed switch can obscure the original marker.
             // Keep that child as a collision until its route is known.
             if (collision || recorded === thread || matches || abandoned?.(agent.id, thread)) unresolved = true;
@@ -310,21 +335,26 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
           moved ||= sessionIdOf(handle) === sessions[0] || handle.nativeHandle === sessions[0];
           continue;
         }
-        if (!agent.archivedAt) return agent;
+        if (!agent.archivedAt) {
+          if (!worker && (recorded === thread || sessionIdOf(handle) === sessions[0])) {
+            if (hits.size >= 256) hits.delete(hits.keys().next().value);
+            hits.set(key, agent.id);
+          }
+          return agent;
+        }
         // A live chat can follow /fresh while an archived one loads from
         // its original handle. Never replay another root on revival.
         if (!revive || sessionIdOf(handle) === sessions[0]) archived ??= agent;
         else if (handle.nativeHandle === sessions[0]) moved = true;
       }
-      if (!listed?.pageInfo?.hasMore) {
+      if (last) {
+        if (state.alias) aliasFound?.(state.alias);
         if (unresolved) throw new Error("Worker binding unavailable. Try again.");
         if (moved && !archived) throw new Error("This session has moved to another thread. Refresh the handoff.");
         return archived;
       }
-      cursor = listed.pageInfo.nextCursor;
-      if (!cursor) throw new Error("the Paseo agent list did not advance");
+      Object.assign(state, { moved, unresolved, archived, offset: 0 });
     }
-    throw new Error(`more than ${AGENT_PAGES * AGENT_PAGE} Paseo agents; archive old sessions and retry`);
   };
 
   /**
@@ -368,7 +398,10 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       agent = live.current;
       const exact = sessionIdOf(agent.persistence);
       const ordinary = !worker && !imported && exact === sessionId && (exact === root || UUID.test(exact));
-      if (agent.provider !== PROVIDER || (live.recorded ? live.recorded !== link :
+      if (isOrderUpManagedAgent(agent) || agent.provider !== PROVIDER ||
+          (agent.persistence?.provider && agent.persistence.provider !== PROVIDER) ||
+          (!live.recorded && agent.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel) ||
+          (live.recorded ? live.recorded !== link :
           !ordinary && (agent.activeTurn || exact !== root))) {
         throw new Error("Worker binding changed. Try again.");
       }
