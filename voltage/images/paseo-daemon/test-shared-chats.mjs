@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
 import path from "node:path";
@@ -63,7 +63,11 @@ async function world(t, options = {}) {
     throw new Error(`unexpected ${command} ${args.join(" ")}`);
   };
   w.say = (type, text, turnId) => { w.seq += 1; w.entries.push({ seqStart: w.seq, seqEnd: w.seq, turnId, item: { type, text } }); };
-  const api = { agents: { ref: () => ({
+  w.visit = "visit-2";
+  w.projects = [{ projectId: "prj_1", projectRootPath: "/home/x/workspaces/engineering" }, { projectId: "prj_2", projectRootPath: "/home/x/workspaces/@x" }];
+  const api = { projects: { list: async () => ({ projects: w.projects }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ metadata: { "buzz-chat-share-visit": w.visit } }) }) },
+    agents: { ref: () => ({
     refresh: async () => ({ agent: w.agent }),
     timeline: { refetch: async () => ({ epoch: w.epoch, entries: w.entries, hasOlder: false }) },
   }) } };
@@ -81,6 +85,9 @@ async function world(t, options = {}) {
   w.end = (turnId) => hooks.get("agent.turn.after")({ agent: w.agent, turnId, outcome: { kind: "completed" } }, { paseo: api });
   w.turn = async (turnId, ask, answer) => { w.say("user_message", ask, turnId); w.say("tool_call", "TOOL OUTPUT", turnId); w.say("assistant_message", answer, turnId); await w.end(turnId); };
   w.set = (shared) => w.chats.set("chat", shared, api);
+  w.offer = (projectId, provider = "claude") => w.chats.offer({ projectId, provider }, api);
+  w.open = (request = {}, choice = {}) => hooks.get("agent.open.before")({ request: { agentId: "chat", workspaceId: "wks_1", provider: w.agent.provider, cwd: w.agent.cwd, reason: "create", background: false,
+    metadata: { "buzz-chat-share": { visit: "visit-2", channel: CHANNEL, provider: "claude", ...choice } }, ...request } }, { paseo: api });
   w.view = () => w.chats.state("chat", api);
   w.archive = () => hooks.get("agent.archive.after")({ agent: w.agent });
   w.poll = async () => { w.now += 15_000; await w.chats.tick(); };
@@ -98,6 +105,65 @@ const event = (id, pubkey, root, content, created_at, tags) => ({ id, pubkey, ki
 test("the credential rules match the recorder's copy", () => {
   assert.equal(copy.scrub.toString(), recorder.scrub.toString());
   assert.equal(copy.isNativeAssistant.toString(), recorder.isNativeAssistant.toString());
+});
+
+test("a new chat with no choice is private", async (t) => {
+  const w = await world(t);
+  await w.open({ metadata: {} });
+  await w.turn("t1", "first question", "first answer");
+  assert.deepEqual(w.texts(), []);
+  assert.equal((await w.view()).shared, false);
+});
+
+test("a new chat chosen as Shared posts its first message and answer to one thread", async (t) => {
+  const w = await world(t);
+  await w.open();
+  assert.deepEqual(w.texts(), [], "nothing is posted before the first prompt");
+  assert.equal((await w.view()).shared, true);
+  await w.turn("t1", "first question", "first answer");
+  assert.deepEqual(w.texts(), ["first question", "Assistant: first answer"]);
+  assert.equal(w.posts[0].metadata.root, undefined);
+  assert.equal(w.posts[1].metadata.root, w.posts[0].id);
+  // A repeated open of the same chat keeps its thread and posts nothing again.
+  await w.open();
+  w.open({ reason: "resume" });
+  await w.turn("t2", "more", "sure");
+  assert.deepEqual(w.texts().slice(2), ["more", "Assistant: sure"]);
+  assert.equal(w.posts[2].metadata.root, w.posts[0].id);
+});
+
+test("a retry replaces the chat that never posted", async (t) => {
+  const w = await world(t);
+  await w.open({ agentId: "failed" });
+  await w.open();
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(w.stateFile, "utf8")).chats), ["chat"]);
+});
+
+test("a choice from another visit or provider stays private", async (t) => {
+  const w = await world(t);
+  await w.open({}, { visit: "visit-1" });
+  await w.open({}, { provider: "codex" });
+  await w.turn("t1", "first question", "first answer");
+  assert.deepEqual(w.texts(), []);
+});
+
+test("a chat that cannot be shared is not created", async (t) => {
+  const w = await world(t);
+  const refused = /your message was not sent/;
+  await assert.rejects(w.open({}, { channel: OTHER }), refused);
+  await assert.rejects(w.open({ cwd: "/home/x/workspaces/@x" }, { channel: OTHER }), refused, "a workspace the owner cannot post in");
+  await assert.rejects(w.open({ background: true }), refused);
+  await mkdir(`${w.stateFile}.tmp`);
+  await assert.rejects(w.open(), refused, "an unsaved choice");
+  assert.equal((await w.view()).shared, false);
+});
+
+test("Shared is offered only to an assistant in a workspace with one channel the owner can post in", async (t) => {
+  const w = await world(t);
+  assert.deepEqual(await w.offer("prj_1"), { available: true, workspace: "engineering", channel: CHANNEL, people: ["Sam"] });
+  for (const [project, provider] of [["prj_1", "buzz-threads"], ["prj_2", "claude"], ["prj_3", "claude"]]) {
+    assert.equal((await w.offer(project, provider)).available, false, `${project} ${provider}`);
+  }
 });
 
 test("a chat stays private until it is shared, and nothing earlier is posted", async (t) => {

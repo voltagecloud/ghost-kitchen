@@ -15,6 +15,7 @@ import { run, threadRoot } from "./activity.mjs";
 import { isTagged } from "../shared/progress.mjs";
 import { createReplyStream } from "./reply-stream.mjs";
 import { isNativeAssistant, scrub, utf8Prefix } from "./scrub.mjs";
+import { SHARE_KEY, VISIT_KEY } from "../shared/share-new.mjs";
 
 const VERSION = 1;
 /** How often to read while the reply stream is down or work is left over. */
@@ -29,6 +30,7 @@ export const OVERLAP_SECS = 120;
 export const MAX_UNATTENDED = 30;
 const HOUR_SECS = 60 * 60;
 const MAX_CHATS = 64;
+const UNSTARTED_SECS = 24 * 60 * 60;
 const MAX_SEEN = 1024;
 const MAX_INJECTED = 256;
 const MAX_ATTEMPTS = 5;
@@ -153,6 +155,49 @@ export function createSharedChats({
     const directory = path.basename(agent.cwd);
     const matches = (await bound()).filter((entry) => entry.directory === directory && entry.can_post !== false);
     return matches.length === 1 ? matches[0] : null;
+  };
+
+  /** Make room for one more chat: a private one gives up its slot, oldest first. */
+  const reserve = () => {
+    if (Object.keys(state.chats).length < MAX_CHATS) return;
+    // So does a chat born shared that posted nothing for a day: its creation likely failed.
+    const unused = (chat) => !chat.shared || (chat.born && !chat.root && !chat.outbox.length && secs() - chat.since > UNSTARTED_SECS);
+    const idle = Object.entries(state.chats).filter(([, chat]) => unused(chat)).sort(([, a], [, b]) => a.cursor - b.cursor)[0];
+    if (!idle) throw new Error(`At most ${MAX_CHATS} chats can be shared at once.`);
+    delete state.chats[idle[0]];
+  };
+
+  /**
+   * Turn sharing on for a chat that is being created with Shared chosen on the
+   * New workspace screen. It runs before the provider opens, so a throw stops
+   * the creation and the first prompt is never sent.
+   */
+  const born = ({ agentId, workspaceId, provider, cwd, background, metadata }) => {
+    const choice = metadata?.[SHARE_KEY];
+    if (!record(choice)) return;
+    return serialize(async () => {
+      // A choice from an earlier visit of the screen, or for another provider, is not a choice.
+      const stored = workspaceId ? (await paseo.workspaces.ref(workspaceId).refresh())?.metadata : null;
+      if (!workspaceId || stored?.[VISIT_KEY] !== choice.visit || provider !== choice.provider) return;
+      await ensure();
+      if (state.chats[agentId]) return;
+      const workspace = !background && isNativeAssistant(provider) ? await workspaceOf({ cwd }) : null;
+      if (workspace?.channel.toLowerCase() !== choice.channel) {
+        throw new Error("This chat cannot be shared with the chosen workspace.");
+      }
+      // An earlier try in this workspace that never posted was replaced by this one.
+      for (const [id, chat] of Object.entries(state.chats)) if (chat.born === workspaceId && !chat.root && !chat.outbox.length) delete state.chats[id];
+      reserve();
+      // Nothing is in the chat yet, so all of it is shared: there is no epoch to skip.
+      state.chats[agentId] = {
+        channel: choice.channel, root: null, sequence: 0, createdAt: 0, shared: true, lastSeq: 0, cursor: secs(), since: secs(),
+        seen: {}, injected: [], turns: [], outbox: [], inbox: [], born: workspaceId,
+      };
+      try { await save(); } catch (error) { delete state.chats[agentId]; throw error; }
+    }).catch((error) => {
+      log(`shared chat not started: ${error?.message ?? error}`);
+      throw new Error("Sharing could not be turned on, so your message was not sent. Try again, or choose Private.");
+    });
   };
 
   const view = (chat) => ({
@@ -391,11 +436,7 @@ export function createSharedChats({
       const workspace = await workspaceOf(agent);
       if (!workspace) throw new Error("This chat is not in a workspace you can post to.");
       const channel = workspace.channel.toLowerCase();
-      if (!existing && Object.keys(state.chats).length >= MAX_CHATS) {
-        const idle = Object.entries(state.chats).filter(([, chat]) => !chat.shared).sort(([, a], [, b]) => a.cursor - b.cursor)[0];
-        if (!idle) throw new Error(`At most ${MAX_CHATS} chats can be shared at once.`);
-        delete state.chats[idle[0]];
-      }
+      if (!existing) reserve();
       // Everything up to here, and the answer being written now, stays private.
       const { epoch, last } = await timeline(agentId, Infinity);
       const same = existing?.channel === channel ? existing : null;
@@ -407,6 +448,17 @@ export function createSharedChats({
       await save();
       follow();
       return describe(agentId);
+    }); },
+    /** Whether a chat of `provider` in this project can start out shared, and with whom. */
+    offer: ({ projectId, provider }, api) => { attach(api); return serialize(async () => {
+      let workspace = null;
+      if (isNativeAssistant(provider)) {
+        const { projects } = await paseo.projects.list();
+        const project = projects.find((entry) => entry.projectId === projectId);
+        workspace = project ? await workspaceOf({ cwd: project.projectRootPath }) : null;
+      }
+      return { available: workspace !== null, workspace: workspace?.name ?? null,
+        channel: workspace?.channel.toLowerCase() ?? null, people: [...new Set(people.values())] };
     }); },
     register(server) {
       const stops = [
@@ -421,7 +473,11 @@ export function createSharedChats({
           if (state.chats[agent.id]) { delete state.chats[agent.id]; await save(); follow(); }
         }).catch(() => log("shared chat archive not saved"))),
         // A restarted daemon has no API until a session opens.
-        server.addHook("agent.open.before", ({ request }, context) => { attach(context.paseo); return request; }),
+        server.addHook("agent.open.before", async ({ request }, context) => {
+          attach(context.paseo);
+          if (request.reason === "create") await born(request);
+          return request;
+        }),
       ];
       return () => { for (const end of stops) end(); };
     },

@@ -752,6 +752,12 @@ The plugin also provides a top-level **Board** (`buzz-board`) catch-up screen gr
 A personal assistant chat in a workspace shows a **Private** pill above the message box. It is visible only to its owner.
 Choose **Private → Share with <workspace>** to work on it with teammates. No other provider is needed.
 
+To share from the first message, use the **Private** choice above the message box on **New workspace** (on a phone it is in the composer's settings sheet) and pick **Shared with <workspace>**.
+It shows who can read the chat and who can direct the assistant. It is offered for an assistant provider when the chosen project is a workspace with exactly one channel you can post in, and the workspace is not a new worktree.
+Private is the default on every visit, and changing the project or provider returns to it. Sharing is saved before the first prompt: your first message starts the thread and the first answer joins it.
+If sharing cannot be turned on, the chat is not started and nothing is sent; the workspace Paseo already made keeps your draft, where you can try again or choose Private.
+Paseo names a new workspace from your first message in a separate private session, which can happen even when the send is refused.
+
 | | While the chat is shared |
 | --- | --- |
 | Posted to one thread in the workspace channel | The owner's new messages and the assistant's answers |

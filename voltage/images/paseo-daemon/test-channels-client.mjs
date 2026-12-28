@@ -25,6 +25,7 @@ const host = {
       throw new Error("Unexpected call to openExternalUrl");
     };
     export const useComposer = () => globalThis.draftComposer;
+    export const useNewWorkspace = () => globalThis.newWorkspaceSetup;
     export const useComposers = (query) => globalThis.mentionComposers(query);
     export const useAgent = (id, select) => select ? select(globalThis.taskAgent) : globalThis.taskAgent;
     export const usePaseo = () => globalThis.paseoHost;
@@ -1586,6 +1587,111 @@ test("an assistant chat shows Private, explains sharing, and switches both ways"
   await press("Make private");
   assert.equal(shown().label, "Private");
   assert.deepEqual(calls, [true, false]);
+});
+
+/** The New workspace screen: the plugin's two items over one composer and setup. */
+async function newWorkspace(t) {
+  const items = new Map(), asked = [];
+  const offers = { "home:claude": "engineering", "docs:claude": "docs" };
+  const app = fixture({ items, rpc: async (name, { projectId, provider }) => {
+    assert.equal(name, "chat.share-offer");
+    asked.push([projectId, provider]);
+    const workspace = offers[`${projectId}:${provider}`] ?? null;
+    return { available: workspace !== null, workspace, channel: workspace && id(workspace === "docs" ? 2 : 1), people: ["Alex"] };
+  } });
+  t.after(app.cleanup);
+  const screen = { projectId: "home", provider: "claude", isolation: "local", context: "new-workspace", compact: false, metadata: {}, workspaceMetadata: {} };
+  const Visit = app.newWorkspaceItems.get("buzz-share-new-chat").Component;
+  const Choice = items.get("buzz-share-new-chat").Component;
+  const patch = (target, change) => { for (const [key, value] of Object.entries(change)) { if (value === null) delete target[key]; else target[key] = value; } };
+  let tree;
+  const render = () => {
+    globalThis.newWorkspaceSetup = { project: { id: screen.projectId, name: screen.projectId }, isolation: screen.isolation, metadata: { ...screen.workspaceMetadata },
+      setMetadata: async (change) => { patch(screen.workspaceMetadata, change); } };
+    globalThis.draftComposer = { context: screen.context, agent: { provider: screen.provider, metadata: { ...screen.metadata } },
+      setMetadata: async (change) => { patch(screen.metadata, change); } };
+    return React.createElement(React.Fragment, null, React.createElement(Visit, { theme, layout: { compact: screen.compact } }), React.createElement(Choice, { theme }));
+  };
+  // The host renders again after each change; a few turns let effects and reads settle.
+  const settle = async () => { for (let i = 0; i < 4; i++) await act(async () => { tree.update(render()); await new Promise((resolve) => setImmediate(resolve)); }); };
+  const open = async () => { await act(async () => { tree = create(render()); }); await settle(); };
+  await open();
+  t.after(() => act(() => tree.unmount()));
+  const change = async (next) => { Object.assign(screen, next); await settle(); };
+  const pill = () => tree.root.findAllByType("ComposerPill")[0]?.props.label ?? null;
+  const share = async () => {
+    await act(async () => tree.root.findByType("ComposerPill").props.onPress());
+    await act(async () => tree.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel.startsWith("Shared with"))[0].props.onPress());
+    await settle();
+  };
+  return { screen, asked, change, pill, share, tree: () => tree, revisit: async () => { await act(() => tree.unmount()); await open(); } };
+}
+
+test("the New workspace screen starts private and offers Shared with its audience", async (t) => {
+  const w = await newWorkspace(t);
+  assert.equal(w.pill(), "Private");
+  assert.equal(w.screen.metadata["buzz-chat-share"], undefined, "private sends no choice");
+  await act(async () => w.tree().root.findByType("ComposerPill").props.onPress());
+  assert.match(textOf(w.tree().root), /Private: only you can see this chat.*Everyone in the engineering channel can read this chat.*Alex can answer and correct your assistant.*Tool activity and reasoning stay private/);
+  await w.share();
+  assert.equal(w.pill(), "Shared with engineering");
+  assert.equal(w.tree().root.findAllByProps({ testID: "buzz-share-new-audience" }).length, 0, "the dialog showed it on a wide screen");
+  await w.change({ compact: true });
+  assert.match(textOf(w.tree().root), /Shared with engineering\. Everyone in the engineering channel can read this chat/);
+  const choice = w.screen.metadata["buzz-chat-share"];
+  assert.deepEqual([choice.channel, choice.provider, choice.visit], [id(1), "claude", w.screen.workspaceMetadata["buzz-chat-share-visit"]]);
+});
+
+test("changing the workspace or provider resets the choice to private", async (t) => {
+  const w = await newWorkspace(t);
+  for (const [away, back, label] of [
+    [{ projectId: "docs" }, { projectId: "home" }, "Private"],
+    [{ provider: "codex" }, { provider: "claude" }, null],
+    [{ isolation: "worktree" }, { isolation: "local" }, null],
+  ]) {
+    await w.share();
+    await w.change(away);
+    assert.equal(w.pill(), label);
+    assert.equal(w.screen.metadata["buzz-chat-share"], undefined);
+    await w.change(back);
+    assert.equal(w.pill(), "Private");
+  }
+});
+
+test("an earlier Shared choice is not remembered on the next visit", async (t) => {
+  const w = await newWorkspace(t);
+  await w.share();
+  const before = w.screen.workspaceMetadata["buzz-chat-share-visit"];
+  await w.revisit();
+  assert.notEqual(w.screen.workspaceMetadata["buzz-chat-share-visit"], before);
+  assert.equal(w.pill(), "Private");
+  assert.equal(w.screen.metadata["buzz-chat-share"], undefined);
+});
+
+test("a project or provider that cannot be shared offers nothing", async (t) => {
+  const w = await newWorkspace(t);
+  await w.change({ projectId: "scratch" });
+  assert.equal(w.pill(), null);
+  await w.change({ projectId: "home", isolation: "worktree" });
+  assert.equal(w.pill(), null);
+});
+
+test("a retry in the workspace keeps the choice and can make it private", async (t) => {
+  const w = await newWorkspace(t);
+  await w.share();
+  await w.change({ context: "draft" });
+  assert.equal(w.pill(), "Shared with engineering", "the choice travels with the kept draft");
+  await w.change({ provider: "codex" });
+  assert.equal(w.pill(), null, "another provider resets the kept draft too");
+  assert.equal(w.screen.metadata["buzz-chat-share"], undefined);
+  await w.change({ context: "new-workspace", provider: "claude" });
+  await w.share();
+  await w.change({ context: "draft" });
+  await act(async () => w.tree().root.findByType("ComposerPill").props.onPress());
+  await act(async () => w.tree().root.findByProps({ accessibilityLabel: "Private" }).props.onPress());
+  await w.change({});
+  assert.equal(w.pill(), null);
+  assert.equal(w.screen.metadata["buzz-chat-share"], undefined);
 });
 
 test("a chat with no channel to share with shows no pill", async (t) => {
