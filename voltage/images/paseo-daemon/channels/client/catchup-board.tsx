@@ -14,7 +14,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import type { ActivitySnapshot, InboxSnapshot } from "../shared/contracts";
 import {
   BUCKET_META,
-  CATCHUP_BUCKETS,
+  type CatchupBucket as Bucket,
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
   groupCatchupCards,
@@ -44,7 +44,6 @@ import {
 export const BOARD_SCREEN = "buzz-board";
 
 type Colors = PluginScreenProps["theme"]["colors"];
-type Bucket = (typeof CATCHUP_BUCKETS)[number];
 type PhoneFilter = "catchup" | Bucket;
 type GroupBy = "priority" | "container" | "actor";
 
@@ -566,7 +565,7 @@ function CatchupCardView({
         numberOfLines={1}
         style={{ color: accent, fontSize: 11.5, fontWeight: "700", marginTop: 4 }}
       >
-        {card.statusLine}
+        {card.newResult ? "New result · " : ""}{card.statusLine}
       </Text>
 
       {/* Row 4: Inline Source of Truth OR 1-2 line delta / receipt */}
@@ -676,7 +675,36 @@ function CatchupCardView({
   );
 }
 
+function CardList({ cards, c, render }: {
+  cards: readonly Card[];
+  c: Colors;
+  render: (card: Card) => React.ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const team = cards.filter(card => card.teamActivity);
+  return (
+    <>
+      {cards.filter(card => !card.teamActivity).map(render)}
+      {team.length > 0 && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Team activity, ${team.length} ${team.length === 1 ? "thread" : "threads"}`}
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded(value => !value)}
+          style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 6 }}
+        >
+          <Text style={{ color: c.foreground, fontWeight: "600" }}>
+            {expanded ? "▾" : "▸"} Team activity ({team.length})
+          </Text>
+        </Pressable>
+      )}
+      {expanded && team.map(render)}
+    </>
+  );
+}
+
 function DesktopColumns({
+  buckets,
   lane,
   showContainer,
   busyKeys,
@@ -688,6 +716,7 @@ function DesktopColumns({
   onUncheck,
   onOpenUrl,
 }: {
+  buckets: readonly Bucket[];
   lane: Lane;
   showContainer: boolean;
   busyKeys: ReadonlySet<string>;
@@ -701,7 +730,7 @@ function DesktopColumns({
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
-      {CATCHUP_BUCKETS.map((bucket, idx) => {
+      {buckets.map((bucket, idx) => {
         const meta = BUCKET_META[bucket];
         const items = lane.byBucket[bucket];
         const tone = toneColor(meta.tone, c);
@@ -753,7 +782,7 @@ function DesktopColumns({
                 {meta.emptyText}
               </Text>
             ) : (
-              items.map((card) => (
+              <CardList cards={items} c={c} render={(card) => (
                 <CatchupCardView
                   key={card.key}
                   card={card}
@@ -772,7 +801,7 @@ function DesktopColumns({
                   onUncheck={onUncheck}
                   onOpenUrl={onOpenUrl}
                 />
-              ))
+              )} />
             )}
           </View>
         );
@@ -825,7 +854,7 @@ export function contributeCatchupBoard(
     const nowSecs = useNowSecs();
     const state = useBoardStore();
     const { linkedBindings, runOpeners, runOpenError } = useBoardLinkedRuns(host?.id ?? "");
-    const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>("catchup");
+    const [selectedFilter, setPhoneFilter] = useState<PhoneFilter>("catchup");
     const [userGroupBy, setUserGroupBy] = useState<GroupBy | null>(null);
     const [showEngineering, setShowEngineering] = useState(false);
     const [failedExternalUrl, setFailedExternalUrl] = useState<string | null>(null);
@@ -901,6 +930,8 @@ export function contributeCatchupBoard(
       ...(model.hasPersonaActors ? [{ id: "actor" as const, label: "By persona" }] : []),
     ];
 
+    const phoneFilter = selectedFilter === "ready_to_check" && !model.buckets.includes(selectedFilter)
+      ? "catchup" : selectedFilter;
     const phonePills: ReadonlyArray<{
       readonly id: PhoneFilter;
       readonly label: string;
@@ -908,7 +939,7 @@ export function contributeCatchupBoard(
       readonly tone: string;
     }> = [
       { id: "catchup", label: "Catch up", count: model.catchupCount, tone: "accent" },
-      ...CATCHUP_BUCKETS.map((id) => ({
+      ...model.buckets.map((id) => ({
         id, label: BUCKET_META[id].shortLabel, count: model.counts[id], tone: BUCKET_META[id].tone,
       })),
     ];
@@ -1136,7 +1167,7 @@ export function contributeCatchupBoard(
               </View>
             ) : (
               <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-                {CATCHUP_BUCKETS.map((id) =>
+                {model.buckets.map((id) =>
                   `${model.counts[id]} ${id === "in_progress" ? "active" : BUCKET_META[id].label.toLowerCase()}`
                 ).join(" · ")}
               </Text>
@@ -1200,7 +1231,7 @@ export function contributeCatchupBoard(
                   ✓ All caught up
                 </Text>
                 <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 3 }}>
-                  No active threads, unseen replies, or changes today.
+                  No open requests, active work or updates today.
                 </Text>
               </View>
             ) : (
@@ -1244,7 +1275,7 @@ export function contributeCatchupBoard(
               const showContainer = lane.kind !== "container";
               const phoneCards =
                 phoneFilter === "catchup"
-                  ? CATCHUP_BUCKETS.flatMap((id) => id === "done_today" ? [] : lane.byBucket[id])
+                  ? model.buckets.flatMap((id) => id === "done_today" ? [] : lane.byBucket[id])
                   : lane.byBucket[phoneFilter];
               if (layout.compact && phoneCards.length === 0 && showHeader) return null;
 
@@ -1264,7 +1295,7 @@ export function contributeCatchupBoard(
                     </Text>
                   )}
                   {layout.compact ? (
-                    phoneCards.map((card) => (
+                    <CardList cards={phoneCards} c={c} render={(card) => (
                       <CatchupCardView
                         key={card.key}
                         card={card}
@@ -1283,9 +1314,10 @@ export function contributeCatchupBoard(
                         onUncheck={handleUncheck}
                         onOpenUrl={openUrl}
                       />
-                    ))
+                    )} />
                   ) : (
                     <DesktopColumns
+                      buckets={model.buckets}
                       lane={lane}
                       showContainer={showContainer}
                       busyKeys={state.busyKeys}

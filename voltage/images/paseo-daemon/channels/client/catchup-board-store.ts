@@ -12,6 +12,7 @@ import {
 } from "../shared/contracts";
 import {
   hasBlockingBlock,
+  acknowledgementKey,
   type buildGhostKitchenCatchupBoard,
 } from "../shared/catchup-board.mjs";
 
@@ -37,7 +38,8 @@ function computeEffective(
   const checked: Record<string, number> = { ...(confirmed?.checked ?? {}) };
   const watermarks: Record<string, string> = { ...(confirmed?.watermarks ?? {}) };
   let updatedAt = confirmed?.updatedAt ?? 0;
-  for (const [key, op] of pending.entries()) {
+  for (const [threadKey, op] of pending.entries()) {
+    const key = op.kind === "check" ? acknowledgementKey(threadKey, op.watermarkId) : threadKey;
     if (op.kind === "check") {
       checked[key] = Math.max(checked[key] ?? 0, op.checkedAtMs);
       if (op.watermarkId) watermarks[key] = op.watermarkId;
@@ -307,8 +309,8 @@ export function createBoardClientStore(client: PluginClientContext) {
     const myOpenSeq = ++openSeq;
     const startOpId = latestOpByKey.get(card.key) ?? 0;
     const capturedWatermark =
-      card.canCheck && !hasBlockingBlock(card.blocks) && card.activityMs > 0
-        ? { activityMs: card.activityMs, watermarkId: card.watermarkId }
+      (card.canCheck || card.newResult) && !hasBlockingBlock(card.blocks) && card.activityMs > 0
+        ? card.newResult ?? { activityMs: card.activityMs, watermarkId: card.watermarkId }
         : null;
     addBusy(card.key);
     error = null;

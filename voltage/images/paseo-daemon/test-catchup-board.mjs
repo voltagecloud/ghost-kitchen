@@ -2036,7 +2036,10 @@ test("only a verified pending PR review adds attention and a check action", () =
   assert.equal(boardSidebarLabel(board.counts), "Board · 1 PR to check");
   const legacy = build(null).cards[0];
   const previous = { checked: { [card.key]: legacy.activityMs }, watermarks: { [card.key]: legacy.watermarkId } };
-  assert.equal(build(binding, previous).cards[0].statusLine, "Checked · PR #123");
+  assert.equal(build(binding, previous).cards[0].bucket, "ready_to_check");
+  assert.equal(build(binding, { checked: previous.checked }).cards[0].bucket, "ready_to_check");
+  assert.deepEqual(build(null).buckets, ["needs_you", "in_progress", "done_today"]);
+  assert.deepEqual(board.buckets, CATCHUP_BUCKETS);
   const saved = { checked: { [card.key]: card.activityMs }, watermarks: { [card.key]: card.watermarkId } };
   const closed = build({ ...binding, review: { ...review, state: "closed" } }, saved).cards[0];
   assert.equal(closed.checkedAtMs, null);
@@ -2051,4 +2054,100 @@ test("only a verified pending PR review adds attention and a check action", () =
   }
   thread.paused = { pubkey: viewer, name: "You" };
   assert.equal(build(binding).cards[0].bucket, "done_today");
+});
+
+test("review acknowledgements survive a cold thread, later pruning and restart", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "board-review-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let now = NOW;
+  const old = Math.floor((NOW - RETENTION_MS) / 1000) - 86400;
+  const threads = [old, NOW_SECS].map((lastAt, i) => ({
+    root: hex(i + 1), openable: true, lastAt, messages: 1, agents: [],
+  }));
+  const create = () => createCatchupStore({
+    owner: viewer, stateFile: path.join(dir, "state.json"), env: {}, now: () => now,
+    currentActivity: () => ({ viewer, status: "live", refreshedAt: now,
+      channels: [{ channel: opsChannel, canPost: true, threads }] }),
+  });
+  const watermarkId = `review:${"a".repeat(32)}`;
+  for (const { root, lastAt } of threads) {
+    const saved = await create().check({ channel: opsChannel, root, checkedAtMs: lastAt * 1000, watermarkId });
+    assert.equal(saved.watermarkId, watermarkId);
+  }
+  now += RETENTION_MS + 86400000;
+  threads.push({ ...threads[0], root: hex(3), lastAt: now / 1000 });
+  await create().check({ channel: opsChannel, root: hex(3), checkedAtMs: now });
+  const state = await create().state();
+  for (const { root } of threads.slice(0, 2)) {
+    assert.equal(state.watermarks[scopedThreadCheckKey(viewer, opsChannel, root)], watermarkId);
+  }
+});
+
+test("viewer results, mentions and team updates keep independent visibility and counts", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "board-result-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const thread = (n, starter) => ({
+    root: hex(n), lastAt: NOW_SECS - 100 + n, openable: true, messages: 2,
+    starter: starter ? { pubkey: starter } : null, agents: [], rootPreview: "Question",
+  });
+  const answer = thread(1, viewer);
+  const reply = { at: answer.lastAt, id: hex(100), author: { pubkey: otherViewer }, preview: "Answer" };
+  answer.recentReplies = [reply];
+  const team = thread(2, otherViewer);
+  const unknown = thread(3, null);
+  const own = thread(4, otherViewer);
+  own.agents.push({ pubkey: sam, owner: { pubkey: viewer }, state: "stopped", at: own.lastAt });
+  const mentioned = thread(5, otherViewer);
+  const activity = { viewer, status: "live", refreshedAt: NOW,
+    channels: [{ channel: opsChannel, canPost: true, threads: [team, unknown, answer, own, mentioned] }] };
+  const inbox = { status: "live", items: [{ channel: opsChannel, root_id: mentioned.root,
+    owner_mention: { unread: false } }] };
+  const build = catchupState => buildGhostKitchenCatchupBoard({ activity, inbox, catchupState,
+    nowMs: NOW, localDayStartMs: DAY_START });
+  const model = build({});
+  assert.equal(model.attentionCount, 0);
+  assert.equal(boardSidebarLabel(model.counts), "Board");
+  assert.equal(model.counts.done_today, 5);
+  assert.deepEqual(model.cards.filter(c => c.teamActivity).map(c => c.root), [team.root]);
+  assert.equal(model.cards.at(-1).root, team.root);
+  const card = model.cards[0];
+  assert.equal(card.root, answer.root);
+  assert.ok(card.newResult);
+  assert.equal(card.canCheck, false);
+  assert.equal(build(null).cards.some(c => c.newResult), false);
+  const store = () => createCatchupStore({ owner: viewer, currentActivity: () => activity,
+    stateFile: path.join(dir, "state.json"), env: {}, now: () => NOW });
+  await store().check({ channel: opsChannel, root: answer.root,
+    checkedAtMs: card.newResult.activityMs, watermarkId: card.newResult.watermarkId });
+  const saved = await store().state();
+  assert.equal(saved.checked[card.key], undefined);
+  const read = () => build(saved).cards.find(c => c.root === answer.root);
+  assert.equal(read().newResult, null);
+  assert.equal(read().checkedAtMs, null);
+  inbox.status = "stale";
+  assert.equal(read().newResult, null);
+  inbox.status = "live";
+  answer.recentReplies = [];
+  answer.agents = [{ pubkey: sam, owner: { pubkey: viewer }, at: answer.lastAt,
+    state: "stopped", source: "summary", text: "Answer" }];
+  assert.equal(read().newResult, null);
+  answer.agents = [];
+  answer.recentReplies = [reply];
+  assert.equal(read().newResult, null);
+  answer.paused = { pubkey: viewer, name: "You" };
+  assert.equal(build({}).cards.some(c => c.newResult), false);
+  answer.paused = null;
+  reply.id = hex(102);
+  assert.ok(read().newResult);
+  answer.lastAt++;
+  reply.at++;
+  reply.id = hex(101);
+  assert.ok(read().newResult);
+  answer.starter = null;
+  assert.equal(read().newResult, null);
+  assert.equal(read().teamActivity, false);
+  answer.starter = { pubkey: viewer };
+  activity.channels[0].canPost = false;
+  assert.equal(read().newResult, null);
+  assert.equal(build(saved).cards.some(c => c.teamActivity), false);
 });

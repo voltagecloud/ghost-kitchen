@@ -116,6 +116,8 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   unseen: boolean;
  *   canCheck: boolean;
  *   checkedAtMs: number | null;
+ *   newResult?: { activityMs: number; watermarkId: string } | null;
+ *   teamActivity?: boolean;
  *   channel: string;
  *   root: string;
  *   openable: boolean;
@@ -143,6 +145,7 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   cards: CatchupCard[];
  *   byBucket: Record<CatchupBucket, CatchupCard[]>;
  *   counts: Record<CatchupBucket, number>;
+ *   buckets: readonly CatchupBucket[];
  *   catchupCount: number;
  *   attentionCount: number;
  *   hasPersonaActors: boolean;
@@ -203,33 +206,38 @@ const CATCHUP_UNSTICK_KIND_SET = new Set(["permission", "credential", "decision"
 const BLOCK_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const HEX64 = /^[0-9a-f]{64}$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const LINKED_WATERMARK_SUFFIX_RE = /^(.*?)\|u:([0-9a-f]{16}:(\d+))$/;
-
 /** Synchronous SHA-256 hex digest reusing shared `colors.mjs` (Node + browser/React Native). */
 function sha256Hex(text) {
   const digest = sha256(new TextEncoder().encode(text));
   return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Splits a persisted or current watermark into independent thread and linked-run parts. */
-function splitWatermark(wm) {
-  if (typeof wm !== "string" || !wm) return { threadPart: null, linkedPart: null, linkedMs: 0 };
-  const match = LINKED_WATERMARK_SUFFIX_RE.exec(wm);
-  if (match) {
-    return { threadPart: match[1], linkedPart: match[2], linkedMs: Number(match[3]) || 0 };
-  }
-  return { threadPart: wm, linkedPart: null, linkedMs: 0 };
+// Results have an independent viewer-scoped slot so a missing binding cannot
+// overwrite a review acknowledgement. Only completed summaries and incoming
+// replies advance it, never inbox reads or feed refresh timestamps.
+export function acknowledgementKey(key, watermark) {
+  return /^result:(reply|summary):[a-f0-9]{32}$/.test(watermark ?? "") ? resultKey(key) : key;
 }
 
-function legacyCheckMatches(at, saved, current, legacyThreadPart, threadMs, displayMs) {
-  if (!saved) return displayMs <= at;
-  const before = splitWatermark(saved);
-  const now = splitWatermark(current);
-  if (threadMs > at || (threadMs === at && before.threadPart !== now.threadPart &&
-      before.threadPart !== legacyThreadPart)) return false;
-  return !now.linkedPart || (before.linkedPart
-    ? before.linkedPart === now.linkedPart
-    : now.linkedMs <= at);
+export function resultKey(key) {
+  return key.replace(/^v1:/, "s1:");
+}
+
+function latestResult(thread, agents, viewer) {
+  const reply = newestReplyOf(thread, viewer);
+  let at = reply?.at ?? 0;
+  let revision = reply?.id ?? "";
+  for (const { agent } of agents.stopped) {
+    if (agent.source === "summary" && agent.at > at) {
+      at = agent.at;
+      revision = agent.pubkey;
+    }
+  }
+  // A missing summary or reply at the same timestamp is not a new result.
+  if (!at) return null;
+  const kind = at === reply?.at ? "reply" : "summary";
+  const digest = sha256Hex(JSON.stringify([at, revision])).slice(0, 32);
+  return { ms: at * 1000, token: `result:${kind}:${digest}` };
 }
 
 /** @type {Record<CatchupBucket, { label: string; shortLabel: string; emptyText: string; tone: "danger" | "warning" | "accent" | "success" }>} */
@@ -255,7 +263,7 @@ export const BUCKET_META = {
   done_today: {
     label: "Done today",
     shortLabel: "Done",
-    emptyText: "No other updates today.",
+    emptyText: "No results or updates today.",
     tone: "success",
   },
 };
@@ -677,11 +685,15 @@ function pendingReview(linked, url, viewer) {
   };
 }
 
-function newestReplyOf(thread) {
+function newestReplyOf(thread, incomingFor = null) {
   if (!Array.isArray(thread?.recentReplies) || thread.recentReplies.length === 0) return null;
   let best = null;
   for (const reply of thread.recentReplies) {
     if (!reply || typeof reply !== "object") continue;
+    if (incomingFor) {
+      const author = reply.author?.pubkey;
+      if (!HEX64.test(author ?? "") || author.toLowerCase() === incomingFor) continue;
+    }
     const at = Number(reply.at) || 0;
     const id = typeof reply.id === "string" ? reply.id : "";
     if (!best) {
@@ -812,14 +824,6 @@ export function observeThreadWatermark(thread, mention = null, linked = null, bl
     : rawThread.length <= MAX_THREAD_WATERMARK_LEN
       ? rawThread
       : `t:${maxAtSecs}|h:${sha256Hex(rawThread).slice(0, 32)}`;
-  // Preserve lossless compatibility with Phase A persisted thread watermarks (97..160 chars)
-  // when no blocks are present so upgrading never resurfaces unchanged checked threads.
-  const legacyThreadPart =
-    !blockSeg &&
-    rawThread.length > MAX_THREAD_WATERMARK_LEN &&
-    rawThread.length <= MAX_WATERMARK_LEN
-      ? rawThread
-      : null;
   const linkedToken = linked?.runId
     ? `u:${sha256Hex(`${String(linked.runId).toLowerCase()}|${String(linked.state || "")}|${linkedMs}`).slice(0, 16)}:${linkedMs}`
     : null;
@@ -828,7 +832,7 @@ export function observeThreadWatermark(thread, mention = null, linked = null, bl
       ? `${threadToken}|${linkedToken}`
       : threadToken
     : null;
-  return { activityMs, displayActivityMs, watermarkId, legacyThreadPart };
+  return { activityMs, displayActivityMs, watermarkId };
 }
 
 function isFreshAgentNeedsYou(agent, viewer, nowSecs, paused) {
@@ -1323,7 +1327,7 @@ export function buildGhostKitchenCatchupBoard({
   inbox = null,
   linkedBindings = null,
   orderUp = null,
-  catchupState = null,
+  catchupState = {},
   nowMs = Date.now(),
   localDayStartMs,
 } = {}) {
@@ -1491,7 +1495,6 @@ export function buildGhostKitchenCatchupBoard({
         activityMs: threadActivityMs,
         displayActivityMs,
         watermarkId,
-        legacyThreadPart,
       } = blocks && blocks.length > 0
         ? observeThreadWatermark(thread, liveMention, linked, blocks)
         : baseWm;
@@ -1505,14 +1508,8 @@ export function buildGhostKitchenCatchupBoard({
         ? pendingReview(linked, linkedPrUrl, viewer)
         : null;
 
-      // Existing thread checks use the original timestamp and watermark format.
-      // A review check survives chatter, refreshes and temporary binding loss.
-      const checked = review && checkedAtMs !== null && (
-        checkedWatermarkId?.startsWith("review:")
-          ? checkedWatermarkId === review.watermark
-          : legacyCheckMatches(checkedAtMs, checkedWatermarkId, watermarkId, legacyThreadPart,
-              threadActivityMs, displayActivityMs)
-      );
+      // Legacy timestamps and run IDs cannot prove a matching head and request.
+      const checked = review && checkedAtMs !== null && checkedWatermarkId === review.watermark;
 
       const ready = review && !checked;
       if (!ready && !isNeedsYou && !hasBlocking && !isActive && displayActivityMs < dayStartMs && !liveMention?.unread) {
@@ -1603,10 +1600,30 @@ export function buildGhostKitchenCatchupBoard({
         }
       }
 
+      const starter = thread.starter?.pubkey?.toLowerCase();
+      const knownDone = bucket === "done_today" && chWritable && HEX64.test(starter ?? "");
+      const teamActivity = knownDone && starter !== viewer && inboxLive && inbox.supported !== false &&
+        !mention?.owner_mention && mention?.mentioned_key !== viewer && !linked &&
+        !ch.agentsPending && !agentInfo.all.some(entry => entry.isMine);
+      const result = knownDone && starter === viewer && !paused && !linked?.prUrl && !linked?.review &&
+        (!linked || linked.state === "succeeded") && catchupState && checkKey
+        ? latestResult(thread, agentInfo, viewer) : null;
+      const seenKey = result && resultKey(checkKey);
+      const seenAt = seenKey ? checkedMap[seenKey] ?? 0 : 0;
+      const savedToken = seenKey ? watermarkMap[seenKey] : null;
+      const changedReply = result?.token.startsWith("result:reply:") &&
+        savedToken?.startsWith("result:reply:") && result.token !== savedToken;
+      const previousReview = !linked && checkedWatermarkId?.startsWith("review:") ? checkedAtMs : null;
+      const newResult = Boolean(result && result.ms >= dayStartMs && result.ms <= nowMs &&
+        result.ms > (previousReview ?? 0) &&
+        (result.ms > seenAt || (result.ms === seenAt && changedReply)));
+
       cards.push({
         key: checkKey ?? `thread:${tKey}`,
+        newResult: newResult ? { activityMs: result.ms, watermarkId: result.token } : null,
+        teamActivity,
         bucket,
-        priority,
+        priority: newResult ? 19 : teamActivity ? 21 : priority,
         containerKey,
         containerLabel: channelLabel,
         actor,
@@ -1777,6 +1794,8 @@ export function buildGhostKitchenCatchupBoard({
     cards,
     byBucket,
     counts,
+    buckets: CATCHUP_BUCKETS.filter(id => id !== "ready_to_check" ||
+      cards.some(card => card.canCheck || card.checkedAtMs !== null)),
     catchupCount: counts.needs_you + counts.ready_to_check + counts.in_progress,
     attentionCount: counts.needs_you + counts.ready_to_check,
     hasPersonaActors: cards.some((c) => c.actor?.kind === "persona"),
@@ -1859,6 +1878,11 @@ export function groupCatchupCards(cards, groupBy) {
 
   lanes.sort((a, b) => {
     for (const bucket of CATCHUP_BUCKETS) {
+      if (bucket === "done_today") {
+        // Prefer lanes with new results to routine updates, then team-only lanes.
+        const rank = lane => lane.byBucket.done_today[0]?.priority ?? Infinity;
+        if (rank(a) !== rank(b)) return rank(a) - rank(b);
+      }
       const diff = b.counts[bucket] - a.counts[bucket];
       if (diff) return diff;
     }

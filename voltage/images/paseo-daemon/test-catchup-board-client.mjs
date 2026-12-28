@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createCatchupStore } from "./channels/server/catchup.mjs";
-import { scopedThreadCheckKey } from "./channels/shared/catchup-board.mjs";
+import { buildGhostKitchenCatchupBoard, scopedThreadCheckKey } from "./channels/shared/catchup-board.mjs";
 
 const prefix = process.env.PASEO_TEST_PREFIX;
 assert.ok(prefix, "Set PASEO_TEST_PREFIX to a directory with esbuild, react, react-test-renderer, and zod");
@@ -193,6 +193,11 @@ function reviewFixture(activity, head = "a") {
     })),
     runOpeners: new Map(), runOpenError: null,
   };
+}
+
+function reviewTokens(activity) {
+  const model = buildGhostKitchenCatchupBoard({ activity, nowMs, ...reviewFixture(activity) });
+  return Object.fromEntries(model.cards.map(card => [card.key, card.watermarkId]));
 }
 
 function textContent(node) {
@@ -433,6 +438,13 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
     });
     assert.equal(skewed.checkedAtMs, newerEventSecs * 1000);
 
+    // A clamped thread timestamp alone cannot acknowledge the new head.
+    assert.match(textContent(tree.toJSON()), /Check 1/);
+    await act(async () => {
+      tree.root.findAllByType("Pressable").find(p => p.props.accessibilityLabel === "Mark Board deck memo checked").props.onPress();
+      await pendingCheck;
+    });
+
     // 4. Readback on fresh remount confirms the persisted watermark keeps the checked thread in Done!
     await act(async () => { tree.unmount(); tree = null; });
     await act(async () => {
@@ -452,8 +464,7 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
     assert.match(readbackText, /Check 0/);
     assert.match(readbackText, /Done 1/);
 
-    // 4b. A distinct same-second reply changes the legacy thread watermark
-    //     resurfaces back into Ready to check even across a fresh remount!
+    // 4b. Same-second chatter leaves the acknowledged head alone.
     serverActivity = structuredClone(serverActivity);
     serverActivity.channels[0].threads[1].messages = 4;
     serverActivity.channels[0].threads[1].lastAt = newerEventSecs;
@@ -479,8 +490,8 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
       await pendingStateRead;
     });
     const sameSecText = textContent(tree.toJSON());
-    assert.match(sameSecText, /Check 1/);
-    assert.match(sameSecText, /Second same-second correction on slide 4/);
+    assert.match(sameSecText, /Check 0/);
+    assert.match(sameSecText, /Done 1/);
 
     // 5. Channel revocation invalidates state readback and rejects further checks/unchecks!
     serverActivity = {
@@ -673,7 +684,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
     await act(async () => {
       retryPoll.resolve({
         checked: { [keyA]: (nowSecs - 90) * 1000, [keyB]: (nowSecs - 180) * 1000 },
-        watermarks: {},
+        watermarks: reviewTokens(twoReadyActivity),
         updatedAt: nowMs,
         orderUp: null,
       });
@@ -938,7 +949,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
 
     // check#1 resolves -> MUST NOT flip Card A back to Done, and now uncheck#1 fires!
     await act(async () => {
-      check1.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: null });
+      check1.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: reviewTokens(twoReadyActivity)[keyA] });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -960,7 +971,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
     const reopenBtnA2 = treeA.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Move Card A back to Ready to check");
     await act(async () => { reopenBtnA2.props.onPress(); });
     await act(async () => {
-      check2.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: null });
+      check2.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: reviewTokens(twoReadyActivity)[keyA] });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -1522,7 +1533,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     const rendered = textContent(tree.toJSON());
     // Card A (viewer's decision) folds into Needs you with its verified question; Card B (otherViewer's decision)
     // stays in In progress and NEVER leaks SECRET_OTHER_VIEWER_QUESTION!
-    assert.match(rendered, /1 needs you · 1 active · 0 ready to check · 0 done today/);
+    assert.match(rendered, /1 needs you · 1 active · 0 done today/);
     assert.match(rendered, /Approve staging DB migration\?/);
     assert.doesNotMatch(rendered, /SECRET_OTHER_VIEWER_QUESTION/);
     assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you");
@@ -1870,7 +1881,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     // Temporary linked-read outage (`linkedBindings: null`) -> MUST NOT resurrect checked card!
     linkedOutage = true;
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i);
     assert.match(textContent(realTree.toJSON()), /1 done today/);
 
     // Linked read recovers with the EXACT SAME linked completion -> stays in Done today!
@@ -1914,12 +1925,12 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
       watermarkId: phaseALegacyWm,
     });
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/, "unchanged Phase A checked thread must stay Done today");
+    assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i, "unchanged Phase A checked thread must stay Done today");
     assert.match(textContent(realTree.toJSON()), /1 done today/, "unchanged Phase A checked thread must stay Done today");
     // A same-second event cannot establish a review.
     threadAct.channels[0].threads[0].lastAtRevision = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8";
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/, "a same-second event alone cannot establish a review");
+    assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i, "a same-second event alone cannot establish a review");
   } finally {
     if (realTree) await act(async () => { realTree.unmount(); });
     stopReal();

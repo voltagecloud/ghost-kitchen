@@ -745,9 +745,25 @@ It is phase 1 of [Ghost Kitchen shared channels in Paseo](../../paseo-shared-cha
 | **Ghost Kitchen mentions** screen | The standard view combines mentions from the inbox CLI with threads where an agent of yours, the daemon owner, waits on a decision by a fresh progress summary (24 hours). Another owner's agent waits on that owner, not on you. Those threads show under **Needs your attention** as `Sam's agent Scout is waiting on a decision`, with **Needs you** and **Open thread**, which opens the thread in the native thread view. They leave once the agents report another state. A mention of such a thread is one card with both lines. Progress summaries come only from public owners, so a private workspace's agents add no card; Paseo's own session attention still shows them |
 | **Mention a channel member** composer item | In a `buzz-threads` session with a recorded channel: a searchable member list. On 0.21+, matching pills appear above the agent composer as you type. See [Mention suggestions](#mention-suggestions) |
 
-The plugin also provides a top-level **Board** (`buzz-board`) catch-up screen grouping authorized channel threads into `Needs you`, `In progress`, `Ready to check`, and `Done today` with viewer-scoped `✓ Checked` state in `$PASEO_HOME/buzz-catchup-state.json`. Only completed runs with a verified open, unmerged PR awaiting your review or merge decision enter Ready to check. Checking one lasts until the head or request changes. Other updates, including paused threads, go to Done today without adding to the badge.
+The **Board** (`buzz-board`) shows **Needs you**, **In progress** and **Done today**.
+Questions, decisions, permissions, your blocked agents and unread owner mentions
+stay in Needs you. Paused threads keep their pause status under Done today
+when updated today. Routine updates never increase the sidebar count.
 
-The optional authenticated `linkedRuns` RPC must supply a per-thread binding with `prUrl` and `review` (state, merged, assignee pubkey, action, head and requestId). Without it the Board cannot show linked reviews or run decisions. Thread decisions and mentions remain available. A thread opens as a session in its workspace from Board, Ghost Kitchen mentions, or the workspace row. OrderUp continues to own engineering deep-dives (Builder, Health, Evals, Providers).
+In threads you started, an incoming reply or a stopped agent summary can mark
+a **New result** at the top of Done today. Opening the thread from the Board
+clears the marker after navigation succeeds. Expand **Team activity** to see
+updates in threads started by others without a mention, your agents or a linked
+run. The count includes collapsed threads. Unknown starters stay visible.
+
+The shipped plugin has no Order Up run feed. PRs awaiting review and waiting
+Order Up runs do not appear on the Board. With verified evidence of an open,
+unmerged PR awaiting your decision, **Ready to check** appears between In
+progress and Done today. **Checked** applies only to that PR, action, head
+and request. The daemon stores checks and seen results separately by viewer,
+channel and thread in `$PASEO_HOME/buzz-catchup-state.json`.
+
+A thread opens as a session in its workspace from Board, Ghost Kitchen mentions, or the workspace row. OrderUp continues to own engineering deep-dives (Builder, Health, Evals, Providers).
 
 ### Share an assistant chat
 
