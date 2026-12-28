@@ -428,8 +428,8 @@ try {
   await setFixture(partial.home, { ok: { mode: "list", pageSize: 10, sessions: listing(3) } });
   const { DatabaseSync } = await import("node:sqlite");
   const journal = new DatabaseSync(path.join(partial.paseoHome, "buzz-import-pending.sqlite"));
-  journal.exec(`CREATE TABLE pending (id TEXT PRIMARY KEY);
-    CREATE TRIGGER fail_second BEFORE INSERT ON pending WHEN (SELECT count(*) FROM pending) = 1
+  journal.exec(`CREATE TABLE reservations (id TEXT PRIMARY KEY);
+    CREATE TRIGGER fail_second BEFORE INSERT ON reservations WHEN (SELECT count(*) FROM reservations) = 1
     BEGIN SELECT RAISE(FAIL, 'synthetic reservation failure'); END;`);
   const launched = [], retries = [];
   const recovery = createRestorer({ delaysMs: [0], pass: async ([task]) => {
@@ -455,6 +455,28 @@ try {
   assert.deepEqual(retries, [undefined, [id(1), id(2)]]);
   assert.deepEqual(launched, [id(0), id(1), id(2)]);
   assert.deepEqual(recovery.pending(), []);
+  // An unresolved reservation keeps its slot while this pass's imports use the
+  // others. Rows an older image left in `pending` hold none.
+  for (const concurrency of [1, 2]) {
+    const shared = await makeHome(`shared-${concurrency}`);
+    await setFixture(shared.home, { ok: { mode: "list", pageSize: 10, sessions: listing(3) } });
+    const seeded = new DatabaseSync(path.join(shared.paseoHome, "buzz-import-pending.sqlite"));
+    seeded.exec("CREATE TABLE pending (id TEXT PRIMARY KEY); CREATE TABLE reservations (id TEXT PRIMARY KEY)");
+    for (let i = 0; i < 40; i++) seeded.prepare("INSERT INTO pending VALUES (?)").run(`legacy-${i}`);
+    seeded.prepare("INSERT INTO reservations VALUES (?)").run("unresolved");
+    seeded.close();
+    const states = (await restore({
+      admission: true, home: shared.home, paseoHome: shared.paseoHome, limits: { ...LIMITS, concurrency },
+      providers: [configured("ok", "worker", shared.env)],
+      exec: async (command, args) => {
+        if (command === "buzz") return { code: 0, stdout: JSON.stringify({ limit: 40, free: 2, contention: randomUUID() }) };
+        const sessionId = args.at(-1);
+        await writeRecord(shared.paseoHome, sessionId, { labels: { "buzz.restore": args[args.indexOf("--label") + 1].split("=")[1] }, persistence: { provider: "worker", sessionId } });
+        return { code: 0 };
+      },
+    })).map(result => result.state);
+    assert.deepEqual(states, ["imported", "capacity", "capacity"]);
+  }
   await setFixture(d.home, { ok: { mode: "list", pageSize: 10, sessions: listing(5) } });
 
   for (const failedPath of ["agents", "project"]) {

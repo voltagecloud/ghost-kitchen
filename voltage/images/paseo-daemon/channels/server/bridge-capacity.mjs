@@ -65,16 +65,20 @@ export async function withImportLock(paseoHome, work) {
   try {
     db.exec("BEGIN IMMEDIATE");
     journal = new DatabaseSync(`${paseoHome}/buzz-import-pending.sqlite`);
-    journal.exec("CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY)");
-    const remove = journal.prepare("DELETE FROM pending WHERE id = ?");
-    const others = journal.prepare("SELECT count(*) AS n FROM pending WHERE id != ?");
+    // Older images left rows in `pending` after every failed import, so those
+    // hold no slot here. The image rebuild stopped whatever wrote them.
+    journal.exec("CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY)");
+    const remove = journal.prepare("DELETE FROM reservations WHERE id = ?");
+    const others = journal.prepare("SELECT count(*) AS n FROM reservations WHERE id != ?");
+    // Imports confirmed under this lock took slots the caller's probe counted free.
+    let committed = 0;
     return await work({
-      /** Slots held by attempts for other sessions; a retry reuses its own. */
-      others: (key) => others.get(reservationId(key)).n,
+      /** Slots held by other sessions' attempts and by this lock's confirmed imports. A retry reuses its own reservation. */
+      others: (key) => others.get(reservationId(key)).n + committed,
       /** The `reservationId` of every unresolved attempt. */
-      pending: () => new Set(journal.prepare("SELECT id FROM pending").all().map(row => row.id)),
+      pending: () => new Set(journal.prepare("SELECT id FROM reservations").all().map(row => row.id)),
       reconcile(sessions) {
-        const pending = new Set(journal.prepare("SELECT id FROM pending").all().map(row => row.id));
+        const pending = new Set(journal.prepare("SELECT id FROM reservations").all().map(row => row.id));
         for (const session of sessions) {
           if (!pending.size) break;
           const id = reservationId(session);
@@ -84,7 +88,7 @@ export async function withImportLock(paseoHome, work) {
       },
       async dispatch(provider, sessionId, launch, { json = false } = {}) {
         const id = reservationId(`${provider}\0${sessionId}`);
-        const { changes } = journal.prepare("INSERT OR IGNORE INTO pending VALUES (?)").run(id);
+        const { changes } = journal.prepare("INSERT OR IGNORE INTO reservations VALUES (?)").run(id);
         // A failed spawn must never cancel a previous uncertain attempt.
         const result = await launch();
         let confirmed = result.code === 0;
@@ -94,6 +98,7 @@ export async function withImportLock(paseoHome, work) {
             confirmed = typeof id === "string" && !!id;
           } catch { confirmed = false; }
         }
+        if (confirmed) committed++;
         if (confirmed || (changes && (result.notStarted || daemonRejected(result)))) remove.run(id);
         return result;
       },

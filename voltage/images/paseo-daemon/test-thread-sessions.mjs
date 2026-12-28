@@ -115,6 +115,22 @@ test("an archived session that moved, or belongs to another channel, is never re
   }
 });
 
+test("without injected records, Open checks the records on disk", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "thread-records-"));
+  const previous = process.env.PASEO_HOME;
+  delete process.env.PASEO_HOME;
+  t.after(async () => {
+    if (previous !== undefined) process.env.PASEO_HOME = previous;
+    await rm(home, { recursive: true, force: true });
+  });
+  const stray = agent("stray", root, { archivedAt: ARCHIVED, metadata: { [THREAD_KEY]: link(moved) } });
+  await mkdir(path.join(home, ".paseo", "agents", "project"), { recursive: true });
+  await writeFile(path.join(home, ".paseo", "agents", "project", "stray.json"), JSON.stringify(stray));
+  const f = daemon([stray]);
+  f.threads = createThreads({ owner, exec: f.exec, home });
+  await refused(f, /moved to another thread/);
+});
+
 test("a live session of another channel is not disclosed or duplicated", async () => {
   await refused(daemon([agent("there", root, { metadata: { [CHANNEL_KEY]: other } })]), /moved to another thread/);
 });
