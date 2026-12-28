@@ -253,6 +253,13 @@ export const chatShare = defineRpc({
   output: chatShareState.output,
 });
 
+/** Whether a new chat in a project can start out shared. The keys it is chosen with are in share-new.mjs. */
+export const chatShareOffer = defineRpc({
+  name: "chat.share-offer",
+  input: z.object({ projectId: z.string().min(1).max(512), provider: z.string().min(1).max(128) }),
+  output: z.object({ available: z.boolean(), workspace: z.string().nullable(), channel: z.string().nullable(), people: z.array(z.string()) }),
+});
+
 /** Pause all agents or Resume in a thread: a gateway-signed thread control. */
 export const threadControl = defineRpc({
   name: "thread.control",

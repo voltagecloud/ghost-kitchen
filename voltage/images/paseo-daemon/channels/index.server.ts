@@ -28,7 +28,7 @@ import { lificAccess, lificDraft, lificFixture, lificIntake } from "./shared/con
 import { createLificIntake, intakeConfig } from "./server/lific-intake.mjs";
 import { createDelegatedWatch } from "./server/delegated-watch.mjs";
 import { createSwarmWatch } from "./server/swarm-watch.mjs";
-import { chatShare, chatShareState, catchupCheck, catchupState, catchupUncheck } from "./shared/contracts";
+import { chatShare, chatShareOffer, chatShareState, catchupCheck, catchupState, catchupUncheck } from "./shared/contracts";
 import { createSharedChats, parsePeople } from "./server/shared-chats.mjs";
 import { createCatchupStore } from "./server/catchup.mjs";
 
@@ -115,6 +115,7 @@ export default function contribute(server: PluginServerContext) {
   catch (error) { log(`${error instanceof Error ? error.message : error}; only the owner can direct a shared chat`); }
   const chats = createSharedChats({ owner, people: chatPeople, bound: () => threads.bound(), log });
   const stopChats = chats.register(server);
+  server.handle(chatShareOffer, (input, context) => chats.offer(input, context.paseo));
   server.handle(chatShareState, ({ agentId }, context) => chats.state(agentId, context.paseo));
   server.handle(chatShare, ({ agentId, shared }, context) => chats.set(agentId, shared, context.paseo));
   const feed = createActivity({ owner, log });
