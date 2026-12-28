@@ -74,7 +74,7 @@ export function createInboxPush({ admission = managedAdmission, paseoHome = proc
                 throw new InboxDeferred("inbox import deferred");
               }
               return claims.dispatch(PROVIDER, "buzz-inbox", dispatch, {
-                json: true, contention: capacity.contention, exec, signal,
+                json: true,
               });
             });
           } else result = await dispatch();

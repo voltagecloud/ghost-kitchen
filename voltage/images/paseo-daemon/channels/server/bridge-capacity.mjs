@@ -43,6 +43,10 @@ export async function bridgeCapacity(exec, signal) {
   return snapshot;
 }
 
+// The bridge's own refusal (buzz-cli `bridge_admission.rs`), echoed in the
+// failed import's response. A host-wide counter can move for another launch.
+const BRIDGE_REFUSED = /\ball \d+ Buzz bridges are in use\b/;
+
 // The writer lock dies with its process. A CLI timeout or process death
 // doesn't cancel daemon work, so commit reservations in a separate database
 // before dispatch. Never age them out based on elapsed time.
@@ -69,7 +73,7 @@ export async function withImportLock(paseoHome, work) {
         }
         return pending.size;
       },
-      async dispatch(provider, sessionId, launch, { json = false, contention, exec, signal } = {}) {
+      async dispatch(provider, sessionId, launch, { json = false } = {}) {
         const id = digest(`${provider}\0${sessionId}`);
         const { changes } = journal.prepare("INSERT OR IGNORE INTO pending VALUES (?)").run(id);
         pending.add(id);
@@ -82,10 +86,9 @@ export async function withImportLock(paseoHome, work) {
             confirmed = typeof id === "string" && !!id;
           } catch { confirmed = false; }
         }
-        // A rejected bridge launch is retryable after contention. Never
-        // infer rejection from timeout, process death or malformed success.
-        const rejected = changes && result.code === 1 && contention &&
-          (await bridgeCapacity(exec, signal)).contention !== contention;
+        // Only this request's refusal makes it retryable. Never infer one
+        // from a timeout, process death, lost response or other contention.
+        const rejected = changes && result.code === 1 && BRIDGE_REFUSED.test(`${result.stderr}\n${result.stdout}`);
         if (confirmed || (changes && result.notStarted) || rejected) {
           remove.run(id);
           pending.delete(id);

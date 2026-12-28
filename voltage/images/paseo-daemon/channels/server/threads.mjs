@@ -240,7 +240,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         return live.current;
       }
     }
-    for await (const { entries: rows, state, last, suspend } of pages(paseo, key, read, AGENT_PAGE, { archived: null })) {
+    for await (const { entries: rows, state, last, suspend, confirm } of pages(paseo, key, read, AGENT_PAGE, { archived: null })) {
       let { moved, unresolved, archived } = state;
       const entries = [...rows];
       // Reconcile the exact import before any timeline work. An unrelated
@@ -348,6 +348,11 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         else if (handle.nativeHandle === sessions[0]) moved = true;
       }
       if (last) {
+        if (!recovering) {
+          // If confirming waits for a retry, this page is examined again in full.
+          Object.assign(state, { moved, unresolved, archived, offset: 0 });
+          await confirm();
+        }
         if (state.alias) aliasFound?.(state.alias);
         if (unresolved) throw new Error("Worker binding unavailable. Try again.");
         if (moved && !archived) throw new Error("This session has moved to another thread. Refresh the handoff.");

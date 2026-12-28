@@ -161,7 +161,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       signal.throwIfAborted();
       return result;
     };
-    for await (const { entries, state, last } of pages(paseo, key, read, AGENT_PAGE, { live: 0, sessions: new Set() })) {
+    for await (const { entries, state, last, confirm } of pages(paseo, key, read, AGENT_PAGE, { live: 0, sessions: new Set() })) {
       let { candidate, live, sessions } = state;
       for (const { agent } of entries) {
         signal.throwIfAborted();
@@ -187,6 +187,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         if (!provider || provider === PROVIDER || provider.startsWith(`${PROVIDER}/`) || await bridgeProvider({ provider }, providers)) live++;
       }
       if (last) {
+        await confirm();
         if (!admission) return { live };
         // Keep the original handle in the claim census. Only waive its
         // collision when the verified session still owns the alias.
@@ -230,7 +231,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
           throw new Error("automatic import capacity exhausted");
         }
         return claims.dispatch(PROVIDER, root, dispatch, {
-          json: true, contention: current.contention, exec, signal: stop.signal,
+          json: true,
         });
       });
       const result = await threads.importNew({ channel, root }, paseo, admission ? admit : undefined);

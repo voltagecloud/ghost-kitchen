@@ -635,7 +635,7 @@ test("a reopen wins slot 40 and exits before recheck: the root survives contenti
     exec: async (command, args) => {
       if (command === "paseo" && races < 6) {
         capacity.contention = ++races % 2 ? shared : private_;
-        return { code: 1, stdout: "", stderr: "provider exited" };
+        return { code: 1, stdout: "", stderr: "all 40 Buzz bridges are in use; retry when a bridge exits" };
       }
       return f.exec(command, args);
     },
@@ -656,6 +656,77 @@ test("a reopen wins slot 40 and exits before recheck: the root survives contenti
   await settle(next);
   await next.close();
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
+});
+
+test("another launch's contention never releases a lost import response, even across restart", async () => {
+  const f = await fixture();
+  const capacity = { free: 2 };
+  const root = f.root(owned, NOW - 1);
+  let launches = 0, commit;
+  f.threads = createThreads({ owner, home, exec: async (command, args) => {
+    if (command !== "paseo") return f.exec(command, args);
+    launches++;
+    commit = () => f.exec(command, args);
+    // A different bridge loses its lease race while this response is lost.
+    capacity.contention = shared;
+    return { code: 1, stdout: "", stderr: "lost connection to the daemon" };
+  } });
+  for (let restart = 0; restart < 2; restart++) {
+    const watch = managed(f, capacity);
+    for (let i = 0; i < 3; i++) {
+      await watch.tick();
+      f.clock += 60 * 60_000;
+    }
+    await watch.close();
+  }
+  assert.equal(launches, 1);
+  await commit();
+  const watch = managed(f, capacity);
+  await settle(watch);
+  await watch.close();
+  assert.equal(launches, 1);
+  assert.deepEqual(f.imports.map(entry => entry.sessionId), [root]);
+});
+
+test("a census of slow records finishes over several deadlines and rereads only changes", async () => {
+  const { agentRecords } = await import("./restore.mjs");
+  const { readdir, mkdir, writeFile, rm, stat } = await import("node:fs/promises");
+  const f = await fixture();
+  const dir = `${f.dir}/census`;
+  await mkdir(dir);
+  const record = sessionId => JSON.stringify({ provider: "native", persistence: { provider: "native", sessionId } });
+  for (let i = 0; i < 10_001; i += 500) {
+    await Promise.all(Array.from({ length: Math.min(500, 10_001 - i) }, (_, n) => writeFile(`${dir}/${i + n}.json`, record(`s${i + n}`))));
+  }
+  await new Promise(resolve => setTimeout(resolve, 100));
+  let reads = 0;
+  const slow = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const reader = {
+    stat: async file => { await slow(2); return stat(file, { bigint: true }); },
+    source: async file => { reads++; await slow(5); return readFile(file, "utf8"); },
+  };
+  const scan = signal => agentRecords(dir, readdir, signal, undefined, undefined, reader);
+  let records, slices = 0;
+  while (!records) {
+    assert.ok(++slices < 10, "the census must make progress");
+    try { records = await scan(AbortSignal.timeout(3000)); }
+    catch (error) { assert.equal(error.name, "TimeoutError"); }
+    // Let a cut-off slice settle its outstanding reads.
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.ok(slices > 1);
+  assert.equal(records.total, 10_001);
+  assert.equal(records.sessions.size, 10_001);
+  assert.ok(reads <= 10_001 + 16 * slices, `${reads} reads`);
+  reads = 0;
+  await writeFile(`${dir}/500.json`, record("replaced"));
+  await rm(`${dir}/501.json`);
+  const next = await scan();
+  assert.equal(reads, 1);
+  assert.equal(next.total, 10_000);
+  assert.ok(next.sessions.has("native\0replaced"));
+  assert.ok(!next.sessions.has("native\0s500"));
+  assert.ok(!next.sessions.has("native\0s501"));
 });
 
 test("managed admission fails closed on an invalid snapshot and then crosses 2000 records", async () => {

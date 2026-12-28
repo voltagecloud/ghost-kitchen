@@ -1303,6 +1303,50 @@ test("resumed missing and archived opens import only once after a complete searc
   }
 });
 
+test("a session added behind a paused search's cursor blocks the import", async () => {
+  const f = largeHome(13001);
+  f.events[root].pubkey = owner;
+  f.events[root].tags.push(["d", `buzz-acp:${alias}`]);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  // Both page boundaries of the processed prefix stay as they were.
+  f.agents[500] = { id: "interior", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+    persistence: { provider: PROVIDER, sessionId: alias } };
+  await assert.rejects(open(), /history changed/);
+  assert.equal(f.imports.length, 0);
+  assert.equal((await open()).agentId, "interior");
+  assert.equal(f.imports.length, 0);
+});
+
+test("routine activity and reordering do not invalidate a paused search", async () => {
+  const f = largeHome(13001);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  f.agents[0].updatedAt = "later";
+  f.agents[0].status = "running";
+  [f.agents[1], f.agents[2]] = [f.agents[2], f.agents[1]];
+  assert.equal((await open()).agentId, "agent-1");
+  assert.equal(f.imports.length, 1);
+});
+
+test("a confirmation that times out examines the last page again", async () => {
+  const f = largeHome(13001);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  const list = f.paseo.agents.list;
+  f.paseo.agents.list = async query => {
+    if (!query.page.cursor) throw Object.assign(new Error("slow list"), { name: "TimeoutError" });
+    return list(query);
+  };
+  await assert.rejects(open(), /could not confirm them in time/);
+  assert.equal(f.imports.length, 0);
+  f.paseo.agents.list = list;
+  f.agents[13000] = { id: "late", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+    persistence: { provider: PROVIDER, sessionId: root } };
+  assert.equal((await open()).agentId, "late");
+  assert.equal(f.imports.length, 0);
+});
+
 test("invalidated continuation, changed generation and truncated totals cannot authorize import", async () => {
   const f = largeHome(13001);
   const open = () => f.threads.open({ channel, root }, f.paseo);

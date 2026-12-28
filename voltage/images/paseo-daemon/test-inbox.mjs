@@ -309,7 +309,7 @@ else {
       if (launches <= 3) {
         // A competing launch already exited by the time we recheck.
         contention = contention === channel ? agentId : channel;
-        return { code: 1 };
+        return { code: 1, stderr: "all 10000 Buzz bridges are in use; retry when a bridge exits" };
       }
       return { code: 0, stdout: JSON.stringify({ agentId }) };
     }

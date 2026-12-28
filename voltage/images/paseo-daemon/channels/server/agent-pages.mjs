@@ -4,6 +4,13 @@ import { setImmediate } from "node:timers/promises";
 const fingerprint = ({ entries, pageInfo, sync }) => createHash("sha256")
   .update(JSON.stringify([entries, pageInfo, sync?.generation, sync?.headSeq])).digest("hex");
 
+// An order-independent sum of what decides whether a session exists. Routine
+// activity (status, usage, updatedAt) and reordering leave it unchanged.
+const identity = entries => entries.reduce((sum, { agent }) => BigInt.asUintN(256, sum + BigInt(`0x${createHash("sha256")
+  .update(JSON.stringify([agent.id, agent.provider, agent.persistence, agent.archivedAt, agent.metadata,
+    agent.labels, agent.background, agent.cwd, agent.lastUserMessageAt, agent.activeTurn?.turnId]))
+  .digest("hex")}`)), 0n);
+
 const changed = () => new Error("Paseo history changed. Try again.");
 const pending = new WeakMap();
 
@@ -19,15 +26,17 @@ async function list(paseo, page) {
   }
 }
 
-// Paseo exposes opaque cursors. Keep only page boundaries and the caller's
-// reduction. Revalidate the page fingerprint before resuming within a page.
+// Paseo exposes opaque cursors and no snapshot, so keep only a cursor, a digest
+// and the caller's reduction. A search that waited for a retry may have missed a
+// change anywhere behind its cursor: `confirm` re-reads the whole list in one
+// uninterrupted walk before the caller trusts that something is absent.
 export function pageSearch() {
   const paused = new Map();
   return async function* pages(paseo, key, read, limit, initial) {
     const saved = paused.get(key);
     paused.delete(key);
-    const scan = saved?.paseo === paseo && saved.until > Date.now() ? saved :
-      { paseo, state: initial, recent: [], count: 0, interval: 1 };
+    const resumed = saved?.paseo === paseo && saved.until > Date.now();
+    const scan = resumed ? saved : { paseo, state: initial, recent: [], count: 0, sum: 0n, interval: 1 };
     const fetch = async cursor => {
       const page = await read(() => list(paseo, { limit, ...(cursor ? { cursor } : {}) }));
       const info = page?.pageInfo;
@@ -47,10 +56,6 @@ export function pageSearch() {
       paused.set(key, { ...scan, until: Date.now() + 300_000 });
       throw Object.assign(new Error(message), { name: "SearchPaused" });
     };
-    if (scan.count) {
-      await verify(undefined, scan.head);
-      if (scan.previous) await verify(scan.previous, scan.boundary);
-    }
     for (let n = 0; n < 64; n++) {
       if (n && n % 8 === 0) await setImmediate();
       let page;
@@ -73,17 +78,44 @@ export function pageSearch() {
           scan.recent.includes(nextCursor) || nextCursor === scan.anchor)) {
         throw new Error("the Paseo agent list did not advance");
       }
-      if (!hasMore && scan.count) await verify(undefined, scan.head);
+      const sum = BigInt.asUintN(256, scan.sum + identity(page.entries));
+      // One uninterrupted search only needs its first page checked again.
+      const confirm = async () => {
+        if (!resumed) {
+          if (scan.count) await verify(undefined, scan.head);
+          return;
+        }
+        let cursor, seen = 0, total = 0n;
+        try {
+          for (let pageNumber = 1; ; pageNumber++) {
+            if (pageNumber % 8 === 0) await setImmediate();
+            const current = await fetch(cursor);
+            const info = current.pageInfo;
+            seen += current.entries.length;
+            total = BigInt.asUintN(256, total + identity(current.entries));
+            // Every later page is non-empty, so this also ends a cursor cycle.
+            if (seen > end) throw changed();
+            if (!info.hasMore) break;
+            if (typeof info.nextCursor !== "string" || !info.nextCursor) throw changed();
+            cursor = info.nextCursor;
+          }
+        } catch (error) {
+          if (error.name === "TimeoutError" || error.message?.includes("Worker search incomplete")) {
+            pause(`Searched ${end} Paseo sessions but could not confirm them in time. Retry to continue.`);
+          }
+          throw error;
+        }
+        if (seen !== end || total !== sum) throw changed();
+      };
       const suspend = message => {
         scan.partial = signature;
         pause(message);
       };
-      yield { entries: page.entries, state: scan.state, last: !hasMore, suspend };
+      yield { entries: page.entries, state: scan.state, last: !hasMore, suspend, confirm };
       delete scan.partial;
       if (!hasMore) return;
-      scan.count += page.entries.length;
-      scan.previous = scan.cursor;
-      scan.boundary = signature;
+      scan.count = end;
+      scan.sum = sum;
       scan.cursor = nextCursor;
       scan.recent.push(nextCursor);
       if (scan.recent.length > 64) scan.recent.shift();
