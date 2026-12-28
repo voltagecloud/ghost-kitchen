@@ -428,6 +428,7 @@ function fixture(providers) {
       },
       ref(id) {
         return {
+          refresh: async () => ({ agent: state.agents.find((a) => a.id === id) }),
           timeline: { refetch: async () => ({ agent: state.agents.find((a) => a.id === id), entries: [] }) },
           async setMetadata(patch) {
             if (state.metadataFails) throw new Error("metadata store unavailable");

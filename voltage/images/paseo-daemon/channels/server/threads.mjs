@@ -234,6 +234,8 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     };
     let moved = false, unresolved = false, revivable = true;
     let cursor, archived = null, stored = false;
+    // Paseo revives any archived record of a worker's handle, so one that moved blocks them all.
+    const movedWorkers = new Set();
     // Unarchived agents first; then only the records that name this thread.
     const seen = new Set(), cursors = new Set();
     for (;;) {
@@ -315,6 +317,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
           }
         }
         if (dedicated) {
+          if (agent.archivedAt && exact && (foreign || (recorded && recorded !== thread))) movedWorkers.add(agent.provider);
           if (recorded !== thread) {
             if (sessionIdOf(handle) === sessions[0]) moved = true;
             continue;
@@ -361,7 +364,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         continue;
       }
       if (unresolved) throw new Error("Worker binding unavailable. Try again.");
-      if (moved && (!archived || (revive && !revivable))) {
+      if ((moved && (!archived || (revive && !revivable))) || (revive && archived && movedWorkers.has(archived.provider))) {
         throw movedSession();
       }
       return archived;
@@ -494,13 +497,40 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       }
       throw error;
     }
-    return finish(paseo, { id: agentId, metadata: found?.metadata ?? null }, channel, true, sessionId, event, worker, change);
+    const { current, skipped } = await confirm(paseo, agentId, `buzz://message?channel=${channel}&id=${root}`, channel, revive, change);
+    if (skipped) return skipped;
+    return finish(paseo, { id: agentId, metadata: current.metadata ?? null }, channel, true, sessionId, event, worker, change);
   };
 
   /** The watcher skips a background session; Open explains it. */
   const background = (agent, revive) => {
     if (!revive) return { agentId: agent.id, imported: false, background: true };
     throw new Error("This thread belongs to a background Order Up worker; follow its live card in the originating conversation.");
+  };
+
+  /**
+   * A record can change between the lookup and the import, and Paseo revives it
+   * without asking whose it is. Read the session the import returned, and
+   * archive it again when it is not this thread's to open.
+   */
+  const confirm = async (paseo, agentId, link, channel, revive, change) => {
+    const ref = paseo.agents.ref(agentId);
+    const { agent } = await readBudget(stopping.signal).read(() => ref.refresh())
+      .then((result) => result ?? {}).catch(() => ({}));
+    const recorded = agent && storedThread(agent);
+    const mark = agent?.metadata?.[CHANNEL_KEY];
+    const moved = Boolean((recorded && recorded !== link) || (mark && mark !== channel));
+    if (agent && !moved && !isOrderUpManagedAgent(agent)) return { current: agent };
+    // The import committed, so it holds a bridge slot until Paseo releases it.
+    for (const reserve of reservations) reserve(change);
+    if (!agent) throw new Error("Could not confirm the imported session. Retry to open it.");
+    try {
+      await ref.archive();
+    } catch (error) {
+      throw new Error(`session ${agentId} is not this thread's to open and could not be archived again: ${error?.message ?? error}`);
+    }
+    if (moved) throw movedSession();
+    return { skipped: background(agent, revive) };
   };
 
   /** Read the members of `channel`, then their profiles in bounded batches. */

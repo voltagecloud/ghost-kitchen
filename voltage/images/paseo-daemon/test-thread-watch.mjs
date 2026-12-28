@@ -94,7 +94,7 @@ async function fixture({ listing, viewer = owner } = {}) {
           pageInfo: { hasMore: more, nextCursor: more ? String(start + page.limit) : null },
         };
       },
-      ref: (id) => ({ async setMetadata(patch) { f.onMetadata?.(f.agents.find((agent) => agent.id === id)); Object.assign(f.agents.find((agent) => agent.id === id).metadata, patch); } }),
+      ref: (id) => ({ async refresh() { return { agent: f.agents.find((agent) => agent.id === id) }; }, async setMetadata(patch) { f.onMetadata?.(f.agents.find((agent) => agent.id === id)); Object.assign(f.agents.find((agent) => agent.id === id).metadata, patch); } }),
     },
   };
   f.threads = createThreads({ records: fakeRecords(() => f.agents), owner: viewer, exec: f.exec, home });

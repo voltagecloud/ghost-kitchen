@@ -86,7 +86,7 @@ else {
   const metadata = [];
   const paseo = { agents: {
     list: async () => ({ entries: [], pageInfo: {} }),
-    ref: (id) => ({ setMetadata: async (value) => { metadata.push({ id, value }); } }),
+    ref: (id) => ({ refresh: async () => ({ agent: { id } }), setMetadata: async (value) => { metadata.push({ id, value }); } }),
   } };
   assert.deepEqual(await threads.open({ channel, root: item.root_id }, paseo), { agentId: threadAgentId, imported: true });
   // The inbox's Open thread records the session's thread, so its workspace board shows it.

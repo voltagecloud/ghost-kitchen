@@ -63,6 +63,8 @@ function daemon(agents = [], { tag, commit } = {}) {
     },
     ref: (id) => ({
       timeline: { refetch: async () => ({ agent: state.agents.find((row) => row.id === id), entries: [] }) },
+      refresh: async () => ({ agent: structuredClone(state.agents.find((row) => row.id === id)) }),
+      archive: async () => { state.agents.find((row) => row.id === id).archivedAt = ARCHIVED; },
       setMetadata: async (patch) => { state.marked.push(id); Object.assign(state.agents.find((row) => row.id === id).metadata, patch); },
     }),
   } };
@@ -263,4 +265,54 @@ test("records on disk: only matching ones are returned, and an unknown answer re
     const fresh = createSessionRecords(path.join(dir, "agents"));
     await assert.rejects(fresh([root], link()), /could not read Paseo agent record n0\.json/);
   }
+});
+
+// Paseo revives whichever archived record holds the handle when the import runs.
+const revivedLate = async (stray, seeded = []) => {
+  const f = daemon(seeded.map((row) => structuredClone(row)));
+  const exec = f.exec;
+  f.exec = async (command, args) => {
+    if (command === "paseo") f.agents.unshift(structuredClone(stray));
+    return exec(command, args);
+  };
+  f.threads = f.open();
+  return f;
+};
+
+test("an import that revives another thread's or channel's record is undone and refused", async () => {
+  const good = agent("good", root, { archivedAt: ARCHIVED, metadata: { [THREAD_KEY]: link(), [CHANNEL_KEY]: channel } });
+  for (const metadata of [{ [CHANNEL_KEY]: other }, { [THREAD_KEY]: link(moved) }, { [THREAD_KEY]: link(), [CHANNEL_KEY]: other }]) {
+    for (const seeded of [[], [good]]) {
+      const f = await revivedLate(agent("stray", root, { archivedAt: ARCHIVED, metadata }), seeded);
+      await assert.rejects(open(f), /moved to another thread/);
+      assert.deepEqual(f.marked, []);
+      assert.ok(f.agents.find((row) => row.id === "stray").archivedAt, "re-archived");
+      assert.deepEqual(f.agents.find((row) => row.id === "stray").metadata, metadata);
+    }
+  }
+});
+
+test("an import that revives background work is undone", async () => {
+  const f = await revivedLate(agent("job", root, { archivedAt: ARCHIVED, labels: { "order-up.run": "1" } }));
+  await assert.rejects(open(f), /background Order Up worker/);
+  assert.ok(f.agents.find((row) => row.id === "job").archivedAt);
+});
+
+test("an import that cannot be confirmed opens nothing and a retry finds it", async () => {
+  const f = daemon();
+  const ref = f.paseo.agents.ref;
+  f.paseo.agents.ref = (id) => ({ ...ref(id), refresh: async () => null });
+  await assert.rejects(open(f), /Could not confirm the imported session\. Retry/);
+  assert.deepEqual(f.marked, []);
+  assert.deepEqual(await open(f), { agentId: "new-1", imported: false });
+});
+
+test("another record of a worker's handle that moved blocks its revival", async () => {
+  const worker = (id, thread) => ({ ...agent(id, root, { archivedAt: ARCHIVED, metadata: { [THREAD_KEY]: thread } }),
+    provider: "worker-a", persistence: { provider: "worker-a", sessionId: root } });
+  const f = daemon([worker("mine", link()), worker("stray", link(moved))]);
+  const threads = createThreads({ owner, exec: f.exec, home: "/home/paseo", records: fakeRecords(() => f.agents),
+    providers: async () => ({ "worker-a": { extends: "acp", command: ["buzz", "acp-bridge", "--agent", hex(9), "--owner", owner] } }) });
+  await assert.rejects(threads.open({ channel, root, worker: true }, f.paseo), /moved to another thread/);
+  assert.deepEqual(f.imports, []);
 });
