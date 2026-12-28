@@ -51,7 +51,7 @@ async function fixture({ listing, viewer = owner } = {}) {
       const existing = f.agents.find((agent) => agent.persistence.sessionId === sessionId);
       if (existing) { existing.archivedAt = null; return ok({ agentId: existing.id }); }
       const id = `agent-${f.nextId++}`;
-      f.agents.push({ id, cwd, archivedAt: null, metadata: {}, persistence: { provider: PROVIDER, sessionId } });
+      f.agents.push({ id, provider: PROVIDER, cwd, archivedAt: null, metadata: {}, persistence: { provider: PROVIDER, sessionId } });
       return ok({ agentId: id });
     }
     const line = args.join(" ");

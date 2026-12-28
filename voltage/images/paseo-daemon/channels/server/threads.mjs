@@ -8,7 +8,7 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { rootWorkspace, run, threadRoot } from "./activity.mjs";
-import { CHANNEL_KEY, PROVIDER, importId, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
+import { CHANNEL_KEY, PROVIDER, importId, holdsSession, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
 import { IMPORT_KEY, bridgeProvider, enqueueBinding, liveBinding, readBudget, reusedProviders, workerKey } from "./handoffs.mjs";
 import { THREAD_KEY, storedThread } from "../shared/handoffs.mjs";
 import { createSessionRecords } from "./session-records.mjs";
@@ -70,6 +70,9 @@ function rejectsWithShared(result) {
 function parse(what, stdout) {
   try { return JSON.parse(stdout); } catch { throw new Error(`invalid ${what} output`); }
 }
+
+const movedSession = () => Object.assign(
+  new Error("This session has moved to another thread. Refresh the handoff."), { moved: true });
 
 /**
  * `open({channel, root, directory?}, paseo)` returns `{agentId, imported}` for
@@ -219,7 +222,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
   };
 
   /** The thread's agent, preferring a live one to an archived one; null when there is none. */
-  const findAgent = async (paseo, sessions, channel, worker = false, revive = true, { recovering, aliasFound } = {}) => {
+  const findAgent = async (paseo, sessions, channel, worker = false, revive = true, { recovering, committed, aliasFound } = {}) => {
     const thread = `buzz://message?channel=${channel}&id=${sessions[0]}`;
     // Bound the entire search, including older pages of unrelated workers.
     const { check, read } = readBudget(stopping.signal);
@@ -247,13 +250,12 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         listed = await read(() => liveAgents(paseo, cursor));
         entries = [...(listed?.entries ?? [])];
         for (const { agent } of entries) seen.add(agent.id);
-        // Reconcile the exact import before any timeline work. An unrelated
-        // stalled alias must not hide a committed session on a later page.
+        // Reconcile only the exact import: an unrelated stalled alias must not
+        // hide a committed session on a later page. It is still checked below.
         if (recovering) {
-          const exact = entries.find(({ agent }) => !agent.archivedAt &&
-            agent.persistence?.provider === PROVIDER && sessionIdOf(agent.persistence) === sessions[0]);
-          if (exact) return exact.agent;
-          entries = [];
+          entries = entries.filter(({ agent }) => !agent.archivedAt &&
+            agent.persistence?.provider === PROVIDER && holdsSession(agent.persistence, sessions[0]));
+          if (entries.length) committed?.();
         }
       }
       const priority = ({ agent }) => storedThread(agent) === thread || sessions.includes(sessionIdOf(agent?.persistence));
@@ -261,12 +263,14 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       for (const { agent } of entries) {
         check();
         const handle = agent?.persistence;
+        const foreign = Boolean(agent?.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel);
+        const exact = holdsSession(handle, sessions[0]);
         // Order Up managed workers live in background workspaces and must never
         // be revived or duplicated into visible foreground sessions.
         if (isOrderUpManagedAgent(agent)) {
-          const handles = [sessionIdOf(handle), handle?.nativeHandle];
-          if (handles.some((id) => sessions.includes(id)) || storedThread(agent) === thread) return agent;
-          continue;
+          if (!sessions.some((id) => holdsSession(handle, id)) && storedThread(agent) !== thread) continue;
+          if (recovering && foreign) { moved = true; continue; }
+          return agent;
         }
         const dedicated = handle?.provider !== PROVIDER;
         if (dedicated) {
@@ -280,7 +284,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         // read must not hide a later verified match or allow a duplicate import.
         const handles = [sessionIdOf(handle), handle?.nativeHandle];
         if (!dedicated && HEX64.test(sessions[1]) && handles.includes(sessions[1])) aliasFound?.(agent);
-        const matches = handles.some((id) => sessions.includes(id));
+        const matches = sessions.some((id) => holdsSession(handle, id));
         let recorded = storedThread(agent);
         if (!agent.archivedAt && (worker || matches || recorded === thread)) {
           let collision = false;
@@ -317,7 +321,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
           }
           if (handle?.provider && handle.provider !== agent.provider) throw new Error("Worker provider changed");
           if (!agent.archivedAt) return agent;
-          if (agent.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel) continue;
+          if (foreign) continue;
           if (sessionIdOf(handle) === sessions[0]) archived ??= agent;
           continue;
         }
@@ -326,10 +330,11 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
           continue;
         }
         if (recorded !== thread && !matches) continue;
-        if (recorded !== thread && (recorded || (agent.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel))) {
+        // Another channel's mark refuses revival and recovery even when the
+        // recorded thread matches.
+        if ((recorded && recorded !== thread) || (foreign && (recorded !== thread || agent.archivedAt || recovering))) {
           // An alias can be bypassed by importing the exact root. A native
           // handle equal to the requested root would collide on reimport.
-          const exact = sessionIdOf(handle) === sessions[0] || handle.nativeHandle === sessions[0];
           moved ||= exact;
           // Paseo would pick any archived record of this handle to revive.
           if (exact && agent.archivedAt) revivable = false;
@@ -339,7 +344,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         // A live chat can follow /fresh while an archived one loads from
         // its original handle. Never replay another root on revival.
         if (!revive || sessionIdOf(handle) === sessions[0]) archived ??= agent;
-        else if (handle.nativeHandle === sessions[0]) moved = true;
+        else if (exact) moved = true;
       }
       if (!stored && listed?.pageInfo?.hasMore) {
         cursor = listed.pageInfo.nextCursor;
@@ -347,14 +352,17 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         cursors.add(cursor);
         continue;
       }
-      if (recovering) return null;
+      if (recovering) {
+        if (moved) throw movedSession();
+        return null;
+      }
       if (!stored) {
         stored = true;
         continue;
       }
       if (unresolved) throw new Error("Worker binding unavailable. Try again.");
       if (moved && (!archived || (revive && !revivable))) {
-        throw new Error("This session has moved to another thread. Refresh the handoff.");
+        throw movedSession();
       }
       return archived;
     }
@@ -446,10 +454,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     const sessions = await sessionsOf(event);
     let alias;
     const found = await findAgent(paseo, sessions, channel, worker, revive, { aliasFound: agent => { alias = agent; } });
-    if (found && isOrderUpManagedAgent(found)) {
-      if (!revive) return { agentId: found.id, imported: false, background: true };
-      throw new Error("This thread belongs to a background Order Up worker; follow its live card in the originating conversation.");
-    }
+    if (found && isOrderUpManagedAgent(found)) return background(found, revive);
     if (found && found.persistence?.provider !== PROVIDER) return openDedicated(found, root);
     if (found && !found.archivedAt) return finish(paseo, found, channel, false, sessionIdOf(found.persistence), event, worker);
     // The owner archived this thread's session; only the owner revives it.
@@ -469,13 +474,19 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     } catch (error) {
       // The daemon may have committed before a timeout, or another client won.
       // Either way, a newly visible session consumes capacity.
-      const raced = await findAgent(paseo, sessions, channel, worker, revive, { recovering: true }).catch(() => null);
-      if (raced) {
-        const recorded = storedThread(raced);
-        // A guard refusal can name a session that /fresh has since moved.
-        if (recorded && recorded !== `buzz://message?channel=${channel}&id=${root}` && /already imported/i.test(error.message)) {
-          throw new Error("This session has moved to another thread. Refresh the handoff.");
-        }
+      // A guard refusal can name a session of another thread or channel.
+      let committed = false;
+      const raced = await findAgent(paseo, sessions, channel, worker, revive, {
+        recovering: true, committed: () => { committed = true; },
+      }).catch((lookup) => lookup);
+      // A committed import holds a bridge slot even when its checks refuse it.
+      if (committed && (raced instanceof Error || !raced || isOrderUpManagedAgent(raced))) {
+        for (const reserve of reservations) reserve(change);
+      }
+      if (raced instanceof Error) {
+        if (raced.moved && /already imported/i.test(error.message)) throw raced;
+      } else if (raced) {
+        if (isOrderUpManagedAgent(raced)) return background(raced, revive);
         return finish(paseo, raced, channel, false, sessionIdOf(raced.persistence), event, worker, change);
       }
       if (/already imported/i.test(error.message)) {
@@ -484,6 +495,12 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       throw error;
     }
     return finish(paseo, { id: agentId, metadata: found?.metadata ?? null }, channel, true, sessionId, event, worker, change);
+  };
+
+  /** The watcher skips a background session; Open explains it. */
+  const background = (agent, revive) => {
+    if (!revive) return { agentId: agent.id, imported: false, background: true };
+    throw new Error("This thread belongs to a background Order Up worker; follow its live card in the originating conversation.");
   };
 
   /** Read the members of `channel`, then their profiles in bounded batches. */

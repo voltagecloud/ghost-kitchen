@@ -383,6 +383,13 @@ export function sessionIdOf(handle) {
   return typeof id === "string" ? id : handle?.sessionId;
 }
 
+/**
+ * Whether Paseo's import guard would take `handle` for `sessionId`: it compares
+ * the raw `sessionId` and `nativeHandle` with the id given to `paseo import`.
+ */
+export const holdsSession = (handle, sessionId) => sessionIdOf(handle) === sessionId ||
+  [handle?.sessionId, handle?.nativeHandle].some((value) => value === sessionId || value === importId(sessionId));
+
 export const isOrderUpWorkerText = (content) =>
   typeof content === "string" &&
   (content.startsWith("[order-up-worker ") ||

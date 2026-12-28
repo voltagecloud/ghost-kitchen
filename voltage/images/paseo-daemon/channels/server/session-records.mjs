@@ -8,7 +8,7 @@ import path from "node:path";
 import { boundedRead } from "./bridge-capacity.mjs";
 import { listRecordDirectory, recordSource } from "./record-source.mjs";
 import { storedThread } from "../shared/handoffs.mjs";
-import { sessionIdOf } from "../shared/threads.mjs";
+import { holdsSession } from "../shared/threads.mjs";
 
 // Below the default listener bound of the shared stop signal.
 const READERS = 8;
@@ -122,8 +122,7 @@ export function createSessionRecords(agentsDir, { list = readdir, signal } = {})
         if (sessions.some((id) => source.includes(id))) throw Object.assign(unreadable(file), { thisThread: true });
         continue;
       }
-      const handles = [sessionIdOf(agent.persistence), agent.persistence?.nativeHandle];
-      if (handles.some((id) => sessions.includes(id)) || storedThread(agent) === thread) found.push(agent);
+      if (sessions.some((id) => holdsSession(agent.persistence, id)) || storedThread(agent) === thread) found.push(agent);
     }
     return found;
   };

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { createThreads } from "./channels/server/threads.mjs";
 import { createSessionRecords } from "./channels/server/session-records.mjs";
 import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
-import { CHANNEL_KEY, PROVIDER } from "./channels/shared/threads.mjs";
+import { CHANNEL_KEY, PROVIDER, importId } from "./channels/shared/threads.mjs";
 import { fakeRecords } from "./test-fixtures/session-records.mjs";
 
 const hex = (n) => n.toString(16).padStart(64, "0");
@@ -191,6 +191,49 @@ test("a guard refusal for a session that moved meanwhile opens nothing", async (
   };
   f.threads = f.open();
   await assert.rejects(open(f), /moved to another thread/);
+});
+
+test("a session that appears before the guard refuses gets the normal checks", async () => {
+  const cases = [
+    [{ labels: { "order-up.run": "1" }, metadata: { [CHANNEL_KEY]: other } }, /moved to another thread/],
+    [{ labels: { "order-up.run": "1" } }, /background Order Up worker/],
+    [{ metadata: { [CHANNEL_KEY]: other } }, /moved to another thread/],
+    [{ metadata: { [CHANNEL_KEY]: other, [THREAD_KEY]: link() } }, /moved to another thread/],
+  ];
+  for (const [extra, message] of cases) {
+    const f = daemon();
+    const exec = f.exec;
+    f.exec = async (command, args) => {
+      if (command === "paseo") f.agents.push(agent("raced", root, structuredClone(extra)));
+      return exec(command, args);
+    };
+    f.threads = f.open();
+    await assert.rejects(open(f), message);
+    assert.deepEqual(f.marked, []);
+  }
+});
+
+test("an archived session of this thread marked with another channel is not revived", async () => {
+  await refused(daemon([agent("old", root, { archivedAt: ARCHIVED, metadata: { [THREAD_KEY]: link(), [CHANNEL_KEY]: other } })]),
+    /moved to another thread/);
+});
+
+test("a raw handle equal to the plugin import id counts as this session", async (t) => {
+  const previous = process.env.BUZZ_PASEO_PLUGIN_PROVIDERS;
+  process.env.BUZZ_PASEO_PLUGIN_PROVIDERS = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "raw-handle-"));
+  t.after(async () => {
+    if (previous === undefined) delete process.env.BUZZ_PASEO_PLUGIN_PROVIDERS;
+    else process.env.BUZZ_PASEO_PLUGIN_PROVIDERS = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  for (const field of ["sessionId", "nativeHandle"]) {
+    const stray = agent("stray", "unrelated", { archivedAt: ARCHIVED, metadata: { [THREAD_KEY]: link(moved) } });
+    stray.persistence[field] = importId(root);
+    await writeFile(path.join(dir, "stray.json"), JSON.stringify(stray));
+    assert.deepEqual((await createSessionRecords(dir)([root], link())).map((row) => row.id), ["stray"]);
+    await refused(daemon([stray]), /moved to another thread/);
+  }
 });
 
 test("records on disk: only matching ones are returned, and an unknown answer refuses", async (t) => {

@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, reservationId, withImportLock } from "./bridge-capacity.mjs";
 import { bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
 import { storedThread } from "../shared/handoffs.mjs";
-import { PROVIDER, sessionIdOf } from "../shared/threads.mjs";
+import { PROVIDER, holdsSession, importId, sessionIdOf } from "../shared/threads.mjs";
 import { agentRecords } from "./agent-records.mjs";
 import { liveAgents } from "./threads.mjs";
 import { open, readFile, rename } from "node:fs/promises";
@@ -174,7 +174,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         if (admission) {
           const provider = agent.persistence?.provider ?? agent.provider;
           if (typeof provider !== "string" || !provider) throw new Error("missing Paseo agent provider");
-          for (const id of [sessionIdOf(agent.persistence), agent.persistence?.nativeHandle]) {
+          for (const id of [sessionIdOf(agent.persistence), agent.persistence?.sessionId, agent.persistence?.nativeHandle]) {
             if (id) {
               sessions.add(`${provider}\0${id}`);
               if (managedBackground) sessions.add(`${PROVIDER}\0${id}`);
@@ -226,13 +226,13 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         });
         stop.signal.throwIfAborted();
         const collisions = current.moved ? [root] : sessions;
-        if (entry.work[root] !== item || collisions.some(id => current.sessions.has(`${PROVIDER}\0${id}`))) {
+        if (entry.work[root] !== item || collisions.some(id => [id, importId(id)].some(value => current.sessions.has(`${PROVIDER}\0${value}`)))) {
           budget = null;
           throw new Error("thread changed during recount");
         }
         // An archived record of this root appeared: an import would revive it.
         const appeared = await boundedRead(() => threads.records([root], `buzz://message?channel=${channel}&id=${root}`), scanMs, stop.signal).catch(lookupFailed);
-        if (appeared.some(agent => agent.archivedAt && sessionIdOf(agent.persistence) === root && agent.persistence.provider === PROVIDER)) {
+        if (appeared.some(agent => agent.archivedAt && holdsSession(agent.persistence, root) && agent.persistence.provider === PROVIDER)) {
           budget = null;
           throw new Error("thread changed during recount");
         }
