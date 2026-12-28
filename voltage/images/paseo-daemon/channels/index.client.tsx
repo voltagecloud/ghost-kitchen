@@ -23,6 +23,7 @@ import { requestThread } from "./client/open-thread";
 import { plainText } from "./shared/status.mjs";
 import { contributePeople } from "./client/people";
 import { contributeShareChat } from "./client/share-chat";
+import { contributeShareNewChat } from "./client/share-new-chat";
 import { contributeCatchupBoard } from "./client/catchup-board";
 import { createBoardLinkedRunsHook, type SharedReadStream } from "./client/catchup-board-linked";
 
@@ -109,6 +110,7 @@ export function registerClient(
     contributePeople(client, useActivity, useInbox),
     contributeLificIntake(client, useActivity),
     contributeShareChat(client),
+    contributeShareNewChat(client),
   ];
   return () => {
     handle();

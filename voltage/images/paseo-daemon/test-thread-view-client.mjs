@@ -23,9 +23,9 @@ const dir = await mkdtemp(join(tmpdir(), "buzz-thread-view-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const output = join(dir, "thread-view.cjs");
 const host = {
-  "react-native": 'export const ScrollView = "ScrollView", Linking = {}, Platform = {select:()=>({})}, Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View";'
+  "react-native": 'export const Image = "Image", ScrollView = "ScrollView", Linking = {}, Platform = {select:()=>({})}, Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View";'
     + "export const StyleSheet = { create: (styles) => styles };",
-  "@getpaseo/plugin/client": "export const useAgents = null, useWorkspace = null, useWorkspaces = null, useComposer = null, useRpc = null; export const usePaseo = () => globalThis.goalPaseo, openExternalUrl = async (url) => globalThis.openedRuns.push(url), useAgent = (agentId, select) => select(globalThis.threadViewAgents[agentId]);"
+  "@getpaseo/plugin/client": "export const useAgents = null, useWorkspace = null, useWorkspaces = null, useComposer = null, useNewWorkspace = null, useRpc = null; export const usePaseo = () => globalThis.goalPaseo, openExternalUrl = async (url) => globalThis.openedRuns.push(url), useAgent = (agentId, select) => select(globalThis.threadViewAgents[agentId]);"
     + "export const useComposers = (selector) => globalThis.threadViewComposers?.[selector.agentId] ?? [];",
   "@getpaseo/plugin/client/ui": 'export const Action = null, Combobox = null, FlatList = null, Modal = {}, SettingsAction = null, SettingsCard = null, SettingsInput = null, SettingsRow = null, SettingsSelect = null, SettingsSwitch = null, SidebarRow = null, TextInput = null, WorkspaceRowBadge = null, useToast = null; export const Icon = "Icon", Markdown = "Markdown", ComposerPill = "ComposerPill", ScrollView = "ScrollView";',
 };

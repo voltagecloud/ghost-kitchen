@@ -1,7 +1,9 @@
 // End to end: two stock Paseo daemons run the real buzz-channels plugin
 // against one synthetic relay. The owner shares an assistant chat, the
 // teammate's daemon loads its thread, and the teammate's reply wakes the
-// assistant, whose answer joins the thread.
+// assistant, whose answer joins the thread. A new workspace created with Shared
+// chosen posts its first message and answer, and sends nothing when sharing
+// cannot be saved.
 //
 //   PASEO_TEST_PREFIX="$prefix" node voltage/images/paseo-daemon/test-shared-chats-daemon.mjs
 //
@@ -14,6 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { SHARE_KEY, VISIT_KEY } from "./channels/shared/share-new.mjs";
 
 const prefix = process.env.PASEO_TEST_PREFIX;
 if (!prefix) { console.log("test-shared-chats-daemon: skipped (set PASEO_TEST_PREFIX)"); process.exit(0); }
@@ -49,6 +52,7 @@ if (args[0] === "acp-bridge" || process.argv[1].endsWith("fake-acp")) {
     if (method === "session/load" || method === "session/set_model") return send({ id, result: {} });
     if (method !== "session/prompt") return send({ id, error: { code: -32601, message: "unsupported" } });
     const text = params.prompt.filter((i) => i.type === "text").map((i) => i.text).join("\\n");
+    fs.appendFileSync(${JSON.stringify(calls)}, "prompt " + JSON.stringify(text) + "\\n");
     send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Answer to: " + text.split("\\n").at(-1) } } } });
     send({ id, result: { stopReason: "end_turn" } });
   });
@@ -159,6 +163,78 @@ try {
   assert.equal(streams.length, 1);
   assert.ok(!alive(streams[0]), "a private chat has no stream");
   console.log("ok: making the chat private stops posting and the stream");
+
+  // The New workspace screen: the choice travels with the agent it creates.
+  const { projects } = await owner.client.listProjects();
+  const project = projects.find((entry) => entry.projectRootPath === owner.cwd);
+  const offer = await owner.rpc("chat.share-offer", { projectId: project.projectId, provider: ASSISTANT });
+  assert.deepEqual(offer, { available: true, workspace: "engineering", channel: CHANNEL, people: ["Mate"] });
+  assert.equal((await owner.rpc("chat.share-offer", { projectId: project.projectId, provider: "buzz-threads" })).available, false);
+  let visits = 0;
+  const create = (prompt, { chosen = `visit-${++visits}`, stored = chosen, picked = ASSISTANT } = {}) => owner.client.createWorkspace({
+    source: { kind: "directory", path: owner.cwd }, metadata: { [VISIT_KEY]: stored }, idempotencyKey: `new-${prompt}`,
+    agent: { config: { provider: ASSISTANT, model: "m", cwd: owner.cwd }, initialPrompt: prompt,
+      metadata: { [SHARE_KEY]: { visit: chosen, channel: CHANNEL, provider: picked, workspace: "engineering", people: ["Mate"] } } },
+  });
+  // Turns of the chat itself. Paseo's workspace naming also reads a new prompt, in its own session.
+  const prompted = async (prompt) => (await readFile(calls, "utf8")).split("\n").filter((line) => line === `prompt ${JSON.stringify(prompt)}`).length;
+
+  const stale = await create("Stale choice", { stored: "a-later-visit" });
+  assert.ok(stale.agent, stale.error);
+  await until("the private answer", async () => (await prompted("Stale choice")) === 1);
+  await sleep(2000);
+  assert.equal((await posts()).length, 5, "a choice from an earlier visit shares nothing");
+  console.log("ok: a choice from an earlier visit stays private");
+
+  const state = path.join(work, "owner", ".paseo", "buzz-shared-chats.json");
+  await mkdir(`${state}.tmp`);
+  const refused = await create("Never sent").then((made) => made.error, (error) => error.message);
+  assert.match(refused, /your message was not sent/);
+  await sleep(2000);
+  assert.equal(await prompted("Never sent"), 0, "the chat never got the prompt");
+  assert.equal((await posts()).length, 5);
+  await rm(`${state}.tmp`, { recursive: true });
+  console.log("ok: a chat that cannot be shared sends nothing");
+
+  const made = await create("Born shared");
+  assert.ok(made.agent, made.error);
+  await until("the first turn in the thread", async () => (await posts()).length === 7);
+  const [question, answer] = (await posts()).slice(5);
+  assert.deepEqual([question.content, answer.content], ["Born shared", "Assistant: Answer to: Born shared"]);
+  assert.deepEqual(answer.tags.find((tag) => tag[0] === "e"), ["e", question.id, "", "root"]);
+  const again = await create("Born shared", { chosen: `visit-${visits}` });
+  assert.equal(again.agent?.id, made.agent.id, "a retry is the same chat");
+  await sleep(2000);
+  assert.equal((await posts()).length, 7, "and the same thread");
+  assert.equal(await prompted("Born shared"), 1);
+  console.log("ok: a new chat chosen as Shared posts its first message and answer to one thread");
+  // Paseo opens an existing chat as a "create" again when it switches provider,
+  // with the metadata it was born with. Archiving has forgotten it by then.
+  const chat = made.agent.id;
+  await owner.rpc("chat.share", { agentId: chat, shared: false });
+  await owner.json("agent", "send", chat, "--prompt", "Secret after Make private");
+  await until("the private turn", async () => (await prompted("Secret after Make private")) === 1);
+  await owner.client.archiveAgent(chat);
+  await owner.client.refreshAgent(chat);
+  // A switch sends its message as the next turn.
+  await owner.client.switchAgentProvider(chat, { provider: "buzz-threads", model: "m", text: "Over to threads" });
+  await until("the switched turn", async () => (await owner.json("agent", "inspect", chat).then((row) => JSON.stringify(row))).includes("buzz-threads"));
+  await sleep(2000);
+  await owner.client.switchAgentProvider(chat, { provider: ASSISTANT, model: "m", text: "After switching back" });
+  await sleep(3000);
+  await owner.json("agent", "send", chat, "--prompt", "One more turn");
+  await sleep(3000);
+  assert.equal((await owner.rpc("chat.share-state", { agentId: chat })).shared, false, "a switched chat is not shared again");
+  assert.equal((await posts()).length, 7, JSON.stringify(await texts()));
+  console.log("ok: archive, unarchive and switching provider never share a chat or its history");
+
+  const mismatch = await create("Wrong provider", { picked: "buzz-threads" }).then((result) => result.error, (error) => error.message);
+  assert.match(mismatch, /your message was not sent/);
+  await sleep(2000);
+  assert.equal(await prompted("Wrong provider"), 0, "the chat never got the prompt");
+  assert.equal((await posts()).length, 7);
+  console.log("ok: a choice made for another provider sends nothing");
+
   await Promise.all([owner.client.close(), mate.client.close()]);
 } catch (error) { failed = error; }
 finally {

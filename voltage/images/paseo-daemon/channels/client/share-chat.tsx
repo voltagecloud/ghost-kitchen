@@ -11,10 +11,13 @@ const REFRESH_MS = 15_000;
 
 const listed = (names: string[]) => names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 
+/** Who can direct the assistant from a shared thread. */
+export const directsText = (people: string[]) => people.length ? `${listed(people)} can answer and correct your assistant from the thread.` : "Only you can direct your assistant.";
+
 /** The pill's words and the popover's explanation for one state. */
 export function shareText(state: State) {
   const where = state.workspace ?? "this workspace";
-  const directs = state.people.length ? `${listed(state.people)} can answer and correct your assistant from the thread.` : "Only you can direct your assistant.";
+  const directs = directsText(state.people);
   if (!state.shared) return { label: "Private", icon: "Lock", action: `Share with ${where}`,
     body: `Only you can see this chat. If you share it, your next messages and the assistant's answers are posted to a thread in ${where}, where everyone in the channel can read them. ${directs} Earlier messages and tool activity stay private.` };
   if (state.held) return { label: "Shared, waiting for you", icon: "Users", action: "Continue",

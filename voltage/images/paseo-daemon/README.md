@@ -751,6 +751,16 @@ The plugin also provides a top-level **Board** (`buzz-board`) catch-up screen gr
 A personal assistant chat in a workspace shows a **Private** pill above the message box. It is visible only to its owner.
 Choose **Private → Share with <workspace>** to work on it with teammates. No other provider is needed.
 
+To share from the first message, use the **Private** choice above the message box on **New workspace** (on a phone it is in the composer's settings sheet) and pick **Shared with <workspace>**.
+It shows who can read the chat and who can direct the assistant. It is offered for an assistant provider when the chosen project is a workspace with exactly one channel you can post in, and the workspace is not a new worktree.
+Private is the default on every visit, and changing the project or provider returns to it. Sharing is saved before the first prompt: your first message starts the thread and the first answer joins it.
+If sharing cannot be turned on, the chat is not started and nothing is sent; the workspace Paseo already made keeps your draft, where you can try again or choose Private.
+The same happens when the choice was made for a different provider, or when sharing takes more than 20 seconds to turn on, for example behind a slow relay.
+On a phone the New workspace screen repeats the Shared audience outside the sheet. It cannot read the provider, so it says that another provider sends nothing.
+Only a chat that does not exist yet can start shared. Switching an existing chat's provider, or reopening an archived one, never shares it, including after **Make private**.
+A reload of a kept draft can lose the choice. The draft then shows **Private** above the message box (on a phone, in the composer's settings sheet, so open it to check before you send). To share such a chat, use its **Private** pill after sending, which keeps the first message private.
+Paseo names a new workspace from your first message in a separate private session, which can happen even when the send is refused.
+
 | | While the chat is shared |
 | --- | --- |
 | Posted to one thread in the workspace channel | The owner's new messages and the assistant's answers |
