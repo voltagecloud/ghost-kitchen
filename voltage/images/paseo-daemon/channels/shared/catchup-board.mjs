@@ -216,7 +216,7 @@ function sha256Hex(text) {
 // overwrite a review acknowledgement. Only completed summaries
 // advance it, never inbox reads or feed refresh timestamps.
 export function acknowledgementKey(key, watermark) {
-  return /^result:(reply|summary):[a-f0-9]{32}$/.test(watermark ?? "") ? resultKey(key) : key;
+  return /^result:(?:(?:reply|summary):[a-f0-9]{32}|summary:[a-f0-9]{64})$/.test(watermark ?? "") ? resultKey(key) : key;
 }
 
 export function resultKey(key) {
@@ -229,11 +229,16 @@ function latestResult(thread, agents) {
       isOrderUpWorkerText(newestReplyOf(thread)?.preview)) return null;
   let latest = null;
   for (const { agent } of agents.stopped) {
-    if (agent.source === "summary" && agent.at > (latest?.at ?? 0)) latest = agent;
+    if (agent.source !== "summary") continue;
+    if (agent.at > (latest?.at ?? 0) ||
+        (latest && agent.at === latest.at && (agent.summaryId ?? "") > (latest.summaryId ?? ""))) {
+      latest = agent;
+    }
   }
   if (!latest?.text?.trim() || isOrderUpWorkerText(latest.text)) return null;
-  const digest = sha256Hex(JSON.stringify([latest.at, latest.pubkey])).slice(0, 32);
-  return { ms: latest.at * 1000, token: `result:summary:${digest}` };
+  // Older snapshots have no revision. Their timestamp remains a lower bound.
+  const revision = latest.summaryId ?? sha256Hex(JSON.stringify([latest.at, latest.pubkey])).slice(0, 32);
+  return { ms: latest.at * 1000, token: `result:summary:${revision}` };
 }
 
 /** @type {Record<CatchupBucket, { label: string; shortLabel: string; emptyText: string; tone: "danger" | "warning" | "accent" | "success" }>} */
@@ -1317,7 +1322,7 @@ function buildThreadNeedsYouBlocks({
 export function buildGhostKitchenCatchupBoard({
   activity = null,
   inbox = null,
-  linkedBindings = null,
+  linkedBindings,
   orderUp = null,
   catchupState = {},
   nowMs = Date.now(),
@@ -1597,15 +1602,22 @@ export function buildGhostKitchenCatchupBoard({
       const teamActivity = knownDone && starter !== viewer && thread.viewerMentioned === false && inboxLive && inbox.supported !== false &&
         !mention?.owner_mention && mention?.mentioned_key !== viewer && !linked &&
         !ch.agentsPending && !agentInfo.all.some(entry => entry.isMine);
-      const result = knownDone && starter === viewer && !ch.agentsPending && !paused && !linked?.prUrl && !linked?.review &&
-        (!linked || linked.state === "succeeded") && catchupState && checkKey
+      // Only the standalone hook omits bindings. A configured feed can lose
+      // a route during refresh, including when other routes are still live.
+      const noPr = linkedBindings === undefined ||
+        (linked?.state === "succeeded" && !linked.prUrl && !linked.review);
+      const result = noPr && knownDone && starter === viewer && !ch.agentsPending && !paused && catchupState && checkKey
         ? latestResult(thread, agentInfo) : null;
       const seenKey = result && resultKey(checkKey);
       const seenAt = seenKey ? checkedMap[seenKey] ?? 0 : 0;
+      const seenToken = seenKey && watermarkMap[seenKey];
+      // Match progress.mjs ordering only when both revisions are known.
+      const revised = result && result.ms === seenAt && /^result:summary:[a-f0-9]{64}$/.test(seenToken) &&
+        result.token.length === seenToken.length && result.token > seenToken;
       const previousReview = !linked && checkedWatermarkId?.startsWith("review:") ? checkedAtMs : null;
       const newResult = Boolean(result && result.ms >= dayStartMs && result.ms <= nowMs &&
         result.ms > (previousReview ?? 0) &&
-        result.ms > seenAt);
+        (result.ms > seenAt || revised));
 
       cards.push({
         key: checkKey ?? `thread:${tKey}`,

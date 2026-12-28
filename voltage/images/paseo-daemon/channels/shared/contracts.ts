@@ -22,6 +22,7 @@ export const threadAgent = z.object({
   reason: z.string(),
   /** `summary` when the state comes from a progress summary. */
   source: z.enum(["summary"]).nullable(),
+  summaryId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   /** When the summary was posted, in seconds. */
   at: z.number().int().nullable(),
   /** The summary text: at most 280 characters, which is up to 560 UTF-16 units. */

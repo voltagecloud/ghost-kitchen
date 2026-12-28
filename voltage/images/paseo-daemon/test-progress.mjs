@@ -153,12 +153,13 @@ test("reader public check: a private owner's summary and an unattested summary n
 test("the newest summary of an agent decides, and an attested message alone shows no fresh progress", () => {
   const agent = hex(20);
   const evidence = agentEvidence([
-    summaryEvent(1, agent, now - 20, "working"), summaryEvent(2, agent, now - 10, "stopped"),
+    summaryEvent(2, agent, now - 10, "stopped"), summaryEvent(1, agent, now - 10, "working"),
     { id: hex(3), pubkey: hex(21), kind: 9, created_at: now, content: "done", tags: [["h", channel], ["e", root, "", "reply"], auth] },
   ], channel, () => root).get(root);
   const answers = new Map([[hex(2), { agent: true, owner: hex(30) }], [hex(3), { agent: true, owner: hex(30) }]]);
   const rows = threadAgents(evidence, { checked: (id) => answers.get(id), isPublic: () => true, now });
   assert.deepEqual(rows.map((row) => [row.pubkey, row.state]), [[agent, "stopped"], [hex(21), "unknown"]]);
+  assert.equal(rows[0].summaryId, hex(2));
   assert.equal(rows[1].reason, REASONS.stale);
 });
 

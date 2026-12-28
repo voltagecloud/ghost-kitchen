@@ -3,7 +3,7 @@
 //
 // Trust boundary:
 // - Never calls any RPC unless the daemon exports `contracts.linkedRuns` (standalone/default builds
-//   use `useNoLinkedRuns`, returning `linkedBindings: null` with zero RPCs).
+//   use `useNoLinkedRuns`, returning `linkedBindings: undefined` with zero RPCs).
 // - Reuses `linkedGoals` (`./linked-goals.tsx`) and a single shared eligibility/uniqueness evaluator
 //   for BOTH projection and pre-dispatch re-authorization (viewer, epoch, generation, freshness,
 //   unambiguous canPost, non-viewer decision isolation, and route/runId uniqueness).
@@ -57,7 +57,7 @@ export type VerifiedBoardBinding = {
 };
 
 export type BoardLinkedResult = {
-  readonly linkedBindings: readonly VerifiedBoardBinding[] | null;
+  readonly linkedBindings: readonly VerifiedBoardBinding[] | null | undefined;
   readonly runOpeners: ReadonlyMap<string, BoardRunOpener>;
   readonly runOpenError: string | null;
 };
@@ -97,8 +97,10 @@ const EMPTY_RESULT: BoardLinkedResult = Object.freeze({
   runOpenError: null,
 });
 
+const NO_FEED: BoardLinkedResult = Object.freeze({ ...EMPTY_RESULT, linkedBindings: undefined });
+
 /** Default GK-only fallback: zero RPCs, zero subscriptions. */
-export const useNoLinkedRuns: UseBoardLinkedRuns = () => EMPTY_RESULT;
+export const useNoLinkedRuns: UseBoardLinkedRuns = () => NO_FEED;
 
 function hasReservedRootSegment(pathname: string): boolean {
   const segments = pathname

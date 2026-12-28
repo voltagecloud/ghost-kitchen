@@ -2026,6 +2026,16 @@ test("only a verified pending PR review adds attention and a check action", () =
     state: "stopped", source: "summary", at: thread.lastAt, text: "Complete" }];
   assert.equal(build(null).cards[0].canCheck, false);
   assert.equal(build(null).cards[0].bucket, "done_today");
+  thread.starter = { pubkey: viewer };
+  assert.equal(build(binding, {}).cards[0].bucket, "ready_to_check");
+  assert.equal(build(null, {}).cards[0].newResult, null);
+  const unavailable = buildGhostKitchenCatchupBoard({
+    activity, nowMs: NOW, localDayStartMs: DAY_START, linkedBindings: null,
+    inbox: { status: "live", items: [] },
+  });
+  assert.equal(unavailable.cards[0].newResult, null);
+  assert.equal(build(binding, {}).cards[0].bucket, "ready_to_check");
+  thread.starter = { pubkey: otherViewer };
   thread.agents = [];
   const board = build(binding);
   const card = board.cards[0];
@@ -2093,7 +2103,7 @@ test("viewer results, mentions and team updates keep independent visibility and 
   const answer = thread(1, viewer);
   const reply = { at: answer.lastAt, id: hex(100), author: { pubkey: otherViewer }, preview: "Answer" };
   answer.recentReplies = [reply];
-  const summary = { pubkey: sam, owner: { pubkey: viewer }, at: answer.lastAt,
+  const summary = { summaryId: hex(200), pubkey: sam, owner: { pubkey: viewer }, at: answer.lastAt,
     state: "stopped", source: "summary", text: "Answer" };
   answer.agents = [summary];
   const team = thread(2, otherViewer);
@@ -2171,6 +2181,16 @@ test("viewer results, mentions and team updates keep independent visibility and 
   reply.at++;
   reply.id = hex(101);
   assert.equal(read().newResult, null);
+  summary.summaryId = hex(201);
+  const revised = read().newResult;
+  assert.ok(revised);
+  await store().check({ channel: opsChannel, root: answer.root,
+    checkedAtMs: revised.activityMs, watermarkId: revised.watermarkId });
+  const replay = await store().state();
+  const replayMarker = () => build(replay).cards.find(c => c.root === answer.root).newResult;
+  assert.equal(replayMarker(), null);
+  summary.summaryId = hex(200);
+  assert.equal(replayMarker(), null);
   summary.at++;
   assert.ok(read().newResult);
   answer.starter = null;
