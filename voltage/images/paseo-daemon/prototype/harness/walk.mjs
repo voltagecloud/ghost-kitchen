@@ -7,7 +7,7 @@
 //
 // Options:
 //   --name <prefix>        file name prefix (default: the scenario)
-//   --steps <a,b,...>      pill, scrolled, popover, sharing, reply, keyboard, tabs, pause, quiet-resume, mention, demotion
+//   --steps <a,b,...>      pill, scrolled, popover, goals, sharing, reply, keyboard, tabs, pause, quiet-resume, mention, demotion
 //   --viewports <a,b>      phone, desktop (default both)
 //   --themes <a,b>         light, dark (default both)
 //   --video                record a .webm per viewport and theme
@@ -155,6 +155,18 @@ try {
           await page.mouse.move(viewport.width / 2 + (phone ? 0 : 150), viewport.height / 3);
           for (let n = 0; n < 6; n++) { await page.mouse.wheel(0, -900); await sleep(120); }
           await shot("scrolled-up");
+        } else if (step === "goals") {
+          await openTab(active);
+          await waitPill(/Your decision/, 30000);
+          await shot("decision");
+          await openPopover();
+          const roster = page.getByTestId("buzz-thread-roster").first();
+          await roster.getByText("Prepare the sample release", { exact: true }).waitFor();
+          await roster.getByTestId("buzz-linked-goal-open").waitFor();
+          await shot("goal");
+          await roster.getByText(/Release notes merged/).first().scrollIntoViewIfNeeded();
+          await shot("outcome");
+          await closePopover();
         } else if (step === "popover") {
           await openTab(active);
           await openPopover();

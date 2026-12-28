@@ -123,6 +123,7 @@ function createNativeInboxPush(notifications, signal, timeoutMs, onCapacity) {
           body: item.preview.trim() || "You have an unread Buzz mention.",
           key: item.latest_event_id,
           open: { type: "screen", screenId: "inbox" },
+          data: { kind: "buzz-screen", screenId: "inbox" },
         });
       } finally {
         const wasFull = isFull();

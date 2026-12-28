@@ -19,7 +19,7 @@ import { activity, type ActivitySnapshot } from "./shared/contracts";
 import { contributeInbox, needsYouThreads, useInbox, INBOX_SCREEN } from "./client/inbox";
 import { contributeRecentSidebar } from "./client/recent";
 import { contributeLificIntake } from "./client/lific-intake";
-import { requestThread } from "./client/open-thread";
+import { focusDecision, requestThread } from "./client/open-thread";
 import { plainText } from "./shared/status.mjs";
 import { contributePeople } from "./client/people";
 import { contributeShareChat } from "./client/share-chat";
@@ -55,10 +55,29 @@ function DecisionSidebar({ openScreen, currentScreen }: PluginSidebarItemProps) 
 
 // A hoisted declaration: the host copies CommonJS exports before later statements run.
 export default function contribute(client: PluginClientContext) {
-  // Standalone builds lack #455. Only use the registered contract and its schema.
+  // A build without the contract stays inert. Only use the registered contract and its schema.
   const rpc = Reflect.get(contracts, "linkedRuns");
   return registerClient(client, rpc ? sharedReads(async (input) =>
     rpc.output.parse(await client.rpc(rpc, input))) : undefined);
+}
+
+/**
+ * Paseo uses a plugin's notification handler instead of the notification's
+ * own target once any handler returns. Every notice this daemon sends names
+ * its target in `data`; a notice without one (an older daemon) throws so the
+ * host falls back to the declarative target.
+ */
+export function openNotification({ event, navigation, openScreen }: Parameters<Parameters<PluginClientContext["onNotificationOpen"]>[0]>[0]) {
+  const data = event.data ?? {};
+  const text = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 128 ? value : null;
+  const agentId = text(data.agentId) ?? text(data.parentId);
+  if (data.kind === "buzz-decision" && agentId && text(data.runId) && text(data.decisionId)) {
+    // The card and roster highlight it only while it is still this viewer's current decision.
+    focusDecision({ parentId: agentId, runId: data.runId as string, decisionId: data.decisionId as string });
+    navigation.openAgent({ agentId });
+  } else if (data.kind === "buzz-agent" && agentId) navigation.openAgent({ agentId });
+  else if (data.kind === "buzz-screen" && data.screenId === INBOX_SCREEN) openScreen({ screenId: INBOX_SCREEN });
+  else throw new Error("No Buzz notification target");
 }
 
 export function registerClient(
@@ -86,6 +105,7 @@ export function registerClient(
     for (const listener of listeners) listener();
   });
   const cleanups = [
+    ...(typeof client.onNotificationOpen === "function" ? [client.onNotificationOpen(openNotification)] : []),
     contributeCatchupBoard(client, useActivity, useInbox, useBoardLinked),
     contributeInbox(client, useActivity),
     contributeRecentSidebar(client),

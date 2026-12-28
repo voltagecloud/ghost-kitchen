@@ -32,7 +32,7 @@ const host = {
 await build({
   // The thread view, and the mention focus the inbox records before it opens a thread.
   stdin: {
-    contents: 'export * as contracts from "../shared/contracts"; export { default as contribute, registerClient, sharedReads } from "../index.client.tsx"; export * from "./thread-view.tsx"; export * from "./linked-goals.tsx"; export * from "./handoffs.tsx"; export { focusQuestion } from "./open-thread.ts";',
+    contents: 'export * as contracts from "../shared/contracts"; export { default as contribute, registerClient, sharedReads, openNotification } from "../index.client.tsx"; export * from "./thread-view.tsx"; export * from "./linked-goals.tsx"; export * from "./handoffs.tsx"; export { focusQuestion, focusDecision } from "./open-thread.ts";',
     resolveDir: fileURLToPath(new URL("./channels/client/", import.meta.url)), loader: "ts",
   },
   outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
@@ -492,7 +492,7 @@ function meetingThread(now, extra = {}) {
 }
 
 /** The pill of `agentId`'s tab, its popover once opened, and setters for the snapshot and inbox. */
-async function pillOf(t, { useRead, registered = false, rpc = async () => ({ accepted: true }), viewer = owner, canPost = true, names = ["Tyr"], role = () => "member", members, inbox = null, agentId = "session" } = {}) {
+async function pillOf(t, { compact = true, useRead, registered = false, rpc = async () => ({ accepted: true }), viewer = owner, canPost = true, names = ["Tyr"], role = () => "member", members, inbox = null, agentId = "session" } = {}) {
   const calls = [];
   const { pills, client, renderers } = contributed({
     pill: true,
@@ -520,7 +520,7 @@ async function pillOf(t, { useRead, registered = false, rpc = async () => ({ acc
   t.after(cleanup);
   const { Component } = pills.get("buzz-thread");
   let Popover = null, closed = 0;
-  const host = { theme: { colors: dark }, host: { id: "h", label: "h" }, layout: { compact: true, platform: "web" }, workspaceId: "w", agentId };
+  const host = { theme: { colors: dark }, host: { id: "h", label: "h" }, layout: { compact, platform: compact ? "ios" : "web" }, workspaceId: "w", agentId };
   const props = { ...host, openScreen: () => {}, openPopover: (Content) => { Popover = Content; } };
   let pill, popover = null;
   await act(async () => { pill = create(React.createElement(Component, props)); });
@@ -545,7 +545,7 @@ async function pillOf(t, { useRead, registered = false, rpc = async () => ({ acc
   const inPopover = () => texts(popover);
   const button = (name) => popover.root.findAll((node) => node.props.accessibilityRole === "button" && node.props.accessibilityLabel === name)[0] ?? null;
   const dismiss = () => act(async () => { popover.unmount(); popover = null; });
-  return { cleanup, renderers, subscriptions, set, open, dismiss, label, pill: () => pill, inPopover, button, calls, closed: () => closed, rerender };
+  return { cleanup, renderers, subscriptions, set, open, dismiss, label, pill: () => pill, popover: () => popover, inPopover, button, calls, closed: () => closed, rerender };
 }
 
 test("pill: shows only on a Ghost Kitchen thread tab, says the thread's state at a glance, and its roster opens as a popover", async (t) => {
@@ -973,9 +973,7 @@ test("linked goals require an unambiguous current grant and exact immutable bind
   for (const runLink of [decision.runLink + "?x", decision.runLink.replace("https", "http"), "https://other.invalid/runs/" + decision.runId]) {
     assert.equal(select({}, {}, { ...decision, runLink })[0].open, null);
   }
-  const [guest] = select({}, { channels: [{ channel, canPost: false }] });
-  assert.equal(guest.question, null);
-  assert.equal(guest.open, null);
+  assert.deepEqual(select({}, { channels: [{ channel, canPost: false }] }), []);
   const stripped = { ...read, bindings: read.bindings.map(({ childId, handoffId, runId, revision }) =>
     ({ childId, handoffId, runId, revision })) };
   const [revoked] = select({ bindings: stripped.bindings });
@@ -1000,7 +998,7 @@ test("open roster replaces grants at equal revision, drops old epoch and priorit
   assert.match(text(), /Your decision.*Schedule pending.*Open run.*Notes ready/);
   role = "guest";
   await open();
-  assert.doesNotMatch(text(), /Your decision|Should the sample|Open run/);
+  assert.doesNotMatch(text(), /Your decision|Should the sample|Open run|Prepare a sample release|Notes ready/);
   assert.doesNotMatch(label(), /Your decision/);
   role = "member";
   await open();
@@ -1020,7 +1018,74 @@ test("open roster replaces grants at equal revision, drops old epoch and priorit
   assert.ok(!calls.some(([name]) => name === "thread.control"));
 });
 
-test("registered handoff cards and pill share retry, revocation and late-read handling across tab changes", async (t) => {
+test("a decision notification opens its session and highlights only that current decision until it resolves", async (t) => {
+  const now = clock(t);
+  const { openNotification, focusDecision } = load(output);
+  t.after(() => focusDecision(null));
+  const read = projection();
+  read.parentId = "session";
+  read.root = root;
+  read.snapshots = read.snapshots.map((s) => ({ ...s, root }));
+  const { set, open, label, inPopover } = await pillOf(t, { viewer: read.viewer, useRead: () => read });
+  const refresh = () => set(meetingThread(now), now * 1000, { marker: { epoch: "a", sequence: 1 } });
+  await refresh();
+  await open();
+  assert.doesNotMatch(inPopover().join(" "), /from your notification/);
+  // A notice for an older decision of the same run highlights nothing.
+  const opened = [], screens = [];
+  const tap = (data) => openNotification({ event: { type: "opened", notificationId: "n", data },
+    navigation: { openAgent: (input) => opened.push(input.agentId) }, openScreen: (input) => screens.push(input.screenId) });
+  await act(async () => tap({ kind: "buzz-decision", parentId: "session", runId: decision.runId, decisionId: "window-0" }));
+  assert.doesNotMatch(inPopover().join(" "), /from your notification/);
+  await act(async () => tap({ kind: "buzz-decision", parentId: "session", runId: decision.runId, decisionId: decision.decision.id }));
+  assert.deepEqual(opened, ["session", "session"]);
+  const text = () => inPopover().join(" ");
+  assert.match(text(), /Your decision · Waiting.*from your notification.*Should the sample/);
+  assert.match(label(), /^Your decision/);
+  // Resolution at a newer revision clears the decision and its highlight.
+  read.snapshots[0] = { ...decision, root, revision: 5, state: "running", decision: null, blocker: null };
+  read.bindings = read.bindings.map((b) => b.handoffId === decision.handoffId ? { ...b, revision: 5, decisionId: undefined } : b);
+  await refresh();
+  assert.doesNotMatch(text(), /from your notification|Your decision|Should the sample/);
+  assert.match(text(), /Linked run · Running/);
+  // Other Buzz notices keep their own targets; a notice without one falls back to Paseo's.
+  tap({ kind: "buzz-screen", screenId: "inbox" });
+  tap({ kind: "buzz-agent", agentId: "parent" });
+  assert.deepEqual(screens, ["inbox"]);
+  assert.deepEqual(opened.slice(2), ["parent"]);
+  assert.throws(() => tap(undefined), /No Buzz notification target/);
+  assert.throws(() => tap({ kind: "buzz-screen", screenId: "elsewhere" }), /No Buzz notification target/);
+});
+
+test("the goal card is legible to screen readers with one stop for its summary and one for Open run", async (t) => {
+  const now = clock(t);
+  const read = projection();
+  read.parentId = "session";
+  read.root = root;
+  read.snapshots = read.snapshots.map((s) => ({ ...s, root }));
+  const { set, open, popover } = await pillOf(t, { viewer: read.viewer, useRead: () => read });
+  await set(meetingThread(now), now * 1000, { marker: { epoch: "a", sequence: 1 } });
+  await open();
+  const { goalSummary } = load(output);
+  const [mine, other] = popover().root.findAll((n) => typeof n.type === "string" && n.props.accessible === true &&
+    /^(Your decision|Linked run)\./.test(n.props.accessibilityLabel ?? ""));
+  assert.match(mine.props.accessibilityLabel, /^Your decision\. Prepare a sample release\. Question: .*Status: Waiting/);
+  assert.match(other.props.accessibilityLabel, /^Linked run\./);
+  // The link is its own stop, named for its run, and its visible text is not read twice.
+  const links = popover().root.findAll((n) => typeof n.type === "string" && n.props.testID === "buzz-linked-goal-open");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].props.accessibilityRole, "link");
+  assert.equal(links[0].props.accessibilityLabel, "Open run: " + decision.goal);
+  assert.equal(links[0].findByType("Text").props.accessible, false);
+  assert.ok(!mine.findAll((n) => n.props.testID === "buzz-linked-goal-open").length);
+  const summary = goalSummary({ mine: true, focused: false, state: "waiting", goal: decision.goal, question: decision.decision.question,
+    step: decision.step, blocker: decision.blocker, outcome: null, updatedAt: decision.updatedAt });
+  assert.match(summary, /^Your decision\. Prepare a sample release\. Question: Should the sample.*Status: Waiting\. Step: Choose a release window\. Blocked: Schedule pending\. Updated /);
+  assert.match(goalSummary({ mine: false, state: "succeeded", goal: "g", question: null, step: "merged", blocker: null, outcome: "Released", updatedAt: "bad" }),
+    /^Linked run\. g\. Status: Done\. Step: merged\. Outcome: Released$/);
+});
+
+for (const compact of [true, false]) test((compact ? "phone: " : "desktop: ") + "registered handoff cards and pill share retry, revocation and late-read handling across tab changes", async (t) => {
   const now = clock(t, ["setTimeout"]);
   const read = projection();
   read.bindings.reverse(); // Fixture order is opposite the cards.
@@ -1038,10 +1103,10 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   }, (url) => opened.push(url));
   let resolveRole;
   const pending = new Promise((resolve) => { resolveRole = resolve; });
-  const pill = await pillOf(t, { viewer: read.viewer, agentId: read.parentId, role: () => pending, useRead });
+  const pill = await pillOf(t, { compact, viewer: read.viewer, agentId: read.parentId, role: () => pending, useRead });
   await pill.set({ ...meetingThread(now), root: read.root }, now * 1000);
   const { Component } = pill.renderers.get("buzz-handoff");
-  const card = (item, agentId = read.parentId) => React.createElement(Component, { item, agentId, theme: { colors: light } });
+  const card = (item, agentId = read.parentId) => React.createElement(Component, { item, layout: { compact, platform: compact ? "ios" : "web" }, agentId, theme: { colors: light } });
   let views;
   await act(async () => { views = joinCase.cards.map((item) => create(card(item))); });
   t.after(() => {
@@ -1058,12 +1123,12 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   assert.doesNotMatch(texts(b).join(" "), /Open run|Should the sample/);
   assert.ok(texts(a).includes(decision.decision.question));
   assert.doesNotMatch(texts(a).join(" "), /Notes ready/);
-  const press = a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress;
+  const press = a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress;
   await act(press);
   assert.deepEqual(opened, [decision.runLink]);
   assert.deepEqual(requests, [{ parentId: read.parentId, channel, root: read.root, generation: 0 }]);
   answer = { ...read, bindings: [{ ...read.bindings[0], openOrigin: undefined, decisionId: undefined }, read.bindings[1]] };
-  await act(a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress);
+  await act(a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress);
   assert.deepEqual(opened, [decision.runLink]);
   assert.doesNotMatch(texts(a).join(" "), /Should the sample|Open run/);
   assert.doesNotMatch(pill.label(), /Your decision/);
@@ -1072,7 +1137,7 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   const oldEpoch = Promise.withResolvers();
   answer = oldEpoch.promise;
   let oldOpen;
-  await act(async () => { oldOpen = a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress(); });
+  await act(async () => { oldOpen = a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress(); });
   await act(async () => {
     pill.subscriptions.get("channels.activity")({ status: "live", viewer: read.viewer, refreshedAt: now * 1000,
       marker: { epoch: "b", sequence: 2 }, channels: [{ channel, canPost: true, threads: [] }] });
@@ -1084,7 +1149,7 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   await pill.set({ ...meetingThread(now), root: read.root }, now * 1000);
   await act(async () => begin()(read));
   answer = new Error("read failed");
-  await act(a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress);
+  await act(a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress);
   assert.doesNotMatch(texts(a).join(" "), /Should the sample|Open run|Schedule pending/);
   assert.doesNotMatch(pill.label(), /Your decision/);
   await act(async () => begin()(read));
@@ -1146,7 +1211,7 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   const recheck = Promise.withResolvers();
   answer = recheck.promise;
   let opening;
-  await act(async () => { opening = a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress(); });
+  await act(async () => { opening = a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress(); });
   await pill.open();
   assert.doesNotMatch(pill.inPopover().join(" "), /Your decision|Should the sample|Open run/);
   await pill.dismiss();
@@ -1243,11 +1308,11 @@ for (const synthetic of [false, true]) test(synthetic ? "shared activity refresh
   assert.deepEqual(requests, [input]);
   const original = view.root.findByProps({ testID: "buzz-handoff-card" });
   for (const text of [card, roster]) assert.match(text(), /Choose a release window/);
-  const press = () => view.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress();
+  const press = () => view.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress();
   const delayed = Promise.withResolvers();
   answer = delayed.promise;
   await refresh();
-  const tap = view.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress;
+  const tap = view.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress;
   let pending;
   await act(async () => { pending = tap(); tap(); });
   assert.equal(requests.length, 2);
@@ -1478,5 +1543,66 @@ test("overlapping refresh and Open require both reads and a mounted route", asyn
     else auth.resolve(authorization);
     await pending;
     assert.ok(!stream.get()?.checking);
+  }
+});
+
+test("reconnect cannot change state at equal revision or reopen a terminal attempt", () => {
+  const read = projection();
+  const history = load(output).goalHistory();
+  const accept = (state, revision, attempt = 1) => {
+    const stream = goalReads(assert.fail, assert.fail, history);
+    return stream.begin()({ ...read, bindings: [{ ...read.bindings[1], revision, attempt }],
+      snapshots: [{ ...decision, state, revision, decision: null }] }).bindings.length;
+  };
+  assert.equal(accept("running", 3), 1);
+  assert.equal(accept("waiting", 3), 0);
+  assert.equal(accept("failed", 4), 1);
+  assert.equal(accept("running", 5), 0);
+  assert.equal(accept("running", 5, 2), 1);
+});
+
+for (const compact of [true, false]) test((compact ? "phone: " : "desktop: ") + "a peer's local handoff card and roster agree across reconnect and completion", async (t) => {
+  const now = clock(t, ["setTimeout"]);
+  const read = projection();
+  const parentId = "peer-session";
+  const childId = "peer-child";
+  const binding = { childId, handoffId: peer.handoffId, runId: peer.runId, revision: peer.revision, attempt: 1 };
+  Object.assign(read, { parentId, viewer: sam, bindings: [binding], snapshots: [peer] });
+  globalThis.threadViewAgents[parentId] = { provider: "buzz-threads", metadata: {
+    "buzz-channels.channel": channel, "buzz-channels.thread": link(channel, read.root) } };
+  const subscribe = () => () => {};
+  globalThis.goalPaseo = { agents: { ref: (id) => ({ subscribe, timeline: { subscribe, refetch: async () => ({
+    agent: { id, labels: { "paseo.parent-agent-id": parentId } }, entries: [], epoch: "a" }) } }) } };
+  const { begin, useRead } = goalReads(assert.fail, assert.fail);
+  const pill = await pillOf(t, { compact, viewer: sam, agentId: parentId, useRead });
+  const connect = (epoch) => pill.set({ ...meetingThread(now), root: read.root }, now * 1000, { marker: { epoch, sequence: 1 } });
+  await connect("a");
+  const { Component } = pill.renderers.get("buzz-handoff");
+  const item = structuredClone(joinCase.cards[1]);
+  item.data.childId = childId;
+  let card;
+  t.after(() => {
+    act(() => card?.unmount());
+    delete globalThis.goalPaseo;
+    delete globalThis.threadViewAgents[parentId];
+  });
+  await act(async () => { card = create(React.createElement(Component, { item, layout: { compact, platform: compact ? "ios" : "web" }, agentId: parentId, theme: { colors: light } })); });
+  await act(async () => t.mock.timers.tick(1500));
+  await pill.open();
+  const both = () => [texts(card).join(" "), pill.inPopover().join(" ")];
+  for (const epoch of ["a", "b"]) {
+    await connect(epoch);
+    for (const text of both()) assert.doesNotMatch(text, /Schedule pending/);
+    await act(async () => begin()({ ...read, epoch }));
+    for (const text of both()) {
+      assert.match(text, /Prepare a sample release.*Choose a release window.*Schedule pending/);
+      assert.doesNotMatch(text, /Your decision|Should the sample|Open run/);
+    }
+  }
+  await act(async () => begin()({ ...read, epoch: "b", bindings: [{ ...binding, revision: 5 }],
+    snapshots: [{ ...peer, revision: 5, state: "succeeded", step: "merged", blocker: null, outcome: "Released" }] }));
+  for (const text of both()) {
+    assert.match(text, /Prepare a sample release.*merged.*Released/);
+    assert.doesNotMatch(text, /Schedule pending|Open run/);
   }
 });

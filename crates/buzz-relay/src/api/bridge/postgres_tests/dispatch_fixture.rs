@@ -63,10 +63,20 @@ mod external_infra_dispatch {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires loopback network, disposable PostgreSQL, Redis, Buzz CLI and OrderUp test binary"]
     async fn paired_order_up() {
-        super::exercise().await;
+        super::exercise(true).await;
     }
 }
-async fn exercise() {
+
+// PostgreSQL and Redis only, so CI's PostgreSQL lane discovers and runs it.
+mod linked_read_postgres_tests {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires disposable PostgreSQL and Redis"]
+    async fn linked_read_and_signed_reservations() {
+        super::exercise(false).await;
+    }
+}
+
+async fn exercise(paired: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let mut state = bridge_handler_test_state().await.unwrap();
@@ -263,6 +273,12 @@ async fn exercise() {
     .await
     .unwrap();
     assert_eq!(marks, 0);
+    if !paired {
+        for (i, (owner, gateway, scope, _, _, _)) in pairs.iter().enumerate() {
+            linked_read(&state, &host, gateway, owner, scope.channel, true).await;
+            linked_read(&state, &host, &pairs[1 - i].1, owner, scope.channel, false).await;
+        }
+    }
     let router = crate::router::build_router(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     if let Ok(binary) = std::env::var("TEST_DISPATCH_CLIENT") {
@@ -291,6 +307,9 @@ async fn exercise() {
         let mut mismatch = check.clone();
         mismatch["scope"]["destination"] = json!(other.2.destination);
         post(&state, &host, gateway, mismatch, 403).await;
+        if !paired {
+            continue;
+        }
         let home = tempfile::tempdir().unwrap();
         let mut child = tokio::process::Command::new(std::env::var("ORDER_UP_TEST_BIN").unwrap());
         child
@@ -355,6 +374,116 @@ async fn exercise() {
     .fetch_one(state.db.pool())
     .await
     .unwrap();
-    assert_eq!(marks, 8);
+    assert_eq!(marks, if paired { 8 } else { 2 });
+    if !paired {
+        linked_read_follows_roles_and_grant(&state, &host, community, &pairs[0]).await;
+    }
     server.abort();
+}
+
+/// One signed `/paseo/linked-read` call. An allowed read echoes only the
+/// decision; a refusal is a bodiless 403.
+async fn linked_read(
+    state: &Arc<crate::state::AppState>,
+    host: &str,
+    key: &Keys,
+    owner: &Keys,
+    channel: Uuid,
+    allowed: bool,
+) {
+    let path = "/paseo/linked-read";
+    let request = Uuid::new_v4();
+    let bytes = serde_json::to_vec(&json!({
+        "owner":owner.public_key(),"channel":channel,"request":request
+    }))
+    .unwrap();
+    let headers = make_nip98_headers(key, &format!("http://{host}{path}"), "POST", &bytes);
+    let (status, _, data) =
+        oneshot_request_full(state.clone(), "POST", path, host, headers, &bytes).await;
+    if allowed {
+        assert_eq!(status.as_u16(), 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({
+                "owner":owner.public_key(),"gateway":key.public_key(),
+                "channel":channel,"request":request,"allowed":true
+            })
+        );
+    } else {
+        assert_eq!(status.as_u16(), 403);
+        assert!(data.is_empty());
+    }
+}
+
+/// Every read rechecks both posting roles and the live grant over HTTP:
+/// a demotion, a removal or a revocation refuses the next read, and only a
+/// restored role or a newer signed grant allows it again.
+async fn linked_read_follows_roles_and_grant(
+    state: &Arc<crate::state::AppState>,
+    host: &str,
+    community: buzz_core::CommunityId,
+    (owner, gateway, scope, req, _, _): &(
+        Keys,
+        Keys,
+        DispatchScope,
+        Value,
+        nostr::Event,
+        nostr::Event,
+    ),
+) {
+    let read = |allowed| linked_read(state, host, gateway, owner, scope.channel, allowed);
+    // Set one seat's role and whether it has left the channel.
+    let seat = |key: &Keys, role: &'static str, removed: bool| {
+        let key = key.public_key().to_bytes();
+        async move {
+            sqlx::query(
+                "UPDATE channel_members SET role = $4::member_role,
+                 removed_at = CASE WHEN $5 THEN now() END
+                 WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+            )
+            .bind(community.as_uuid())
+            .bind(scope.channel)
+            .bind(key.as_slice())
+            .bind(role)
+            .bind(removed)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        }
+    };
+    read(true).await;
+    for (key, role) in [(owner, "owner"), (gateway, "member")] {
+        for (changed, removed) in [("guest", false), (role, true)] {
+            seat(key, changed, removed).await;
+            read(false).await;
+            seat(key, role, false).await;
+            read(true).await;
+        }
+    }
+    seat(owner, "bot", false).await;
+    read(false).await;
+    seat(owner, "owner", false).await;
+    // Signed replacements newer than the fixture grant; no wall-clock sleeps.
+    let created = req["action"]["reserve"]["grant_created"].as_u64().unwrap();
+    let gateway_key = gateway.public_key();
+    for (event, allowed) in [
+        (Delegation::revoke(gateway_key, created + 1), false),
+        (
+            Delegation::grant_with(
+                gateway_key,
+                created + 900,
+                created + 2,
+                Permission::ALL.into_iter().collect(),
+            ),
+            true,
+        ),
+    ] {
+        let event = event.unwrap().sign_with_keys(owner).unwrap();
+        state
+            .db
+            .replace_parameterized_event(community, &event, &gateway_key.to_hex(), None)
+            .await
+            .unwrap();
+        read(allowed).await;
+    }
 }

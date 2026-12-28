@@ -9,6 +9,7 @@ import { threadControl, type ActivitySnapshot, type InboxSnapshot, type ThreadSu
 import { contributeThreadPill } from "./thread-pill";
 import { freshness } from "../shared/thread-status.mjs";
 import { useNowSecs } from "./clock";
+import { useDecisionFocus } from "./open-thread";
 import { personColor } from "../shared/colors.mjs";
 import { THREAD_KEY } from "../shared/handoffs.mjs";
 import { CHANNEL_KEY, PROVIDER } from "../shared/threads.mjs";
@@ -56,6 +57,7 @@ export function goalHook(useActivity: () => ActivitySnapshot | null,
     const read = useRead(parentId, generation, route);
     const activity = useActivity();
     const goals = linkedGoals(parentId, route, activity, read?.generation === generation ? read : null, useNowSecs());
+    const focus = useDecisionFocus();
     // An open may outlive the tab or the activity grant that showed its link.
     const scope = useMemo(() => ({ active: false }), [
       parentId, route?.channel, route?.root, generation, activity?.viewer, activity?.marker?.epoch,
@@ -73,7 +75,11 @@ export function goalHook(useActivity: () => ActivitySnapshot | null,
         live.channels.some((c) => c.channel === route?.channel && c.canPost === true) &&
         !freshness(live, Math.floor(Date.now() / 1000)).stale;
     };
-    return goals.map(({ open, ...goal }) => ({ ...goal, open: open ? (mounted: () => boolean) => open(() => mounted() && stillAllowed()) : null }));
+    return goals.map(({ open, ...goal }) => ({
+      ...goal,
+      focused: !!focus && !!goal.decisionId && focus.parentId === parentId && focus.runId === goal.runId && focus.decisionId === goal.decisionId,
+      open: open ? (mounted: () => boolean) => open(() => mounted() && stillAllowed()) : null,
+    })).sort((a, b) => Number(b.focused) - Number(a.focused));
   }
   useGoals.revoke = (channel: string) => {
     generations.set(channel, (generations.get(channel) ?? 0) + 1);
