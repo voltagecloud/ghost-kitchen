@@ -2204,7 +2204,16 @@ test("viewer results, mentions and team updates keep independent visibility and 
   assert.equal(build(await store().state()).cards.find(c => c.root === answer.root).newResult, null);
   summary.summaryId = hex(200);
   summary.at++;
-  assert.ok(read().newResult);
+  // A later second wins even with a lower summary ID, including after another stale open.
+  const next = build(await store().state()).cards.find(c => c.root === answer.root).newResult;
+  assert.ok(next);
+  for (const result of [next, revised]) {
+    const ack = await store().check({ channel: opsChannel, root: answer.root,
+      checkedAtMs: result.activityMs, watermarkId: result.watermarkId });
+    assert.equal(ack.checkedAtMs, next.activityMs);
+    assert.equal(ack.watermarkId, next.watermarkId);
+  }
+  assert.equal(build(await store().state()).cards.find(c => c.root === answer.root).newResult, null);
   answer.starter = null;
   assert.equal(read().newResult, null);
   assert.equal(read().teamActivity, false);
