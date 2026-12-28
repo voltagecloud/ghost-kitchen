@@ -36,6 +36,32 @@ const MAX_PUBLICITY = 1024;
 /** How long an event the relay did not return for a speaker check waits before it is asked again. */
 const MISSING_RETRY_MS = 5 * 60_000;
 const ROSTER_PREVIEW = 16;
+
+/**
+ * What the Board needs to know about a thread's whole agent roster, computed
+ * before the preview clips it. `rows` are `threadAgents` rows, so a private or
+ * unverified one carries no name or summary and is never picked below. The
+ * picked rows are the only clipped summaries a snapshot adds: one stands for
+ * the Board's In progress card, one for the viewer's blocked agent, and one is
+ * the newest result, only once every agent stopped. `complete` is false while
+ * an agent is unchecked or the thread may hold events the read did not reach.
+ */
+function rosterFacts(rows, { viewer, complete }) {
+  const mine = (row) => viewer !== null && row.owner === viewer;
+  const newest = (list) => list.reduce((best, row) => !best || (row.at ?? 0) > (best.at ?? 0)
+    || (row.at === best.at && (row.summaryId ?? "") > (best.summaryId ?? "")) ? row : best, null);
+  const allStopped = rows.every((row) => row.source === "summary" && row.state === "stopped");
+  // A waiting summary does not expire, so it outlasts a working one.
+  const waiting = rows.filter((row) => row.state === "waiting");
+  return {
+    complete,
+    viewerOwnsAgent: rows.some(mine),
+    allStopped,
+    latest: allStopped ? newest(rows) : null,
+    viewerBlocked: newest(rows.filter((row) => mine(row) && row.state === "blocked")),
+    active: newest(waiting.length ? waiting : rows.filter((row) => row.state === "working")),
+  };
+}
 const MAX_NAMES = 256;
 const MAX_PEOPLE = 8;
 const MAX_RECENT_REPLIES = 3;
@@ -487,11 +513,24 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
     let pending = 0;
     for (const thread of threads) {
       const agents = evidence.get(thread.root);
-      for (const found of agents?.values() ?? []) if (evidenceEvent(found) && !answerOf(evidenceEvent(found))) pending += 1;
-      thread.agents = threadAgents(agents, { checked: answerOf, isPublic, now: nowSecs })
+      let unchecked = 0;
+      for (const found of agents?.values() ?? []) if (evidenceEvent(found) && !answerOf(evidenceEvent(found))) unchecked += 1;
+      pending += unchecked;
+      const rows = threadAgents(agents, { checked: answerOf, isPublic, now: nowSecs });
+      const shown = (row) => ({ ...row, name: nameOf(row.pubkey), owner: row.owner === null ? null : person(row.owner) });
+      const facts = rosterFacts(rows, {
+        viewer, complete: unchecked === 0 && thread.startedAt != null && thread.startedAt >= completeFrom,
+      });
+      thread.agentFacts = {
+        ...facts,
+        latest: facts.latest && shown(facts.latest),
+        viewerBlocked: facts.viewerBlocked && shown(facts.viewerBlocked),
+        active: facts.active && shown(facts.active),
+      };
+      thread.agents = rows
         // Keep all verified questions in the bounded event window, even beyond the roster preview.
         .filter((row, index) => index < ROSTER_PREVIEW || row.state === "needs-you")
-        .map((row) => ({ ...row, name: nameOf(row.pubkey), owner: row.owner === null ? null : person(row.owner) }));
+        .map(shown);
       thread.meeting = isMeeting(thread.agents);
       // A recent reply does not establish how far back controls were read.
       const commands = controls.get(thread.root) ?? [];

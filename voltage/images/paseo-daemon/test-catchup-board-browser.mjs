@@ -1036,6 +1036,15 @@ for (const compact of [false, true]) {
       starter: { pubkey: ALICE_PUBKEY, name: "Alice" }, agents: [],
       viewerMentioned: false, rootPreview: "Team progress", lastPreview: "Finished",
     });
+    // The roster facts the activity projection sends with these short previews.
+    for (const thread of channel.threads) {
+      const allStopped = thread.agents.every((agent) => agent.source === "summary" && agent.state === "stopped");
+      thread.agentFacts = {
+        complete: true, viewerOwnsAgent: thread.agents.some((agent) => agent.owner?.pubkey === OWNER), allStopped,
+        latest: allStopped ? [...thread.agents].sort((a, b) => b.at - a.at)[0] ?? null : null,
+        viewerBlocked: null, active: null,
+      };
+    }
     const session = await createSession({
       bundlePath: await bundlePromise, noFeed: true, hasTouch: compact,
       viewport: compact ? { width: 390, height: 844 } : { width: 1280, height: 800 },

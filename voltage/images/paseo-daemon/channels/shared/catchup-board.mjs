@@ -236,20 +236,29 @@ export function keepsSeenResult(key, seenMs, seenToken, ms, token) {
   return FULL_RESULT_TOKEN.test(seenToken ?? "") && !(FULL_RESULT_TOKEN.test(token ?? "") && token > seenToken);
 }
 
+/**
+ * The preview agents, plus the rows `agentFacts` picked from past the preview,
+ * so a clipped agent still counts for buckets, receipts and watermarks.
+ */
+function boardAgents(thread) {
+  const agents = Array.isArray(thread?.agents) ? thread.agents : [];
+  const facts = thread?.agentFacts;
+  const seen = new Set(agents.map((agent) => agent.pubkey));
+  const clipped = [facts?.latest, facts?.viewerBlocked, facts?.active]
+    .filter((agent) => agent && !seen.has(agent.pubkey) && seen.add(agent.pubkey));
+  return clipped.length > 0 ? [...agents, ...clipped] : agents;
+}
+
 function latestResult(thread, agents) {
-  if (agents.all.length !== agents.stopped.length ||
+  const facts = thread.agentFacts;
+  // Without the whole roster, a clipped agent may still be at work.
+  if (facts?.complete !== true || facts.allStopped !== true ||
+      agents.all.length !== agents.stopped.length ||
       isOrderUpWorkerText(thread.lastPreview) ||
       isOrderUpWorkerText(newestReplyOf(thread)?.preview)) return null;
-  let latest = null;
-  for (const { agent } of agents.stopped) {
-    if (agent.source !== "summary") continue;
-    if (agent.at > (latest?.at ?? 0) ||
-        (latest && agent.at === latest.at && (agent.summaryId ?? "") > (latest.summaryId ?? ""))) {
-      latest = agent;
-    }
-  }
+  const latest = facts.latest;
   if (!latest?.text?.trim() || isOrderUpWorkerText(latest.text)) return null;
-  // Older snapshots have no revision. Their timestamp remains a lower bound.
+  // A row may have no revision. Its timestamp remains a lower bound.
   const revision = latest.summaryId ?? sha256Hex(JSON.stringify([latest.at, latest.pubkey])).slice(0, 32);
   return { ms: latest.at * 1000, token: `result:summary:${revision}` };
 }
@@ -733,7 +742,7 @@ export function observeThreadWatermark(thread, mention = null, linked = null, bl
   const linkedMs = linked ? parseIsoMs(linked.updatedAt) : 0;
 
   let latestAgentAtSecs = 0;
-  for (const agent of thread?.agents ?? []) {
+  for (const agent of boardAgents(thread)) {
     const at = Number(agent?.at) || 0;
     if (at > latestAgentAtSecs) latestAgentAtSecs = at;
   }
@@ -776,7 +785,7 @@ export function observeThreadWatermark(thread, mention = null, linked = null, bl
     }
   }
 
-  const agentsAtMax = (thread?.agents ?? [])
+  const agentsAtMax = boardAgents(thread)
     .filter((a) => (Number(a?.at) || 0) === maxAtSecs && maxAtSecs > 0)
     .map((a) => `${String(a?.pubkey || "").toLowerCase().slice(-12)}:${String(a?.state || "")}`)
     .sort();
@@ -1420,7 +1429,7 @@ export function buildGhostKitchenCatchupBoard({
       const liveMention = inboxLive ? mention : null;
       const unreadOwnerMention = Boolean(liveMention?.owner_mention?.unread);
       const paused = Boolean(thread.paused);
-      const agentInfo = classifyThreadAgents(thread.agents, viewer, nowSecs, paused);
+      const agentInfo = classifyThreadAgents(boardAgents(thread), viewer, nowSecs, paused);
       let actor = buildPersonaActor(agentInfo.primary);
 
       // Only attach strictly verified per-thread run bindings (never text-regex or host-wide runs).
@@ -1614,7 +1623,7 @@ export function buildGhostKitchenCatchupBoard({
       const knownDone = bucket === "done_today" && chWritable && HEX64.test(starter ?? "");
       const teamActivity = knownDone && starter !== viewer && thread.viewerMentioned === false && inboxLive && inbox.supported !== false &&
         !mention?.owner_mention && mention?.mentioned_key !== viewer && !linked &&
-        !ch.agentsPending && !agentInfo.all.some(entry => entry.isMine);
+        !ch.agentsPending && thread.agentFacts?.complete === true && thread.agentFacts.viewerOwnsAgent === false;
       // Only the standalone hook omits bindings. A configured feed can lose
       // a route during refresh, including when other routes are still live.
       const noPr = linkedBindings === undefined ||

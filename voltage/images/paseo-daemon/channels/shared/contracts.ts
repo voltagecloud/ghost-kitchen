@@ -59,6 +59,17 @@ export const threadSummary = z.object({
   recentReplies: z.array(z.object({ id: z.string(), at: z.number().int(), author: person, preview: z.string() })).max(3).optional(),
   /** Roster preview plus any remaining askers in the 10 × 200 event window. */
   agents: z.array(threadAgent).max(2000).optional(),
+  /** The whole roster, for the Board; absent on an older daemon. */
+  agentFacts: z.object({
+    /** False while an agent is unchecked or part of the thread was not read. */
+    complete: z.boolean(),
+    viewerOwnsAgent: z.boolean(),
+    allStopped: z.boolean(),
+    /** The newest stopped summary, only when every agent stopped. */
+    latest: threadAgent.nullable(),
+    viewerBlocked: threadAgent.nullable(),
+    active: threadAgent.nullable(),
+  }).optional(),
   /** Agents of two or more owners participate. */
   meeting: z.boolean().optional(),
   /** Who paused the thread's agents: the newest human control is a stop. */

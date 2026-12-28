@@ -2096,7 +2096,14 @@ test("review acknowledgements survive a cold thread, later pruning and restart",
 test("viewer results, mentions and team updates keep independent visibility and counts", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "board-result-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  // The roster facts the activity projection sends for these few agents.
   const thread = (n, starter) => ({
+    get agentFacts() {
+      const allStopped = this.agents.every(a => a.source === "summary" && a.state === "stopped");
+      const latest = [...this.agents].sort((a, b) => b.at - a.at || (b.summaryId ?? "").localeCompare(a.summaryId ?? ""))[0];
+      return { complete: true, viewerOwnsAgent: this.agents.some(a => a.owner?.pubkey === viewer), allStopped,
+        latest: allStopped ? latest ?? null : null, viewerBlocked: null, active: null };
+    },
     root: hex(n), lastAt: NOW_SECS - 100 + n, openable: true, messages: 2,
     starter: starter ? { pubkey: starter } : null, agents: [], rootPreview: "Question",
   });

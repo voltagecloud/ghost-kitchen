@@ -759,6 +759,13 @@ does not bring it back. Expand **Team activity** to see
 updates in threads started by others without a mention, your agents or a linked
 run. The count includes collapsed threads. Unknown starters and incomplete mention histories stay visible.
 
+Threads list 16 agents, plus any waiting on a decision, but the Board judges the
+whole roster: the snapshot says whether you own any agent on the thread and
+whether all of them stopped, and adds the newest result and your blocked or a
+working agent when the list cuts them off. While the roster is incomplete or an
+agent is still being verified, or with an older daemon that sends none of this,
+the Board shows no **New result** and collapses nothing.
+
 The shipped plugin has no Order Up run feed. PRs awaiting review and waiting
 Order Up runs do not appear on the Board. With verified evidence of an open,
 unmerged PR awaiting your decision, **Ready to check** appears between In

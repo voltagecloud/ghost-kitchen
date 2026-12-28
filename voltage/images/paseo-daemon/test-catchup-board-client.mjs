@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createActivity } from "./channels/server/activity.mjs";
 import { createCatchupStore } from "./channels/server/catchup.mjs";
 import { buildGhostKitchenCatchupBoard, scopedThreadCheckKey } from "./channels/shared/catchup-board.mjs";
 
@@ -2490,4 +2491,28 @@ test("an older open in flight never replaces a newer seen result on screen", asy
     assert.equal(store.getSnapshot().effective.watermarks[seen], newer);
     assert.equal(store.getSnapshot().effective.checked[seen], 2000);
   }
+});
+
+test("the activity schema keeps the roster facts the Board needs", async () => {
+  const root = hex(1), agent = hex(2), summaryId = hex(3), at = nowSecs - 60;
+  const events = [
+    { id: root, pubkey: viewer, kind: 9, created_at: nowSecs - 600, content: "Release", tags: [["h", opsChannel]] },
+    { id: summaryId, pubkey: agent, kind: 9, created_at: at, content: "Done", tags: [["h", opsChannel],
+      ["e", root, "", "reply"], ["auth", hex(9), "", "f".repeat(128)], ["buzz-progress", "1", "stopped", ""]] },
+  ];
+  const exec = async (_command, args) => {
+    const line = args.join(" ");
+    const out = line.startsWith("paseo workspace list") ? { workspaces: [{ directory: "ops", channel: opsChannel }], shared: [] }
+      : line.startsWith("paseo workspace activity") ? { channel: opsChannel, owners: [{ owner: viewer, public: true }] }
+      : line.startsWith("--format json paseo speakers") ? [{ id: summaryId, agent: true, owner: viewer }]
+      : line.startsWith("--format json messages get") ? events : [];
+    return { code: 0, stdout: JSON.stringify(out) };
+  };
+  const feed = createActivity({ owner: viewer, exec, now: () => nowMs, home: dir });
+  await feed.refresh();
+  const snapshot = feed.current();
+  await feed.close();
+  const sent = snapshot.channels[0].threads[0].agentFacts;
+  assert.equal(sent.latest.summaryId, summaryId);
+  assert.deepEqual(contracts.activitySnapshot.parse(snapshot).channels[0].threads[0].agentFacts, sent);
 });
