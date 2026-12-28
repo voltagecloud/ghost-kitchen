@@ -8,9 +8,10 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { rootWorkspace, run, threadRoot } from "./activity.mjs";
-import { CHANNEL_KEY, PROVIDER, importId, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
+import { CHANNEL_KEY, PROVIDER, importId, holdsSession, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
 import { IMPORT_KEY, bridgeProvider, enqueueBinding, liveBinding, readBudget, reusedProviders, workerKey } from "./handoffs.mjs";
 import { THREAD_KEY, storedThread } from "../shared/handoffs.mjs";
+import { createSessionRecords } from "./session-records.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,7 +19,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALIAS = /^buzz-acp:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const IMPORT_TIMEOUT_MS = 60_000;
 const AGENT_PAGE = 200;
-const AGENT_PAGES = 10;
+// A key that never changes, so activity cannot move a session past a cursor.
+const AGENT_SORT = [{ key: "created_at", direction: "asc" }];
+/** Every unarchived agent, background ones included. Archived history is not listed. */
+export const liveAgents = (paseo, cursor) => paseo.agents.list({
+  filter: { includeArchived: false, includeBackground: true }, sort: AGENT_SORT,
+  page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) },
+});
 const MAX_MEMBERS = 1000;
 const PROFILE_BATCH = 200;
 /** Requests that run CLI helpers at once, and requests that may wait for a slot. */
@@ -64,6 +71,9 @@ function parse(what, stdout) {
   try { return JSON.parse(stdout); } catch { throw new Error(`invalid ${what} output`); }
 }
 
+const movedSession = () => Object.assign(
+  new Error("This session has moved to another thread. Refresh the handoff."), { moved: true });
+
 /**
  * `open({channel, root, directory?}, paseo)` returns `{agentId, imported}` for
  * the thread session; `members({channel})` returns `{members: [{pubkey, name, role}]}`.
@@ -74,13 +84,14 @@ function parse(what, stdout) {
  * are refused. Paseo gives RPC handlers no cancellation, so a request runs
  * until its helpers finish; `close()` stops them all.
  */
-export function createThreads({ owner, exec = run, home = homedir(), providers = reusedProviders(), startupReceiptLookup }) {
+export function createThreads({ owner, exec = run, home = homedir(), providers = reusedProviders(), startupReceiptLookup, records }) {
   const opening = new Map();
   const reading = new Map();
   const waiting = [];
   const listeners = new Set();
   const reservations = new Set();
   const stopping = new AbortController();
+  records ??= createSessionRecords(path.join(process.env.PASEO_HOME ?? path.join(home, ".paseo"), "agents"), { signal: stopping.signal });
   let active = 0;
   let signer = null;
   const cli = (command, args, timeoutMs) => exec(command, args, timeoutMs, stopping.signal);
@@ -211,7 +222,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
   };
 
   /** The thread's agent, preferring a live one to an archived one; null when there is none. */
-  const findAgent = async (paseo, sessions, channel, worker = false, revive = true, { recovering, aliasFound } = {}) => {
+  const findAgent = async (paseo, sessions, channel, worker = false, revive = true, { recovering, committed, aliasFound } = {}) => {
     const thread = `buzz://message?channel=${channel}&id=${sessions[0]}`;
     // Bound the entire search, including older pages of unrelated workers.
     const { check, read } = readBudget(stopping.signal);
@@ -221,30 +232,47 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       if (--remaining < 0) throw new Error("Worker search incomplete. Try again.");
       return read(run);
     };
-    let moved = false, unresolved = false;
-    let cursor, archived = null;
-    for (let page = 0; page < AGENT_PAGES; page++) {
-      const listed = await read(() => paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } }));
-      const entries = [...(listed?.entries ?? [])];
-      // Reconcile the exact import before any timeline work. An unrelated
-      // stalled alias must not hide a committed session on a later page.
-      if (recovering) {
-        const exact = entries.find(({ agent }) => !agent.archivedAt &&
-          agent.persistence?.provider === PROVIDER && sessionIdOf(agent.persistence) === sessions[0]);
-        if (exact) return exact.agent;
-        entries.length = 0;
+    let moved = false, unresolved = false, revivable = true;
+    let cursor, archived = null, stored = false;
+    // Paseo revives any archived record of a worker's handle, so one that moved blocks them all.
+    const movedWorkers = new Set();
+    // Unarchived agents first; then only the records that name this thread.
+    const seen = new Set(), cursors = new Set();
+    for (;;) {
+      let listed, entries;
+      if (stored) {
+        const found = await read(() => records(sessions, thread))
+          .catch((error) => { throw Object.assign(error, { recordLookup: true }); });
+        // Unarchived now but absent above: it changed while we looked.
+        if (found.some((agent) => !agent.archivedAt && !seen.has(agent.id) && agent.persistence?.provider === PROVIDER)) {
+          throw new Error("Paseo did not list this thread's unarchived session. Retry to open it.");
+        }
+        entries = found.filter((agent) => agent.archivedAt).map((agent) => ({ agent }));
+      } else {
+        listed = await read(() => liveAgents(paseo, cursor));
+        entries = [...(listed?.entries ?? [])];
+        for (const { agent } of entries) seen.add(agent.id);
+        // Reconcile only the exact import: an unrelated stalled alias must not
+        // hide a committed session on a later page. It is still checked below.
+        if (recovering) {
+          entries = entries.filter(({ agent }) => !agent.archivedAt &&
+            agent.persistence?.provider === PROVIDER && holdsSession(agent.persistence, sessions[0]));
+          if (entries.length) committed?.();
+        }
       }
       const priority = ({ agent }) => storedThread(agent) === thread || sessions.includes(sessionIdOf(agent?.persistence));
       if (worker) entries.sort((a, b) => Number(priority(b)) - Number(priority(a)));
       for (const { agent } of entries) {
         check();
         const handle = agent?.persistence;
+        const foreign = Boolean(agent?.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel);
+        const exact = holdsSession(handle, sessions[0]);
         // Order Up managed workers live in background workspaces and must never
         // be revived or duplicated into visible foreground sessions.
         if (isOrderUpManagedAgent(agent)) {
-          const handles = [sessionIdOf(handle), handle?.nativeHandle];
-          if (handles.some((id) => sessions.includes(id)) || storedThread(agent) === thread) return agent;
-          continue;
+          if (!sessions.some((id) => holdsSession(handle, id)) && storedThread(agent) !== thread) continue;
+          if (recovering && foreign) { moved = true; continue; }
+          return agent;
         }
         const dedicated = handle?.provider !== PROVIDER;
         if (dedicated) {
@@ -258,7 +286,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         // read must not hide a later verified match or allow a duplicate import.
         const handles = [sessionIdOf(handle), handle?.nativeHandle];
         if (!dedicated && HEX64.test(sessions[1]) && handles.includes(sessions[1])) aliasFound?.(agent);
-        const matches = handles.some((id) => sessions.includes(id));
+        const matches = sessions.some((id) => holdsSession(handle, id));
         let recorded = storedThread(agent);
         if (!agent.archivedAt && (worker || matches || recorded === thread)) {
           let collision = false;
@@ -289,13 +317,14 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
           }
         }
         if (dedicated) {
+          if (agent.archivedAt && exact && (foreign || (recorded && recorded !== thread))) movedWorkers.add(agent.provider);
           if (recorded !== thread) {
             if (sessionIdOf(handle) === sessions[0]) moved = true;
             continue;
           }
           if (handle?.provider && handle.provider !== agent.provider) throw new Error("Worker provider changed");
           if (!agent.archivedAt) return agent;
-          if (agent.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel) continue;
+          if (foreign) continue;
           if (sessionIdOf(handle) === sessions[0]) archived ??= agent;
           continue;
         }
@@ -304,27 +333,43 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
           continue;
         }
         if (recorded !== thread && !matches) continue;
-        if (recorded !== thread && (recorded || (agent.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel))) {
+        // A failed confirmation can leave a revived exact handle live. Never
+        // repair its conflicting channel on retry. A live /fresh route with
+        // a different handle can still repair the old channel mark.
+        if ((recorded && recorded !== thread) || (foreign && (exact || recorded !== thread || agent.archivedAt))) {
           // An alias can be bypassed by importing the exact root. A native
           // handle equal to the requested root would collide on reimport.
-          moved ||= sessionIdOf(handle) === sessions[0] || handle.nativeHandle === sessions[0];
+          moved ||= exact;
+          // Paseo would pick any archived record of this handle to revive.
+          if (exact && agent.archivedAt) revivable = false;
           continue;
         }
         if (!agent.archivedAt) return agent;
         // A live chat can follow /fresh while an archived one loads from
         // its original handle. Never replay another root on revival.
         if (!revive || sessionIdOf(handle) === sessions[0]) archived ??= agent;
-        else if (handle.nativeHandle === sessions[0]) moved = true;
+        else if (exact) moved = true;
       }
-      if (!listed?.pageInfo?.hasMore) {
-        if (unresolved) throw new Error("Worker binding unavailable. Try again.");
-        if (moved && !archived) throw new Error("This session has moved to another thread. Refresh the handoff.");
-        return archived;
+      if (!stored && listed?.pageInfo?.hasMore) {
+        cursor = listed.pageInfo.nextCursor;
+        if (!cursor || cursors.has(cursor)) throw new Error("the Paseo agent list did not advance; retry");
+        cursors.add(cursor);
+        continue;
       }
-      cursor = listed.pageInfo.nextCursor;
-      if (!cursor) throw new Error("the Paseo agent list did not advance");
+      if (recovering) {
+        if (moved) throw movedSession();
+        return null;
+      }
+      if (!stored) {
+        stored = true;
+        continue;
+      }
+      if (unresolved) throw new Error("Worker binding unavailable. Try again.");
+      if ((moved && (!archived || (revive && !revivable))) || (revive && archived && movedWorkers.has(archived.provider))) {
+        throw movedSession();
+      }
+      return archived;
     }
-    throw new Error(`more than ${AGENT_PAGES * AGENT_PAGE} Paseo agents; archive old sessions and retry`);
   };
 
   /**
@@ -366,6 +411,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       budget.check();
       if (!live) throw new Error("Could not confirm the imported history. Try again.");
       agent = live.current;
+      if (isOrderUpManagedAgent(agent)) throw new Error("Worker binding changed. Try again.");
+      if (holdsSession(agent.persistence, root) && agent.metadata?.[CHANNEL_KEY] &&
+          agent.metadata[CHANNEL_KEY] !== channel) throw new Error("Worker binding changed. Try again.");
       const exact = sessionIdOf(agent.persistence);
       const ordinary = !worker && !imported && exact === sessionId && (exact === root || UUID.test(exact));
       if (agent.provider !== PROVIDER || (live.recorded ? live.recorded !== link :
@@ -413,10 +461,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     const sessions = await sessionsOf(event);
     let alias;
     const found = await findAgent(paseo, sessions, channel, worker, revive, { aliasFound: agent => { alias = agent; } });
-    if (found && isOrderUpManagedAgent(found)) {
-      if (!revive) return { agentId: found.id, imported: false, background: true };
-      throw new Error("This thread belongs to a background Order Up worker; follow its live card in the originating conversation.");
-    }
+    if (found && isOrderUpManagedAgent(found)) return background(found, revive);
     if (found && found.persistence?.provider !== PROVIDER) return openDedicated(found, root);
     if (found && !found.archivedAt) return finish(paseo, found, channel, false, sessionIdOf(found.persistence), event, worker);
     // The owner archived this thread's session; only the owner revives it.
@@ -436,11 +481,60 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     } catch (error) {
       // The daemon may have committed before a timeout, or another client won.
       // Either way, a newly visible session consumes capacity.
-      const raced = await findAgent(paseo, sessions, channel, worker, revive, { recovering: true }).catch(() => null);
-      if (raced) return finish(paseo, raced, channel, false, sessionIdOf(raced.persistence), event, worker, change);
+      // A guard refusal can name a session of another thread or channel.
+      let committed = false;
+      const raced = await findAgent(paseo, sessions, channel, worker, revive, {
+        recovering: true, committed: () => { committed = true; },
+      }).catch((lookup) => lookup);
+      // A committed import holds a bridge slot even when its checks refuse it.
+      if (committed && (raced instanceof Error || !raced || isOrderUpManagedAgent(raced))) {
+        for (const reserve of reservations) reserve(change);
+      }
+      if (raced instanceof Error) {
+        if (raced.moved && /already imported/i.test(error.message)) throw raced;
+      } else if (raced) {
+        if (isOrderUpManagedAgent(raced)) return background(raced, revive);
+        return finish(paseo, raced, channel, false, sessionIdOf(raced.persistence), event, worker, change);
+      }
+      if (/already imported/i.test(error.message)) {
+        throw new Error(`${error.message}; it could not be matched to this thread yet. Retry, or refresh the handoff.`);
+      }
       throw error;
     }
-    return finish(paseo, { id: agentId, metadata: found?.metadata ?? null }, channel, true, sessionId, event, worker, change);
+    const { current, skipped } = await confirm(paseo, agentId, `buzz://message?channel=${channel}&id=${root}`, channel, revive, change);
+    if (skipped) return skipped;
+    return finish(paseo, { id: agentId, metadata: current.metadata ?? null }, channel, true, sessionId, event, worker, change);
+  };
+
+  /** The watcher skips a background session; Open explains it. */
+  const background = (agent, revive) => {
+    if (!revive) return { agentId: agent.id, imported: false, background: true };
+    throw new Error("This thread belongs to a background Order Up worker; follow its live card in the originating conversation.");
+  };
+
+  /**
+   * A record can change between the lookup and the import, and Paseo revives it
+   * without asking whose it is. Read the session the import returned, and
+   * archive it again when it is not this thread's to open.
+   */
+  const confirm = async (paseo, agentId, link, channel, revive, change) => {
+    const ref = paseo.agents.ref(agentId);
+    const { agent } = await readBudget(stopping.signal).read(() => ref.refresh())
+      .then((result) => result ?? {}).catch(() => ({}));
+    const recorded = agent && storedThread(agent);
+    const mark = agent?.metadata?.[CHANNEL_KEY];
+    const moved = Boolean((recorded && recorded !== link) || (mark && mark !== channel));
+    if (agent && !moved && !isOrderUpManagedAgent(agent)) return { current: agent };
+    // The import committed, so it holds a bridge slot until Paseo releases it.
+    for (const reserve of reservations) reserve(change);
+    if (!agent) throw new Error("Could not confirm the imported session. Retry to open it.");
+    try {
+      await ref.archive();
+    } catch (error) {
+      throw new Error(`session ${agentId} is not this thread's to open and could not be archived again: ${error?.message ?? error}`);
+    }
+    if (moved) throw movedSession();
+    return { skipped: background(agent, revive) };
   };
 
   /** Read the members of `channel`, then their profiles in bounded batches. */
@@ -518,6 +612,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       if (reserve) reservations.add(reserve);
       return () => { listeners.delete(listener); reservations.delete(reserve); };
     },
+
+    /** The stored records that name these handles or this thread. */
+    records,
 
     /** The bound channels, owned and shared: `[{channel, directory, ...}]`. */
     bound: listWorkspaces,

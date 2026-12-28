@@ -7,11 +7,13 @@
 // `buzz paseo workspace list`: owned workspaces plus the `shared` channels
 // when the CLI reports them) decides which channels are watched, so the
 // watcher reads no channel that is not in that list.
-import { dirname } from "node:path";
-import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./bridge-capacity.mjs";
+import { dirname, join } from "node:path";
+import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, reservationId, withImportLock } from "./bridge-capacity.mjs";
 import { bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
 import { storedThread } from "../shared/handoffs.mjs";
-import { PROVIDER, sessionIdOf } from "../shared/threads.mjs";
+import { PROVIDER, holdsSession, importId, sessionIdOf } from "../shared/threads.mjs";
+import { agentRecords } from "./agent-records.mjs";
+import { liveAgents } from "./threads.mjs";
 import { open, readFile, rename } from "node:fs/promises";
 import { readChannel, run, summarize } from "./activity.mjs";
 
@@ -21,8 +23,7 @@ export const FIRST_SECS = 7 * 24 * 60 * 60;
 export const FIRST_LIMIT = 25;
 /** The watcher imports nothing while the daemon has this many live Buzz bridges. */
 export const MAX_LIVE = MAX_BRIDGES;
-const AGENT_PAGE = 100;
-const AGENT_PAGES = 20;
+const AGENT_PAGE = 200;
 /** New roots imported per channel and tick; more stay waiting. */
 export const NEW_LIMIT = 25;
 /** Each read starts this long before the last one, for late or skewed events. */
@@ -90,6 +91,10 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
   const stop = new AbortController();
   let nextWarning = 0;
   let budget = null;
+  let nextRecordWarning = 0;
+  // Set for the rest of a pass once reservations fill every free slot: only a
+  // root that holds one of them can still import.
+  let reserved = null;
   let paseo = null, state = null, timer = null, running = null, closed = false, loading = null, saving = Promise.resolve();
   // Set when the state could not be saved: imports stop until a save works,
   // so a crash cannot forget an import and revive a session later.
@@ -128,10 +133,9 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
   const save = () => (saving = saving.then(write, write));
 
   // Count a session immediately, but only retire work for a verified route.
-  const reserve = change => {
+  const reserve = () => {
     if (!budget) return;
     budget.live++;
-    if (change === "created") budget.total++;
   };
   const unlisten = threads.onOpen(async ({ channel, root, at }) => {
     const entry = (await ensure()).channels[channel];
@@ -156,22 +160,21 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
     }
     const sessions = new Set();
     const cursors = new Set();
-    let cursor, live = 0, total = 0;
-    // Match findAgent's duplicate scan, including archives and this pass's imports.
-    for (let page = 0; page < AGENT_PAGES; page++) {
+    let cursor, live = 0;
+    // Unarchived sessions only: the bound is bridge slots, never history.
+    for (;;) {
       signal.throwIfAborted();
-      const listed = await paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } });
+      const listed = await liveAgents(paseo, cursor);
       if (!Array.isArray(listed.entries) || listed.entries.length > AGENT_PAGE ||
           typeof listed.pageInfo?.hasMore !== "boolean" || (listed.pageInfo.hasMore && !listed.entries.length)) {
         throw new Error("incomplete Paseo agent page");
       }
       for (const { agent } of listed.entries) {
-        total++;
         const managedBackground = Boolean(agent.background || agent.labels?.["order-up.run"] || agent.labels?.["kitchen.run"]);
         if (admission) {
           const provider = agent.persistence?.provider ?? agent.provider;
           if (typeof provider !== "string" || !provider) throw new Error("missing Paseo agent provider");
-          for (const id of [sessionIdOf(agent.persistence), agent.persistence?.nativeHandle]) {
+          for (const id of [sessionIdOf(agent.persistence), agent.persistence?.sessionId, agent.persistence?.nativeHandle]) {
             if (id) {
               sessions.add(`${provider}\0${id}`);
               if (managedBackground) sessions.add(`${PROVIDER}\0${id}`);
@@ -187,27 +190,30 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         // The plugin can register buzz-threads without an ACP config entry.
         if (!provider || provider === PROVIDER || provider.startsWith(`${PROVIDER}/`) || await bridgeProvider({ provider }, providers)) live++;
       }
-      if (listed.pageInfo.hasMore === false || total >= AGENT_PAGE * AGENT_PAGES) {
-        if (!admission) return { live, total };
+      if (listed.pageInfo.hasMore === false) {
+        if (!admission) return { live };
         // Keep the original handle in the claim census. Only waive its
         // collision when the verified session still owns the alias.
-        const archived = candidate?.archivedAt && storedThread(candidate);
-        const moved = archived ? previous?.archivedAt && candidate.id === previous.id && archived === storedThread(previous) && archived !== target :
-          !!verified && !!candidate && candidate.id === verified.id && !candidate.archivedAt &&
+        const moved = !!verified && !!candidate && candidate.id === verified.id &&
           candidate.updatedAt === verified.updatedAt &&
           candidate.lastUserMessageAt === verified.lastUserMessageAt &&
           candidate.activeTurn?.turnId === verified.activeTurn?.turnId &&
           storedThread(candidate) === storedThread(verified);
-        return { live: capacity.limit - capacity.free, total, contention: capacity.contention, sessions, moved };
+        return { live: capacity.limit - capacity.free, free: capacity.free, contention: capacity.contention, sessions, moved };
       }
       cursor = listed.pageInfo.nextCursor;
       if (!cursor || cursors.has(cursor)) throw new Error("the Paseo agent list did not advance");
       cursors.add(cursor);
     }
-    throw new Error("agent scan exceeds 2000 records");
   }, scanMs, stop.signal);
 
-  /** Import one root: it is handled once its session exists, or its retry is scheduled. */
+  /** An unanswered record lookup, as opposed to a failed import. */
+  const lookupFailed = (error) => { throw Object.assign(error, { recordLookup: true }); };
+
+  /**
+   * Import one root: it is handled once its session exists, or its retry is
+   * scheduled. Returns true when pending reservations kept it from being tried.
+   */
   const importRoot = async (channel, entry, root, item) => {
     try {
       // Resolve workspaces, relay events and duplicate sessions before taking
@@ -220,18 +226,38 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         });
         stop.signal.throwIfAborted();
         const collisions = current.moved ? [root] : sessions;
-        if (entry.work[root] !== item || collisions.some(id => current.sessions.has(`${PROVIDER}\0${id}`))) {
+        if (entry.work[root] !== item || collisions.some(id => [id, importId(id)].some(value => current.sessions.has(`${PROVIDER}\0${value}`)))) {
           budget = null;
           throw new Error("thread changed during recount");
         }
-        current.total += claims.reconcile(current.sessions);
-        if (current.total >= AGENT_PAGE * AGENT_PAGES || current.live >= maxLive) {
+        // An archived record of this root appeared: an import would revive it.
+        const appeared = await boundedRead(() => threads.records([root], `buzz://message?channel=${channel}&id=${root}`), scanMs, stop.signal).catch(lookupFailed);
+        if (appeared.some(agent => agent.archivedAt && holdsSession(agent.persistence, root) && agent.persistence.provider === PROVIDER)) {
           budget = null;
+          throw new Error("thread changed during recount");
+        }
+        const exhausted = () => {
           if (now() >= nextWarning) {
-            log("thread watch paused: check bridge slots and pending imports against the 2000-session limit; retrying next tick");
+            log("thread watch paused: check bridge slots and pending imports; retrying next tick");
             nextWarning = now() + 15 * 60_000;
           }
-          throw new Error("automatic import capacity exhausted");
+          return new Error("automatic import capacity exhausted");
+        };
+        const full = () => claims.others(`${PROVIDER}\0${root}`) >= current.free;
+        claims.reconcile(current.sessions);
+        // A committed import may since have been archived; its record shows it.
+        if (full() && current.free) {
+          const stored = await boundedRead(signal => agentRecords(join(dirname(stateFile), "agents"), undefined, signal), scanMs, stop.signal).catch(lookupFailed);
+          claims.reconcile(stored.sessions);
+        }
+        if (!current.free || current.live >= maxLive) {
+          budget = null;
+          throw exhausted();
+        }
+        // Slots are free but reserved: the roots holding them must still run.
+        if (full()) {
+          reserved = claims.pending();
+          throw Object.assign(exhausted(), { reserved: true });
         }
         return claims.dispatch(PROVIDER, root, dispatch, { json: true });
       });
@@ -243,6 +269,19 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       if (result.imported) await save();
     } catch (error) {
       if (closed || entry.work[root] !== item || !budget || error?.errcode === 5) return;
+      if (error?.reserved) return true;
+      // A failed record lookup says nothing about this import: it spends no
+      // attempt. One record naming only this thread delays only this thread;
+      // otherwise no root can be checked, so the tick pauses.
+      if (error?.recordLookup) {
+        if (error.thisThread) item.retry = { attempts: item.retry?.attempts ?? 0, next: now() + RETRY_MS[0] };
+        else budget = null;
+        if (error.thisThread || now() >= nextRecordWarning) {
+          log(`thread watch could not check thread ${root.slice(0, 8)} of ${channel}: ${error.message}`);
+          if (!error.thisThread) nextRecordWarning = now() + 15 * 60_000;
+        }
+        return;
+      }
       // A concurrent reopen may have won the last slot. Even if it has
       // already exited, the denial must not spend this root's failure budget.
       if (admission) {
@@ -334,17 +373,16 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       if (closed) return;
       if (item.retry && item.retry.next > now()) continue;
       if (unsaved || attempts >= NEW_LIMIT || !budget) break;
-      if (budget.live >= maxLive || budget.total >= AGENT_PAGES * AGENT_PAGE) {
+      if (budget.live >= maxLive) {
         if (now() >= nextWarning) {
-          const limits = [];
-          if (budget.live >= maxLive) limits.push(`Buzz bridge budget (${budget.live}/${maxLive})`);
-          if (budget.total >= AGENT_PAGES * AGENT_PAGE) limits.push(`session scan limit (${budget.total}/${AGENT_PAGES * AGENT_PAGE})`);
-          log(`thread watch paused: reached ${limits.join(" and ")}; queued threads retry automatically`);
+          log(`thread watch paused: reached Buzz bridge budget (${budget.live}/${maxLive}); queued threads retry automatically`);
           nextWarning = now() + 15 * 60_000;
         }
         break;
       }
-      else { attempts++; await importRoot(channel, entry, root, item); }
+      if (reserved && !reserved.has(reservationId(`${PROVIDER}\0${root}`))) continue;
+      // A root blocked by reservations does not use up the pass's limit.
+      if (!(await importRoot(channel, entry, root, item))) attempts++;
     }
     // The next read starts at `cursor - OVERLAP_SECS`: an older root cannot be new again.
     entry.cursor = Math.max(entry.cursor, nowSecs);
@@ -370,6 +408,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
     const retired = Object.entries(state.channels).filter(([, entry]) => entry.retiredAt !== undefined)
       .sort(([, a], [, b]) => a.retiredAt - b.retiredAt);
     while (Object.keys(state.channels).length > MAX_CHANNELS && retired.length) delete state.channels[retired.shift()[0]];
+    reserved = null;
     try { budget = await countSessions(); }
     catch {
       if (now() >= nextWarning) {

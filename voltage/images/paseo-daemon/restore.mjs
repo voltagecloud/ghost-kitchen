@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentRecords } from "./channels/server/agent-records.mjs";
 export { agentRecords };
-import { boundedRead, MAX_RECORDS, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./channels/server/bridge-capacity.mjs";
+import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./channels/server/bridge-capacity.mjs";
 import { isBuzzProvider, isThreadsProvider } from "./providers.mjs";
 
 export const LIMITS = Object.freeze({
@@ -73,16 +73,17 @@ function killGroup(child) {
 
 /**
  * Run a command in its own process group with `env`, capturing at most 1 MiB
- * of stdout. The group is killed at `timeoutMs`. Resolves `{code, stdout}`;
+ * of stdout and stderr each. Only complete stderr can prove a rejection;
  * code -1 when the command could not start or timed out.
  */
 export function run(command, args, timeoutMs, env = process.env, launch = spawn, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) { resolve({ notStarted: true, code: -1, stdout: "" }); return; }
     let child;
-    try { child = launch(command, args, { env, detached: true, stdio: ["ignore", "pipe", "ignore"] }); }
+    try { child = launch(command, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] }); }
     catch { resolve({ notStarted: true, code: -1, stdout: "" }); return; }
     let stdout = "";
+    let stderr = "", stderrBytes = 0;
     let timedOut = false;
     const stop = () => { timedOut = true; killGroup(child); };
     const timer = setTimeout(stop, Math.max(1, timeoutMs));
@@ -92,9 +93,14 @@ export function run(command, args, timeoutMs, env = process.env, launch = spawn,
     child.on("close", (code) => {
       done();
       killGroup(child);
-      resolve({ code: timedOut ? -1 : code, stdout });
+      resolve({ code: timedOut ? -1 : code, stdout, stderr });
     });
     if (!child.pid) { done(); resolve({ notStarted: true, code: -1, stdout }); return; }
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderrBytes += Buffer.byteLength(chunk);
+      stderr = stderrBytes <= LIMITS.maxLineBytes ? stderr + chunk : null;
+    });
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (stdout.length < LIMITS.maxLineBytes) stdout += chunk;
@@ -316,7 +322,7 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
     }
     return results;
   };
-  let budget = limits.maxImports;
+  let budget = limits.maxImports, free = Infinity;
   try {
     await boundedRead(signal => pool(pending, limits.concurrency, async item => {
       signal.throwIfAborted();
@@ -328,7 +334,8 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
       const remaining = deadline - Date.now();
       const capacity = await boundedRead(signal => bridgeCapacity((command, args, timeout) =>
         exec(command, args, Math.min(timeout, remaining), undefined, undefined, signal)), remaining);
-      budget = Math.min(budget, capacity?.free ?? 0);
+      free = Math.min(free, capacity?.free ?? 0);
+      budget = Math.min(budget, free);
     }
   } catch (error) {
     return deferPending(error);
@@ -368,19 +375,18 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
             break;
           }
         }
-        const reserved = claims?.reconcile(records.sessions) ?? 0;
-        budget = Math.min(budget, MAX_RECORDS - records.total - reserved);
+        claims?.reconcile(records.sessions);
         await pool(queue.slice(i, i + limits.concurrency), limits.concurrency, async ({ provider, sessionId, target, result }) => {
           if (restoreIds.has(provider.id) && records.providers.has(provider.id)) result.state = "not_fresh";
           else if (records.sessions.has(`${provider.id}\0${sessionId}`)) result.state = "known";
-          else if (budget <= 0) result.state = admission ? "capacity" : "over_limit";
+          else if (budget <= 0 || claims?.others(`${provider.id}\0${sessionId}`) >= free) result.state = admission ? "capacity" : "over_limit";
           else if (Date.now() >= deadline) result.state = "deadline";
           else {
             budget--;
             result.cwd = target;
             const restoreId = restoreIds.get(provider.id);
             const label = restoreId ? ["--label", `buzz.restore=${restoreId}`] : [];
-            const dispatch = () => exec("paseo", ["import", "--provider", provider.id, "--cwd", target, ...label, "--", sessionId],
+            const dispatch = () => exec("paseo", ["import", "--json", "--provider", provider.id, "--cwd", target, ...label, "--", sessionId],
               Math.min(limits.importMs, deadline - Date.now()), provider.env);
             const imported = await (claims ? claims.dispatch(provider.id, sessionId, dispatch) : dispatch());
             if (imported.code === 0) result.state = "imported";

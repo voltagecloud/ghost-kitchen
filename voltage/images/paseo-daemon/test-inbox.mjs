@@ -86,7 +86,7 @@ else {
   const metadata = [];
   const paseo = { agents: {
     list: async () => ({ entries: [], pageInfo: {} }),
-    ref: (id) => ({ setMetadata: async (value) => { metadata.push({ id, value }); } }),
+    ref: (id) => ({ refresh: async () => ({ agent: { id } }), setMetadata: async (value) => { metadata.push({ id, value }); } }),
   } };
   assert.deepEqual(await threads.open({ channel, root: item.root_id }, paseo), { agentId: threadAgentId, imported: true });
   // The inbox's Open thread records the session's thread, so its workspace board shows it.
@@ -293,6 +293,7 @@ else {
   // Saturation is not a delivery failure. Replay must not duplicate queued sends.
   await writeFile(path.join(fixture, "lines"), "");
   let free = 0, probes = 0, launches = 0, contention = channel;
+  // A large history never defers delivery; only bridge slots do.
   const records = path.join(fixture, "agents");
   await mkdir(records);
   await Promise.all(Array.from({ length: 2001 }, (_, i) =>
@@ -325,15 +326,6 @@ else {
   assert.equal(waiting.current().error, null);
   assert.equal(launches, 0);
   for (const row of backlog) await line(row);
-  const beforeOverflow = probes;
-  free = 1;
-  await until(() => probes >= beforeOverflow + 4);
-  assert.equal(waiting.current().error, null);
-  assert.equal(launches, 0);
-  free = 0;
-  const beforeCleanup = probes;
-  await until(() => probes > beforeCleanup);
-  await rm(records, { recursive: true });
   free = 1;
   await until(() => delivered.length === 3);
   await waiting.close();

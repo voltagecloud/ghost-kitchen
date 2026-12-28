@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { run } from "./activity.mjs";
-import { agentRecords, HistoryLimitExceeded } from "./agent-records.mjs";
-import { boundedRead, bridgeCapacity, managedAdmission, MAX_RECORDS, withImportLock } from "./bridge-capacity.mjs";
+import { agentRecords } from "./agent-records.mjs";
+import { boundedRead, bridgeCapacity, managedAdmission, withImportLock } from "./bridge-capacity.mjs";
 import { importId, PROVIDER } from "../shared/threads.mjs";
 
 const HEX = /^[0-9a-f]{64}$/;
@@ -65,9 +65,14 @@ export function createInboxPush({ admission = managedAdmission, paseoHome = proc
           if (capacity) {
             if (!capacity.free) throw new InboxDeferred("no free bridge");
             result = await withImportLock(paseoHome, async claims => {
-              const records = await boundedRead(stop => agentRecords(path.join(paseoHome, "agents"), undefined, stop), 10_000, signal);
+              const full = () => claims.others(`${PROVIDER}\0buzz-inbox`) >= capacity.free;
+              // Records are read only to release reservations that would block this import.
+              if (full()) {
+                const records = await boundedRead(stop => agentRecords(path.join(paseoHome, "agents"), undefined, stop), 10_000, signal);
+                claims.reconcile(records.sessions);
+              }
               signal?.throwIfAborted();
-              if (!isCurrent(item) || records.total + claims.reconcile(records.sessions) >= MAX_RECORDS) {
+              if (!isCurrent(item) || full()) {
                 throw new InboxDeferred("inbox import deferred");
               }
               return claims.dispatch(PROVIDER, "buzz-inbox", dispatch, { json: true });
@@ -83,7 +88,6 @@ export function createInboxPush({ admission = managedAdmission, paseoHome = proc
           }
         } catch (error) {
           if (error instanceof InboxDeferred) throw error;
-          if (error instanceof HistoryLimitExceeded) throw new InboxDeferred(error.message);
           if (error?.errcode === 5) throw new InboxDeferred("import lock busy");
           // Other readiness failures share the bounded backoff below.
         }

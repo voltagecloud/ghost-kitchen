@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { run, summarize } from "./channels/server/activity.mjs";
 import { enqueueBinding } from "./channels/server/handoffs.mjs";
 import { createThreads } from "./channels/server/threads.mjs";
+import { fakeRecords } from "./test-fixtures/session-records.mjs";
 import { THREAD_KEY, WAITING_KEY, summarizeHandoff } from "./channels/shared/handoffs.mjs";
 import {
   CHANNEL_KEY, PROVIDER, channelOf, completeMention, extractMentions, mentionOptions, mentionSuggestions, mentionText,
@@ -418,14 +419,16 @@ function fixture(providers) {
   state.paseo = {
     agents: {
       async list({ filter, page }) {
-        assert.equal(filter.includeArchived, true);
+        assert.equal(filter.includeArchived, false);
+        const live = state.agents.filter((agent) => !agent.archivedAt);
         const start = page.cursor ? Number(page.cursor) : 0;
-        const entries = state.agents.slice(start, start + page.limit).map((agent) => ({ agent: structuredClone(agent), project: null }));
-        const more = start + page.limit < state.agents.length;
+        const entries = live.slice(start, start + page.limit).map((agent) => ({ agent: structuredClone(agent), project: null }));
+        const more = start + page.limit < live.length;
         return { entries, pageInfo: { hasMore: more, nextCursor: more ? String(start + page.limit) : null, prevCursor: null } };
       },
       ref(id) {
         return {
+          refresh: async () => ({ agent: state.agents.find((a) => a.id === id) }),
           timeline: { refetch: async () => ({ agent: state.agents.find((a) => a.id === id), entries: [] }) },
           async setMetadata(patch) {
             if (state.metadataFails) throw new Error("metadata store unavailable");
@@ -436,7 +439,7 @@ function fixture(providers) {
       },
     },
   };
-  state.threads = createThreads({ owner, exec: state.exec, home, providers });
+  state.threads = createThreads({ owner, exec: state.exec, home, providers, records: fakeRecords(() => state.agents) });
   return state;
 }
 
@@ -928,7 +931,7 @@ function fixture(providers) {
     else if (failRead) await assert.rejects(open(root, failure !== "workspace"), /confirm the imported history/);
     else await open();
     f.metadataFails = false;
-    f.threads = createThreads({ owner, exec: f.exec, home });
+    f.threads = createThreads({ owner, exec: f.exec, home, records: fakeRecords(() => f.agents) });
     const otherRoot = hex(222);
     f.events[otherRoot] = { ...f.events[root], id: otherRoot };
     offline = true;
@@ -1199,7 +1202,7 @@ console.log("test-threads: ok");
   try {
     const f = fixture();
     const bare = f.exec;
-    f.threads = createThreads({ owner, home, exec: async (command, args) => {
+    f.threads = createThreads({ records: fakeRecords(() => f.agents), owner, home, exec: async (command, args) => {
       if (command !== "paseo") return bare(command, args);
       const id = args[args.indexOf("--") + 1];
       if (!id.startsWith("plugin:")) return { code: 1, stdout: "", stderr: "Invalid plugin provider persistence handle" };
