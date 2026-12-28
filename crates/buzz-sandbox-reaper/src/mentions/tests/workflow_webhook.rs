@@ -6,8 +6,11 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::sync::Once;
 
+use buzz_backend_kubernetes::lifecycle::{ENDED_AT, ENDED_REASON, LIFECYCLE};
+
 use super::gateway::roster;
 use super::*;
+use crate::mentions::journal::MAX_RECEIPTS;
 use crate::mentions::trace::correlation;
 
 const PROMPT: &str = "@agent release the plan marker-content";
@@ -375,5 +378,183 @@ async fn without_sharing_a_webhook_prompt_is_never_received() {
     assert!(log.traces().is_empty());
     stop.cancel();
     tokio::time::timeout(BOUND, server).await.unwrap().unwrap();
+    relay.stop().await;
+}
+
+/// A relay, an identity seeded for sharing and a journal activated now, for
+/// driving one listener session or journal pass by hand.
+async fn seeded() -> (relay::Relay, sandbox_fake::Shared, Identity, Journal) {
+    let relay = relay::Relay::start().await;
+    let cluster = sandbox_fake::Shared::default();
+    let identity = register(&cluster, &relay.url).await;
+    seed(&relay, &identity);
+    let now = Timestamp::now().as_secs();
+    let journal = Journal::acquire(sandbox_fake::client(&cluster), &identity, "test", now)
+        .await
+        .unwrap();
+    (relay, cluster, identity, journal)
+}
+
+#[tokio::test]
+async fn skipped_prompt_names_its_reason_and_history_replay_adds_no_lines() {
+    let log = Log::capture();
+    let (relay, cluster, identity, mut journal) = seeded().await;
+    // An unmarked `e` tag is not a valid task scope.
+    let unmarked = |content: &str| {
+        let valid = webhook(content, &keys("33"), &keys("11"), true);
+        let mut tags = valid.tags.to_vec();
+        tags.push(Tag::parse(["e", &valid.id.to_hex()]).unwrap());
+        EventBuilder::new(Kind::Custom(9), content)
+            .tags(tags)
+            .sign_with_keys(&keys("11"))
+            .unwrap()
+    };
+    let stored = unmarked("@agent stored");
+    relay.events.lock().unwrap().push(stored.clone());
+    let manager = sharing_manager(&cluster);
+    let permits = Semaphore::new(1);
+    let skipped = ["received history", "skipped invalid_task_scope"];
+    let live = unmarked("@agent live");
+    let listen = async {
+        // The listener closes history after handling every replayed event.
+        relay.wait_subscription("closed:mentions-history").await;
+    };
+    tokio::select! {
+        result = worker::session(&manager, &identity, &mut journal, &permits) => {
+            panic!("listener ended: {result:?}")
+        }
+        () = listen => {}
+    }
+    assert_eq!(log.steps(&stored), skipped);
+
+    // A reconnect replays the stored prompt. A live one is still reported.
+    let closed = relay.count("closed:mentions-history");
+    let mut sender = NostrWsConnection::connect_authenticated(&relay.url, &keys("11"), None)
+        .await
+        .unwrap();
+    let listen = async {
+        relay.wait_after("closed:mentions-history", closed).await;
+        assert!(sender.send_event(live.clone()).await.unwrap().accepted);
+        wait_for(|| log.steps(&live).len() == 2).await;
+    };
+    tokio::select! {
+        result = worker::session(&manager, &identity, &mut journal, &permits) => {
+            panic!("listener ended: {result:?}")
+        }
+        () = listen => {}
+    }
+    assert_eq!(log.steps(&stored), skipped);
+    assert_eq!(
+        log.steps(&live),
+        ["received live", "skipped invalid_task_scope"]
+    );
+    assert!(cluster.lock().unwrap().sandboxes.is_empty());
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn every_failed_enqueue_is_traced_including_history_retries() {
+    let log = Log::capture();
+    let (relay, cluster, identity, mut journal) = seeded().await;
+    let prompt = webhook(PROMPT, &keys("33"), &keys("11"), true);
+    relay.events.lock().unwrap().push(prompt.clone());
+    // A full receipt ledger refuses the enqueue.
+    let now = Timestamp::now().as_secs();
+    journal.state.completed = (0..MAX_RECEIPTS)
+        .map(|n| (format!("{n:064x}"), now))
+        .collect();
+    let manager = sharing_manager(&cluster);
+    let permits = Semaphore::new(1);
+    for _ in 0..2 {
+        let result = worker::session(&manager, &identity, &mut journal, &permits).await;
+        assert!(matches!(result, Err(Error::Capacity)), "{result:?}");
+    }
+    assert_eq!(
+        log.steps(&prompt),
+        [
+            "received history",
+            "enqueue_failed mention_capacity_exceeded",
+            "enqueue_failed mention_capacity_exceeded",
+        ]
+    );
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn exhausted_and_inadmissible_pending_prompts_are_traced() {
+    let log = Log::capture();
+    let (relay, cluster, identity, mut journal) = seeded().await;
+    let prompt = webhook(PROMPT, &keys("33"), &keys("11"), true);
+    journal.enqueue(prompt.clone()).await.unwrap();
+    // Restarts during earlier launches used every attempt.
+    journal.state.pending.as_mut().unwrap().attempts = 3;
+    let permits = Semaphore::new(1);
+
+    let shared = sharing_manager(&cluster);
+    // A journal whose activation postdates its pending prompt is inadmissible.
+    let activated = journal.state.activated;
+    journal.state.activated = prompt.created_at.as_secs() + 1;
+    let result = worker::drain(&shared, &identity, &mut journal, &permits).await;
+    assert!(matches!(result, Err(Error::Registration)), "{result:?}");
+    assert_eq!(log.steps(&prompt), ["outcome pending_inadmissible"]);
+    journal.state.activated = activated;
+
+    worker::drain(&shared, &identity, &mut journal, &permits)
+        .await
+        .unwrap();
+    assert!(completed(&cluster, &prompt));
+    assert!(cluster.lock().unwrap().sandboxes.is_empty());
+    assert_eq!(
+        log.steps(&prompt),
+        [
+            "outcome pending_inadmissible",
+            "outcome retry_exhausted give_up",
+        ]
+    );
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn a_confirmed_abandonment_completes_the_prompt_with_a_trace() {
+    let log = Log::capture();
+    let relay = relay::Relay::start().await;
+    let cluster = sandbox_fake::Shared::default();
+    cluster.lock().unwrap().deny_pod_creation = true;
+    let identity = register(&cluster, &relay.url).await;
+    let manager = manager(&cluster);
+    // Owner-signed with the workflow tags, so it is traced and can start here.
+    let prompt = webhook(PROMPT, &keys("33"), &keys("33"), true);
+    let mut journal = Journal::acquire(manager.cluster(), &identity, "test", 0)
+        .await
+        .unwrap();
+    journal.enqueue(prompt.clone()).await.unwrap();
+    journal.state.pending.as_mut().unwrap().attempts = 1;
+    let mut recorder = abandonment::Recorder::new(&identity, &mut journal);
+    assert!(tokio::time::timeout(
+        Duration::from_secs(1),
+        manager.start_observed(
+            identity.owner,
+            identity.keys.public_key(),
+            &relay.url,
+            &prompt,
+            None,
+            Some(&mut recorder),
+        ),
+    )
+    .await
+    .is_err());
+    {
+        let mut state = cluster.lock().unwrap();
+        let sandbox = state.sandboxes.values_mut().next().unwrap();
+        sandbox["spec"]["operatingMode"] = json!("Suspended");
+        sandbox["metadata"]["annotations"][LIFECYCLE] = json!("ended");
+        sandbox["metadata"]["annotations"][ENDED_REASON] = json!("bind-abandoned");
+        sandbox["metadata"]["annotations"][ENDED_AT] = json!("2026-01-01T00:00:00Z");
+    }
+    worker::drain(&manager, &identity, &mut journal, &Semaphore::new(1))
+        .await
+        .unwrap();
+    assert!(completed(&cluster, &prompt));
+    assert_eq!(log.steps(&prompt), ["outcome abandonment_confirmed"]);
     relay.stop().await;
 }

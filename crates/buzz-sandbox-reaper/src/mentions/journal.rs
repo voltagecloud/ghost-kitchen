@@ -12,7 +12,7 @@ use super::{registry::Identity, Error};
 const LABEL: &str = "buzz.voltage.cloud/mention-inbox";
 const DATA: &str = "inbox.json";
 const MAX_BYTES: usize = 512 * 1024;
-const MAX_RECEIPTS: usize = 4096;
+pub(super) const MAX_RECEIPTS: usize = 4096;
 pub(super) const LEASE_SECONDS: u64 = 360;
 pub(super) const OVERLAP_SECONDS: u64 = 120;
 

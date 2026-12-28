@@ -14,6 +14,7 @@ use nostr::hashes::{sha256, Hash};
 use nostr::{Event, PublicKey};
 
 use super::registry::Identity;
+use super::Error;
 
 const REMEMBERED: usize = 256;
 const WINDOW: Duration = Duration::from_secs(60);
@@ -62,7 +63,13 @@ pub(super) enum Step<'a> {
     Skipped(Skip),
     Enqueued,
     AlreadyCompleted,
-    EnqueueFailed,
+    EnqueueFailed(Error),
+    /// The journaled prompt no longer passes admission; the listener stops.
+    PendingInadmissible,
+    /// An earlier attempt's abandonment was committed: completed, no launch.
+    AbandonmentConfirmed,
+    /// No attempts are left: a failure notice is queued, no launch.
+    RetryExhausted,
     LaunchAttempt(u8),
     Accepted,
     /// The agent's listing is no longer remote: completed without a launch.
@@ -89,24 +96,42 @@ impl Trace {
         })
     }
 
-    /// Whether to report this delivery. A live delivery is always reported;
-    /// history replays each prompt on every reconnect, so only its first
-    /// sighting by this process is.
+    /// Whether to report that this delivery was received, skipped or
+    /// deduplicated. A live delivery always is; history replays each prompt on
+    /// every reconnect, so only its first sighting by this process is. Other
+    /// steps are real transitions and are recorded however they arrived.
     pub fn reports(&self, source: Source) -> bool {
         lock().first_sighting(&self.correlation) || source == Source::Live
     }
 
     pub fn record(&self, step: Step<'_>) {
-        if !lock().budget(Instant::now()) {
+        let budget = lock().budget(Instant::now());
+        if let Some(count) = budget.suppressed {
+            tracing::info!(
+                stage = "suppressed",
+                reason = "rate_limit",
+                count,
+                "workflow mention trace"
+            );
+        }
+        if !budget.allowed {
             return;
         }
+        let failure;
         let (stage, reason, next, attempt) = match step {
             Step::Received(Source::Live) => ("received", "live", "", 0),
             Step::Received(Source::History) => ("received", "history", "", 0),
             Step::Skipped(skip) => ("skipped", skip.code(), "", 0),
             Step::Enqueued => ("enqueued", "", "", 0),
             Step::AlreadyCompleted => ("deduplicated", "already_completed", "", 0),
-            Step::EnqueueFailed => ("enqueue_failed", "", "", 0),
+            // `Error` displays only its fixed label.
+            Step::EnqueueFailed(error) => {
+                failure = error.to_string();
+                ("enqueue_failed", failure.as_str(), "", 0)
+            }
+            Step::PendingInadmissible => ("outcome", "pending_inadmissible", "", 0),
+            Step::AbandonmentConfirmed => ("outcome", "abandonment_confirmed", "", 0),
+            Step::RetryExhausted => ("outcome", "retry_exhausted", "give_up", 0),
             Step::LaunchAttempt(attempt) => ("launch_attempt", "", "", attempt),
             Step::Accepted => ("outcome", "accepted", "", 0),
             Step::NoLongerRemote => ("outcome", "no_longer_remote", "", 0),
@@ -147,6 +172,13 @@ struct Limits {
     seen: VecDeque<String>,
     window: Instant,
     lines: u32,
+    suppressed: u64,
+}
+
+struct Budget {
+    allowed: bool,
+    /// Lines dropped in the window that just ended, if any.
+    suppressed: Option<u64>,
 }
 
 impl Limits {
@@ -155,6 +187,7 @@ impl Limits {
             seen: VecDeque::new(),
             window: now,
             lines: 0,
+            suppressed: 0,
         }
     }
 
@@ -169,16 +202,25 @@ impl Limits {
         true
     }
 
-    fn budget(&mut self, now: Instant) -> bool {
+    /// The dropped count is reported by the first line after its window, so
+    /// it appears only once another traced step happens.
+    fn budget(&mut self, now: Instant) -> Budget {
+        let mut suppressed = None;
         if now.duration_since(self.window) >= WINDOW {
             self.window = now;
             self.lines = 0;
+            suppressed = Some(std::mem::take(&mut self.suppressed)).filter(|count| *count > 0);
         }
-        if self.lines >= LINES_PER_WINDOW {
-            return false;
+        let allowed = self.lines < LINES_PER_WINDOW;
+        if allowed {
+            self.lines += 1;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
         }
-        self.lines += 1;
-        true
+        Budget {
+            allowed,
+            suppressed,
+        }
     }
 }
 
@@ -205,9 +247,13 @@ mod tests {
         }
         assert_eq!(limits.seen.len(), REMEMBERED);
         for _ in 0..LINES_PER_WINDOW {
-            assert!(limits.budget(start));
+            assert!(limits.budget(start).allowed);
         }
-        assert!(!limits.budget(start));
-        assert!(limits.budget(start + WINDOW));
+        assert!(!limits.budget(start).allowed);
+        assert!(!limits.budget(start).allowed);
+        let next = limits.budget(start + WINDOW);
+        assert!(next.allowed);
+        assert_eq!(next.suppressed, Some(2));
+        assert_eq!(limits.budget(start + WINDOW * 2).suppressed, None);
     }
 }

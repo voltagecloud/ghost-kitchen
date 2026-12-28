@@ -223,8 +223,9 @@ pub(super) async fn session(
                 } else {
                     Source::History
                 };
-                let trace = Trace::of(identity, &event).filter(|trace| trace.reports(source));
-                if let Some(trace) = &trace {
+                let trace = Trace::of(identity, &event);
+                let reports = trace.as_ref().is_some_and(|trace| trace.reports(source));
+                if let Some(trace) = trace.as_ref().filter(|_| reports) {
                     trace.record(Step::Received(source));
                     if let Err(skip) = admission {
                         trace.record(Step::Skipped(skip));
@@ -237,11 +238,12 @@ pub(super) async fn session(
                         .map_err(|_| Error::Deadline)
                         .and_then(|enqueued| enqueued);
                     if let Some(trace) = &trace {
-                        trace.record(match enqueued {
-                            Ok(true) => Step::Enqueued,
-                            Ok(false) => Step::AlreadyCompleted,
-                            Err(_) => Step::EnqueueFailed,
-                        });
+                        match enqueued {
+                            Ok(true) => trace.record(Step::Enqueued),
+                            Ok(false) if reports => trace.record(Step::AlreadyCompleted),
+                            Ok(false) => {}
+                            Err(error) => trace.record(Step::EnqueueFailed(error)),
+                        }
                     }
                     let persisted = enqueued?;
                     if persisted {
@@ -438,6 +440,12 @@ pub(super) async fn drain(
 ) -> Result<(), Error> {
     while journal.state.pending.is_some() {
         let pending = journal.state.pending.as_ref().ok_or(Error::Storage)?;
+        let trace = Trace::of(identity, &pending.event);
+        let record = |step: Step<'_>| {
+            if let Some(trace) = &trace {
+                trace.record(step);
+            }
+        };
         if admission(
             identity,
             journal,
@@ -447,6 +455,7 @@ pub(super) async fn drain(
         )
         .is_err()
         {
+            record(Step::PendingInadmissible);
             return Err(Error::Registration);
         }
         // A tombstone can commit while waiting for backoff or a permit.
@@ -474,6 +483,7 @@ pub(super) async fn drain(
             tokio::time::timeout(IO_TIMEOUT, journal.finish(true))
                 .await
                 .map_err(|_| Error::Deadline)??;
+            record(Step::AbandonmentConfirmed);
             continue;
         }
         if pending.notice.is_some() {
@@ -496,6 +506,7 @@ pub(super) async fn drain(
             tokio::time::timeout(IO_TIMEOUT, journal.save())
                 .await
                 .map_err(|_| Error::Deadline)??;
+            record(Step::RetryExhausted);
             continue;
         }
         pending.attempts += 1;
@@ -504,12 +515,6 @@ pub(super) async fn drain(
         tokio::time::timeout(IO_TIMEOUT, journal.save())
             .await
             .map_err(|_| Error::Deadline)??;
-        let trace = Trace::of(identity, &event);
-        let record = |step: Step<'_>| {
-            if let Some(trace) = &trace {
-                trace.record(step);
-            }
-        };
         let mut no_longer_remote = false;
         let result = match channel_launch_allowed(identity, &event).await {
             // A non-owner trigger needs a fresh live delegation unless the
