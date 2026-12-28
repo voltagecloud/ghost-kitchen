@@ -210,7 +210,7 @@ Hosted prerequisites (new configuration, disabled by default):
   Rebind parentId on session replacement without changing handoff identity.
   Neither a thread row nor the local controller establishes these grants.
 * Before and after the native fetch, `buzz paseo linked-read` asks the
-  authenticated relay for a fresh `POST /paseo/linked-read` decision.
+  authenticated relay for a fresh `POST /channels/delegated-access` decision.
   The relay locks the active delegation and requested channel in one writer
   transaction, checks existing channel-members or channel-admins permission,
   both posting roles and an unarchived stream or forum. The CLI verifies the
@@ -314,13 +314,34 @@ Response:
 
 ### Smallest upstream change
 
-1. Order Up: expose the read above by generalising the `lific_status` lookup
-   (`BuzzIntake::relay_delivery`) to `order-up.enqueue.v1` handoffs, and keep a
-   per-handoff revision.
-2. A trusted publisher: join each response to the daemon's `parentId` and
-   `childId` and atomically replace the grant file, with a short `expiresAt`.
-   Neither Order Up nor the daemon records that child-to-handoff binding today,
-   so whoever publishes must first persist it at delegation time.
+These are upstream requirements. The per-handoff read, revision counter,
+daemon binding and grant publisher do not exist today. The current attempt
+field alone does not guarantee a new attempt when work resumes on an open PR.
+
+1. Order Up must extend the `lific_status` lookup in
+   `BuzzIntake::relay_delivery` to serve the authenticated
+   `order-up.linked-read.v1` request above for one `order-up.enqueue.v1`
+   handoff. Check the viewer, channel and root against that signed handoff
+   before returning the authorized projection.
+2. Persist a monotonic revision **per handoff** with the projection. Advance
+   it on every change, including revocation, renewal, decisions and PR review
+   evidence. Never reset it across retries, restarts or attempts. When work
+   resumes from `pr_open` (even on the same PR and run), increment `attempt`
+   before exposing resumed work. Return the new attempt in both the projection
+   and the native run detail. A revision bump alone cannot reopen an attempt.
+3. At delegation, record the daemon's `parentId` (`agent.parentAgentId`) and
+   `childId` (`agent.id`) in a durable, daemon-scoped association keyed by
+   the signed handoff ID, channel and root. The daemon's
+   [creation hook](../../voltage/images/paseo-daemon/channels/server/handoffs.mjs)
+   knows the two local IDs today. Its parent timeline card has no signed
+   handoff ID. Capture that mapping when submitting the intent and rebind it
+   on session replacement. Never infer a match from a shared thread.
+4. A trusted Order Up publisher must read each handoff for the daemon's viewer,
+   join only verified associations and atomically replace that viewer's
+   short-lived `linked-runs.json` as described under [Hosted linked read](#hosted-linked-read).
+   Remove revoked links immediately. Until this publisher and mount exist,
+   leave the feed disabled. A missing grant file requires no polling and
+   produces no error.
 
 ### Runs from a private assistant chat
 
@@ -331,7 +352,7 @@ separate owner-scoped contract; do not invent a channel or root for it.
 
 ## Rollout order
 
-1. Relay: adds `POST /paseo/linked-read`. No migration.
+1. Relay: adds `POST /channels/delegated-access`. No migration.
 2. CLI: adds `buzz paseo linked-read`.
 3. Daemon image, carrying that CLI and the plugin. Still inert.
 4. Order Up read and publisher, then the grant mount and `ORDER_UP_*` settings.

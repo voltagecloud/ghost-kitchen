@@ -816,7 +816,7 @@ async fn revocation_racing_a_change_is_decided_at_commit() {
     .await
     .unwrap();
     let change = f.change(channel, person, DelegatedMemberChange::Add, "race");
-    let linked = f.db.authorize_linked_read(
+    let access = f.db.authorize_delegated_channel_access(
         f.community,
         f.owner.public_key(),
         f.gateway.public_key(),
@@ -827,7 +827,7 @@ async fn revocation_racing_a_change_is_decided_at_commit() {
         .await
         .unwrap();
     let commit = async {
-        // Both the write and linked read must wait for this grant lock.
+        // Both the write and delegated channel access must wait for this grant lock.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !sqlx::query_scalar::<_, bool>(
                 "SELECT count(*) >= 2 FROM pg_stat_activity
@@ -845,7 +845,7 @@ async fn revocation_racing_a_change_is_decided_at_commit() {
         .expect("both decisions wait for the revocation");
         revoke.commit().await.unwrap();
     };
-    let (result, decision, ()) = tokio::join!(change, linked, commit);
+    let (result, decision, ()) = tokio::join!(change, access, commit);
     refused(decision, "no active delegation");
     refused(result, "no active delegation");
     assert_eq!(f.role(channel, person).await, None);
@@ -1270,14 +1270,16 @@ async fn lific_competition(hosted: bool) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn linked_read_requires_both_posting_roles_and_a_live_grant_on_this_channel() {
+async fn delegated_channel_access_requires_both_posting_roles_and_a_live_grant_on_this_channel() {
     let f = Fixture::new(all()).await;
     let channel = f.workspace().await;
     let other = Uuid::new_v4();
     f.create("other", other).await.unwrap();
     let owner = f.owner.public_key();
     let gateway = f.gateway.public_key();
-    let check = |id| f.db.authorize_linked_read(f.community, owner, gateway, id);
+    let check = |id| {
+        f.db.authorize_delegated_channel_access(f.community, owner, gateway, id)
+    };
     check(channel).await.unwrap();
     for (key, role) in [(owner, "owner"), (gateway, "member")] {
         f.set_role(channel, key, "guest").await;
@@ -1295,12 +1297,12 @@ async fn linked_read_requires_both_posting_roles_and_a_live_grant_on_this_channe
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn linked_read_rechecks_expiry_revocation_and_renewal() {
+async fn delegated_channel_access_rechecks_expiry_revocation_and_renewal() {
     let f = Fixture::new(all()).await;
     let channel = f.workspace().await;
     let gateway = f.gateway.public_key();
     let check = || {
-        f.db.authorize_linked_read(f.community, f.owner.public_key(), gateway, channel)
+        f.db.authorize_delegated_channel_access(f.community, f.owner.public_key(), gateway, channel)
     };
     check().await.unwrap();
     // Each signed replacement is newer than the previous head. No wall-clock sleeps.
@@ -1325,13 +1327,13 @@ async fn linked_read_rechecks_expiry_revocation_and_renewal() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn linked_read_follows_removal_bot_owner_and_promotion() {
+async fn delegated_channel_access_follows_removal_bot_owner_and_promotion() {
     let f = &Fixture::new(all()).await;
     let channel = f.workspace().await;
     let owner = f.owner.public_key();
     let gateway = f.gateway.public_key();
     let check = || {
-        f.db.authorize_linked_read(f.community, owner, gateway, channel)
+        f.db.authorize_delegated_channel_access(f.community, owner, gateway, channel)
     };
     let removed = move |key: PublicKey, gone: bool| async move {
         sqlx::query(

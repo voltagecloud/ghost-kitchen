@@ -24,6 +24,7 @@ use super::{create_channel_with_event_in_transaction, ChannelCreate, NewChannel}
 
 mod dispatch;
 mod members;
+pub(super) use members::active_role;
 pub use members::{DelegatedMemberAction, DelegatedMemberChange, DelegatedMemberOutcome};
 
 /// Who signed the records of a hosted workspace write.
@@ -73,7 +74,7 @@ pub struct HostedWorkspaceCommit {
     pub agents: Vec<Vec<u8>>,
 }
 
-fn denied(reason: &str) -> DbError {
+pub(super) fn denied(reason: &str) -> DbError {
     DbError::AccessDenied(reason.into())
 }
 

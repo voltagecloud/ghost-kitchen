@@ -68,10 +68,10 @@ mod external_infra_dispatch {
 }
 
 // PostgreSQL and Redis only, so CI's PostgreSQL lane discovers and runs it.
-mod linked_read_postgres_tests {
+mod delegated_channel_access_postgres_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires disposable PostgreSQL and Redis"]
-    async fn linked_read_and_signed_reservations() {
+    async fn delegated_channel_access_and_signed_reservations() {
         super::exercise(false).await;
     }
 }
@@ -275,8 +275,20 @@ async fn exercise(paired: bool) {
     assert_eq!(marks, 0);
     if !paired {
         for (i, (owner, gateway, scope, _, _, _)) in pairs.iter().enumerate() {
-            linked_read(&state, &host, gateway, owner, scope.channel, true).await;
-            linked_read(&state, &host, &pairs[1 - i].1, owner, scope.channel, false).await;
+            delegated_channel_access(
+                &state,
+                &host,
+                gateway,
+                &pairs[1 - i].0,
+                scope.channel,
+                false,
+            )
+            .await;
+            delegated_channel_access(&state, &host, gateway, owner, pairs[1 - i].2.channel, false)
+                .await;
+            delegated_channel_access(&state, &host, gateway, owner, scope.channel, true).await;
+            delegated_channel_access(&state, &host, &pairs[1 - i].1, owner, scope.channel, false)
+                .await;
         }
     }
     let router = crate::router::build_router(state.clone());
@@ -376,14 +388,14 @@ async fn exercise(paired: bool) {
     .unwrap();
     assert_eq!(marks, if paired { 8 } else { 2 });
     if !paired {
-        linked_read_follows_roles_and_grant(&state, &host, community, &pairs[0]).await;
+        delegated_channel_access_follows_roles_and_grant(&state, &host, community, &pairs[0]).await;
     }
     server.abort();
 }
 
-/// One signed `/paseo/linked-read` call. An allowed read echoes only the
+/// One signed `/channels/delegated-access` call. An allowed read echoes only the
 /// decision; a refusal is a bodiless 403.
-async fn linked_read(
+async fn delegated_channel_access(
     state: &Arc<crate::state::AppState>,
     host: &str,
     key: &Keys,
@@ -391,17 +403,25 @@ async fn linked_read(
     channel: Uuid,
     allowed: bool,
 ) {
-    let path = "/paseo/linked-read";
+    let path = "/channels/delegated-access";
     let request = Uuid::new_v4();
     let bytes = serde_json::to_vec(&json!({
         "owner":owner.public_key(),"channel":channel,"request":request
     }))
     .unwrap();
     let headers = make_nip98_headers(key, &format!("http://{host}{path}"), "POST", &bytes);
-    let (status, _, data) =
+    let (status, response_headers, data) =
         oneshot_request_full(state.clone(), "POST", path, host, headers, &bytes).await;
     if allowed {
         assert_eq!(status.as_u16(), 200);
+        assert_eq!(response_headers["cache-control"], "no-store");
+        let mut extended = serde_json::from_slice::<Value>(&bytes).unwrap();
+        extended["gateway"] = json!(key.public_key());
+        let extra = serde_json::to_vec(&extended).unwrap();
+        let signed = make_nip98_headers(key, &format!("http://{host}{path}"), "POST", &extra);
+        let (rejected, _, _) =
+            oneshot_request_full(state.clone(), "POST", path, host, signed, &extra).await;
+        assert_eq!(rejected.as_u16(), 400);
         assert_eq!(
             serde_json::from_slice::<Value>(&data).unwrap(),
             json!({
@@ -418,7 +438,7 @@ async fn linked_read(
 /// Every read rechecks both posting roles and the live grant over HTTP:
 /// a demotion, a removal or a revocation refuses the next read, and only a
 /// restored role or a newer signed grant allows it again.
-async fn linked_read_follows_roles_and_grant(
+async fn delegated_channel_access_follows_roles_and_grant(
     state: &Arc<crate::state::AppState>,
     host: &str,
     community: buzz_core::CommunityId,
@@ -431,7 +451,8 @@ async fn linked_read_follows_roles_and_grant(
         nostr::Event,
     ),
 ) {
-    let read = |allowed| linked_read(state, host, gateway, owner, scope.channel, allowed);
+    let read =
+        |allowed| delegated_channel_access(state, host, gateway, owner, scope.channel, allowed);
     // Set one seat's role and whether it has left the channel.
     let seat = |key: &Keys, role: &'static str, removed: bool| {
         let key = key.public_key().to_bytes();

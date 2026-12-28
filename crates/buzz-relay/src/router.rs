@@ -402,7 +402,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(api::gifs::SHARE_PATH, post(api::gifs::share))
         // Profile search over `name` and `display_name` only (NIP-98 auth).
         .route(api::profiles::SEARCH_PATH, post(api::profiles::search))
-        .route(api::linked_read::PATH, post(api::linked_read::authorize))
+        .route(
+            api::delegated_channel_access::PATH,
+            post(api::delegated_channel_access::authorize),
+        )
         .route(
             "/workflows/{workflow_id}/runs",
             get(api::workflows::workflow_runs),
@@ -3110,7 +3113,11 @@ mod tests {
                     "/profiles/search".to_owned(),
                     br#"{"query":"wes"}"#.to_vec(),
                 ),
-                ("POST", "/paseo/linked-read".to_owned(), b"{}".to_vec()),
+                (
+                    "POST",
+                    "/channels/delegated-access".to_owned(),
+                    b"{}".to_vec(),
+                ),
                 ("POST", "/api/invites".to_owned(), b"{}".to_vec()),
                 (
                     "GET",
@@ -3580,7 +3587,7 @@ mod tests {
             !is_exempt("/gifs/share"),
             "POST /gifs/share must be protected"
         );
-        assert!(!is_exempt("/paseo/linked-read"));
+        assert!(!is_exempt("/channels/delegated-access"));
         assert!(
             !is_exempt("/profiles/search"),
             "POST /profiles/search must be protected"
@@ -4520,7 +4527,11 @@ mod tests {
             ("POST", "/gifs/search".to_owned(), Some(&signed)),
             ("POST", "/gifs/share".to_owned(), Some(&signed)),
             ("POST", "/profiles/search".to_owned(), Some(&signed)),
-            ("POST", "/paseo/linked-read".to_owned(), Some(&signed)),
+            (
+                "POST",
+                "/channels/delegated-access".to_owned(),
+                Some(&signed),
+            ),
             ("GET", branch.clone(), Some(&signed)),
             ("POST", branch, Some(&signed)),
             ("POST", "/api/invites".to_owned(), Some(&signed)),

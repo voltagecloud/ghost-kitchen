@@ -3,11 +3,11 @@
 pub mod admin;
 pub mod bridge;
 pub mod buzz_v1;
+pub(crate) mod delegated_channel_access;
 pub mod events;
 pub mod gifs;
 pub mod git;
 pub mod invites;
-pub(crate) mod linked_read;
 pub mod media;
 pub mod mesh_demo;
 pub mod nip05;

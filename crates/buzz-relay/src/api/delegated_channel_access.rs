@@ -1,4 +1,4 @@
-//! A single channel decision for the authenticated Paseo gateway.
+//! A single channel decision for the authenticated delegate.
 
 use std::sync::Arc;
 
@@ -13,11 +13,11 @@ use uuid::Uuid;
 
 use crate::{access::AccessSlot, state::AppState};
 
-pub(crate) const PATH: &str = "/paseo/linked-read";
+pub(crate) const PATH: &str = "/channels/delegated-access";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Check {
+struct DelegatedChannelAccess {
     owner: PublicKey,
     channel: Uuid,
     request: Uuid,
@@ -30,12 +30,12 @@ pub(crate) async fn authorize(
     body: axum::body::Bytes,
 ) -> Response {
     // [FI-TRACE-HTTP-INGRESS]
-    let (tenant, gateway) =
+    let (tenant, delegate) =
         match super::bridge::authenticate_member_post(&state, &slot, &headers, PATH, &body).await {
             Ok(member) => member,
             Err(response) => return response,
         };
-    let Ok(Check {
+    let Ok(DelegatedChannelAccess {
         owner,
         channel,
         request,
@@ -45,13 +45,13 @@ pub(crate) async fn authorize(
     };
     match state
         .db
-        .authorize_linked_read(tenant.community(), owner, gateway, channel)
+        .authorize_delegated_channel_access(tenant.community(), owner, delegate, channel)
         .await
     {
         Ok(()) => (
             [(CACHE_CONTROL, "no-store")],
             Json(
-                serde_json::json!({"owner":owner,"gateway":gateway,"channel":channel,
+                serde_json::json!({"owner":owner,"gateway":delegate,"channel":channel,
                 "request":request,"allowed":true}),
             ),
         )
@@ -59,6 +59,6 @@ pub(crate) async fn authorize(
         Err(buzz_db::DbError::AccessDenied(_) | buzz_db::DbError::ChannelNotFound(_)) => {
             StatusCode::FORBIDDEN.into_response()
         }
-        Err(error) => super::db_read_error("linked read", &error).into_response(),
+        Err(error) => super::db_read_error("delegated channel access", &error).into_response(),
     }
 }

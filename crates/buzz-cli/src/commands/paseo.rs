@@ -466,7 +466,9 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             request,
         } => {
             let body = json!({"owner": owner, "channel": channel, "request": request});
-            let raw = client.post_json_authed("/paseo/linked-read", &body).await?;
+            let raw = client
+                .post_json_authed("/channels/delegated-access", &body)
+                .await?;
             let response: Value = serde_json::from_str(&raw)
                 .map_err(|_| CliError::Other("invalid linked read response".into()))?;
             let expected = json!({"owner": owner, "channel": channel, "request": request,
