@@ -11,6 +11,7 @@ import {
   observeThreadWatermark,
   sanitizeExternalUrl,
   acknowledgementKey,
+  keepsSeenResult,
   resultKey,
   scopedThreadCheckKey,
 } from "../shared/catchup-board.mjs";
@@ -405,7 +406,7 @@ export function createCatchupStore({
         const prevTs = state.checked[key] ?? 0;
         const nextTs = Math.max(prevTs, target);
         state.checked[key] = nextTs;
-        if (nextTs > prevTs || target === nextTs) {
+        if (!keepsSeenResult(key, prevTs, state.watermarks[key], target, effectiveWm) && target === nextTs) {
           if (effectiveWm) state.watermarks[key] = effectiveWm;
           else delete state.watermarks[key];
         }

@@ -2191,6 +2191,18 @@ test("viewer results, mentions and team updates keep independent visibility and 
   assert.equal(replayMarker(), null);
   summary.summaryId = hex(200);
   assert.equal(replayMarker(), null);
+  // A second client's late open of the older same-second revision, or of an older second.
+  for (const [activityMs, watermarkId] of [
+    [revised.activityMs, `result:summary:${hex(200)}`],
+    [revised.activityMs - 1000, `result:summary:${hex(999)}`],
+  ]) {
+    const late = await store().check({ channel: opsChannel, root: answer.root, checkedAtMs: activityMs, watermarkId });
+    assert.equal(late.watermarkId, revised.watermarkId);
+    assert.equal(late.checkedAtMs, revised.activityMs);
+  }
+  summary.summaryId = hex(201);
+  assert.equal(build(await store().state()).cards.find(c => c.root === answer.root).newResult, null);
+  summary.summaryId = hex(200);
   summary.at++;
   assert.ok(read().newResult);
   answer.starter = null;

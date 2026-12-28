@@ -223,6 +223,19 @@ export function resultKey(key) {
   return key.replace(/^v1:/, "s1:");
 }
 
+const FULL_RESULT_TOKEN = /^result:summary:[a-f0-9]{64}$/;
+
+/**
+ * Whether a saved seen result outlasts an acknowledgement: it only moves
+ * forward by (timestamp, summary ID), the progress.mjs order, so a late open
+ * from another client cannot bring its marker back.
+ */
+export function keepsSeenResult(key, seenMs, seenToken, ms, token) {
+  if (!key.startsWith("s1:")) return false;
+  if (ms !== seenMs) return ms < seenMs;
+  return FULL_RESULT_TOKEN.test(seenToken ?? "") && !(FULL_RESULT_TOKEN.test(token ?? "") && token > seenToken);
+}
+
 function latestResult(thread, agents) {
   if (agents.all.length !== agents.stopped.length ||
       isOrderUpWorkerText(thread.lastPreview) ||

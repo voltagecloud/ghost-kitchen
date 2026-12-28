@@ -13,6 +13,7 @@ import {
 import {
   hasBlockingBlock,
   acknowledgementKey,
+  keepsSeenResult,
   type buildGhostKitchenCatchupBoard,
 } from "../shared/catchup-board.mjs";
 
@@ -41,9 +42,12 @@ function computeEffective(
   for (const [threadKey, op] of pending.entries()) {
     const key = op.kind === "check" ? acknowledgementKey(threadKey, op.watermarkId) : threadKey;
     if (op.kind === "check") {
+      const keep = keepsSeenResult(key, checked[key] ?? 0, watermarks[key], op.checkedAtMs, op.watermarkId);
       checked[key] = Math.max(checked[key] ?? 0, op.checkedAtMs);
-      if (op.watermarkId) watermarks[key] = op.watermarkId;
-      else delete watermarks[key];
+      if (!keep) {
+        if (op.watermarkId) watermarks[key] = op.watermarkId;
+        else delete watermarks[key];
+      }
       updatedAt = Math.max(updatedAt, op.checkedAtMs);
     } else {
       delete checked[key];

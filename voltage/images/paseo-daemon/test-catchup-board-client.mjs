@@ -41,6 +41,7 @@ await build({
   stdin: {
     contents: [
       'export { contributeCatchupBoard, BOARD_SCREEN } from "./catchup-board.tsx";',
+      'export { createBoardClientStore } from "./catchup-board-store.ts";',
       'export { buildEngineeringDestinations, createBoardLinkedRunsHook, projectVerifiedBoardLinks, sanitizeLinkForDisplay, selectUniqueThreadParents, threadParentGroupKey, useNoLinkedRuns } from "./catchup-board-linked.ts";',
       'export { goalHistory, goalReads } from "./linked-goals.tsx";',
       'export * as contracts from "../shared/contracts";',
@@ -83,6 +84,8 @@ const {
   threadParentGroupKey,
   goalHistory,
   goalReads,
+  contracts,
+  createBoardClientStore,
 } = load(output);
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.__openedUrls = [];
@@ -2467,5 +2470,24 @@ test("LAB-487 client valid->missing viewer transition: drops matched/unmatched m
   } finally {
     if (tree) await act(async () => { tree.unmount(); });
     stop();
+  }
+});
+
+test("an older open in flight never replaces a newer seen result on screen", async (t) => {
+  const key = "v1:viewer:channel:root";
+  const seen = "s1:viewer:channel:root";
+  const newer = `result:summary:${"b".repeat(64)}`;
+  const store = createBoardClientStore({
+    rpc: (contract) => contract === contracts.catchupState
+      ? Promise.resolve({ checked: { [seen]: 2000 }, watermarks: { [seen]: newer }, updatedAt: 2000, orderUp: null })
+      : new Promise(() => {}),
+  });
+  t.after(() => store.dispose());
+  store.subscribe(() => {});
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const activityMs of [2000, 1000]) {
+    void store.check({ key, channel: "channel", root: "root", activityMs, watermarkId: `result:summary:${"a".repeat(64)}` });
+    assert.equal(store.getSnapshot().effective.watermarks[seen], newer);
+    assert.equal(store.getSnapshot().effective.checked[seen], 2000);
   }
 });

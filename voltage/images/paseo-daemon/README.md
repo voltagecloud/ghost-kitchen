@@ -749,10 +749,13 @@ The **Board** (`buzz-board`) shows **Needs you**, **In progress** and **Done tod
 Questions, decisions, permissions, your blocked agents and unread owner mentions
 stay in Needs you. Paused threads keep their pause status under Done today
 when updated today. Routine updates never increase the sidebar count.
+Cards carry no work-type labels, such as PR or Investigation, because the Board
+has no structured source for them.
 
 In threads you started, a stopped agent summary can mark
 a **New result** at the top of Done today. Opening the thread from the Board
-clears the marker after navigation succeeds. Expand **Team activity** to see
+clears the marker after navigation succeeds; a late open of an older result
+does not bring it back. Expand **Team activity** to see
 updates in threads started by others without a mention, your agents or a linked
 run. The count includes collapsed threads. Unknown starters and incomplete mention histories stay visible.
 
