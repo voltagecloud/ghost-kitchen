@@ -514,7 +514,7 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
       ...clientActivity,
       viewer: hex(0xf),
     };
-    assert.deepEqual((await store.state()).checked, {});
+    await assert.rejects(store.state(), /activity unavailable/);
     await assert.rejects(
       () => store.check({ channel: opsChannel, root: hex(2), checkedAtMs: newerEventSecs * 1000 }),
       /stale, mismatched, or unavailable/,
@@ -524,7 +524,7 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
       ...clientActivity,
       status: "stale",
     };
-    assert.deepEqual((await store.state()).checked, {});
+    await assert.rejects(store.state(), /activity unavailable/);
     await assert.rejects(
       () => store.check({ channel: opsChannel, root: hex(2), checkedAtMs: newerEventSecs * 1000 }),
       /stale, mismatched, or unavailable/,
@@ -767,7 +767,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
 
   const store = createCatchupStore({
     owner: viewer,
-    currentActivity: () => currentAct,
+    currentActivity: () => currentAct ?? { status: "live", viewer, refreshedAt: nowMs, channels: [] },
     stateFile,
     env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741" },
     fetchImpl: async () =>
@@ -794,7 +794,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
   let tree2 = null;
   try {
     const Screen2 = screens2.get(BOARD_SCREEN).Component;
-    // Startup (activity: null, inbox: null) + malformed `{}` summary probe:
+    // Client subscription still loading while the daemon has a live empty snapshot:
     await act(async () => {
       tree2 = create(React.createElement(Screen2, { theme, host: { id: "h1", label: "host" }, layout: { compact: false, platform: "web" }, params: {} }));
     });

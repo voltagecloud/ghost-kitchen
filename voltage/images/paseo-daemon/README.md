@@ -750,11 +750,11 @@ Questions, decisions, permissions, your blocked agents and unread owner mentions
 stay in Needs you. Paused threads keep their pause status under Done today
 when updated today. Routine updates never increase the sidebar count.
 
-In threads you started, an incoming reply or a stopped agent summary can mark
+In threads you started, a stopped agent summary can mark
 a **New result** at the top of Done today. Opening the thread from the Board
 clears the marker after navigation succeeds. Expand **Team activity** to see
 updates in threads started by others without a mention, your agents or a linked
-run. The count includes collapsed threads. Unknown starters stay visible.
+run. The count includes collapsed threads. Unknown starters and incomplete mention histories stay visible.
 
 The shipped plugin has no Order Up run feed. PRs awaiting review and waiting
 Order Up runs do not appear on the Board. With verified evidence of an open,

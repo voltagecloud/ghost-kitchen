@@ -37,6 +37,7 @@ export const threadSummary = z.object({
   people: z.array(z.string()),
   /** The root's author, or null when the root is older than the window. */
   starter: person.nullable(),
+  viewerMentioned: z.boolean().optional(),
   participants: z.array(person),
   /** Whether the thread-mode bridge can load the thread: a kind 9 chat thread. */
   openable: z.boolean(),

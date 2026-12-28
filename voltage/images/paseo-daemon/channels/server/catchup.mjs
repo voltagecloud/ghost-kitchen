@@ -350,18 +350,19 @@ export function createCatchupStore({
       const scopedWatermarks = {};
       if (viewerPrefix && viewer) {
         const activity = currentActivity();
-        if (isAuthorizedLiveSnapshot(activity, viewer, nowSecs)) {
-          const authorizedChannels = new Set(
-            activity.channels.map((c) => String(c.channel || "").toLowerCase()),
-          );
-          for (const [k, v] of Object.entries(persisted.checked)) {
-            if (!k.startsWith(viewerPrefix) && !k.startsWith(resultKey(viewerPrefix))) continue;
-            const parts = k.split(":");
-            if (parts.length !== 4 || !authorizedChannels.has(parts[2])) continue;
-            scopedChecked[k] = v;
-            if (typeof persisted.watermarks[k] === "string") {
-              scopedWatermarks[k] = persisted.watermarks[k];
-            }
+        if (!isAuthorizedLiveSnapshot(activity, viewer, nowSecs)) {
+          throw new Error("Catch-up activity unavailable.");
+        }
+        const authorizedChannels = new Set(
+          activity.channels.map((c) => String(c.channel || "").toLowerCase()),
+        );
+        for (const [k, v] of Object.entries(persisted.checked)) {
+          if (!k.startsWith(viewerPrefix) && !k.startsWith(resultKey(viewerPrefix))) continue;
+          const parts = k.split(":");
+          if (parts.length !== 4 || !authorizedChannels.has(parts[2])) continue;
+          scopedChecked[k] = v;
+          if (typeof persisted.watermarks[k] === "string") {
+            scopedWatermarks[k] = persisted.watermarks[k];
           }
         }
       }

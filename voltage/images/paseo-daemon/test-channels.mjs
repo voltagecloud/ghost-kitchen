@@ -155,6 +155,12 @@ await feed.close();
     message(55, nowSecs - 6 * 86400),                                    // quiet for six days
   ];
   const nameOf = (key) => names[key] ?? key;
+  const monday = message(56, nowSecs - 29 * 3600, 51);
+  monday.tags.push(["p", owner]);
+  const history = splitWindow([...read, monday], since, nameOf, new Set(), owner, 0);
+  assert.equal(history.threads[1].viewerMentioned, true, "old mention survives a newer reply");
+  assert.equal(history.threads[0].viewerMentioned, false);
+  assert.equal(splitWindow(read, since, nameOf, new Set(), owner, nowSecs).threads[0].viewerMentioned, undefined);
   const split = splitWindow(read, since, nameOf, new Set());
   assert.deepEqual({ threads: split.threads, people: split.people },
     summarize(read.filter((event) => event.created_at >= since), nameOf, new Set()), "the window as a read of the window alone gives it");

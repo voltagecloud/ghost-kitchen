@@ -1034,7 +1034,7 @@ for (const compact of [false, true]) {
     channel.threads.push({
       root: hex(10), openable: true, lastAt: NOW_SECS - 10, messages: 2,
       starter: { pubkey: ALICE_PUBKEY, name: "Alice" }, agents: [],
-      rootPreview: "Team progress", lastPreview: "Finished",
+      viewerMentioned: false, rootPreview: "Team progress", lastPreview: "Finished",
     });
     const session = await createSession({
       bundlePath: await bundlePromise, noFeed: true, hasTouch: compact,

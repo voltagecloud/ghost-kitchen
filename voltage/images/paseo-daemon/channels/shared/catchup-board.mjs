@@ -213,8 +213,8 @@ function sha256Hex(text) {
 }
 
 // Results have an independent viewer-scoped slot so a missing binding cannot
-// overwrite a review acknowledgement. Only completed summaries and incoming
-// replies advance it, never inbox reads or feed refresh timestamps.
+// overwrite a review acknowledgement. Only completed summaries
+// advance it, never inbox reads or feed refresh timestamps.
 export function acknowledgementKey(key, watermark) {
   return /^result:(reply|summary):[a-f0-9]{32}$/.test(watermark ?? "") ? resultKey(key) : key;
 }
@@ -223,21 +223,17 @@ export function resultKey(key) {
   return key.replace(/^v1:/, "s1:");
 }
 
-function latestResult(thread, agents, viewer) {
-  const reply = newestReplyOf(thread, viewer);
-  let at = reply?.at ?? 0;
-  let revision = reply?.id ?? "";
+function latestResult(thread, agents) {
+  if (agents.all.length !== agents.stopped.length ||
+      isOrderUpWorkerText(thread.lastPreview) ||
+      isOrderUpWorkerText(newestReplyOf(thread)?.preview)) return null;
+  let latest = null;
   for (const { agent } of agents.stopped) {
-    if (agent.source === "summary" && agent.at > at) {
-      at = agent.at;
-      revision = agent.pubkey;
-    }
+    if (agent.source === "summary" && agent.at > (latest?.at ?? 0)) latest = agent;
   }
-  // A missing summary or reply at the same timestamp is not a new result.
-  if (!at) return null;
-  const kind = at === reply?.at ? "reply" : "summary";
-  const digest = sha256Hex(JSON.stringify([at, revision])).slice(0, 32);
-  return { ms: at * 1000, token: `result:${kind}:${digest}` };
+  if (!latest?.text?.trim() || isOrderUpWorkerText(latest.text)) return null;
+  const digest = sha256Hex(JSON.stringify([latest.at, latest.pubkey])).slice(0, 32);
+  return { ms: latest.at * 1000, token: `result:summary:${digest}` };
 }
 
 /** @type {Record<CatchupBucket, { label: string; shortLabel: string; emptyText: string; tone: "danger" | "warning" | "accent" | "success" }>} */
@@ -685,15 +681,11 @@ function pendingReview(linked, url, viewer) {
   };
 }
 
-function newestReplyOf(thread, incomingFor = null) {
+function newestReplyOf(thread) {
   if (!Array.isArray(thread?.recentReplies) || thread.recentReplies.length === 0) return null;
   let best = null;
   for (const reply of thread.recentReplies) {
     if (!reply || typeof reply !== "object") continue;
-    if (incomingFor) {
-      const author = reply.author?.pubkey;
-      if (!HEX64.test(author ?? "") || author.toLowerCase() === incomingFor) continue;
-    }
     const at = Number(reply.at) || 0;
     const id = typeof reply.id === "string" ? reply.id : "";
     if (!best) {
@@ -1602,21 +1594,18 @@ export function buildGhostKitchenCatchupBoard({
 
       const starter = thread.starter?.pubkey?.toLowerCase();
       const knownDone = bucket === "done_today" && chWritable && HEX64.test(starter ?? "");
-      const teamActivity = knownDone && starter !== viewer && inboxLive && inbox.supported !== false &&
+      const teamActivity = knownDone && starter !== viewer && thread.viewerMentioned === false && inboxLive && inbox.supported !== false &&
         !mention?.owner_mention && mention?.mentioned_key !== viewer && !linked &&
         !ch.agentsPending && !agentInfo.all.some(entry => entry.isMine);
-      const result = knownDone && starter === viewer && !paused && !linked?.prUrl && !linked?.review &&
+      const result = knownDone && starter === viewer && !ch.agentsPending && !paused && !linked?.prUrl && !linked?.review &&
         (!linked || linked.state === "succeeded") && catchupState && checkKey
-        ? latestResult(thread, agentInfo, viewer) : null;
+        ? latestResult(thread, agentInfo) : null;
       const seenKey = result && resultKey(checkKey);
       const seenAt = seenKey ? checkedMap[seenKey] ?? 0 : 0;
-      const savedToken = seenKey ? watermarkMap[seenKey] : null;
-      const changedReply = result?.token.startsWith("result:reply:") &&
-        savedToken?.startsWith("result:reply:") && result.token !== savedToken;
       const previousReview = !linked && checkedWatermarkId?.startsWith("review:") ? checkedAtMs : null;
       const newResult = Boolean(result && result.ms >= dayStartMs && result.ms <= nowMs &&
         result.ms > (previousReview ?? 0) &&
-        (result.ms > seenAt || (result.ms === seenAt && changedReply)));
+        result.ms > seenAt);
 
       cards.push({
         key: checkKey ?? `thread:${tKey}`,

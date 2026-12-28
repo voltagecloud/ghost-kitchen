@@ -231,9 +231,28 @@ export function summarize(events, nameOf, trusted = new Set()) {
  * [`HISTORY_SECS`] with the same message limit, and a relay returns the
  * newest messages first, so the window loses nothing to the longer reach.
  */
-export function splitWindow(events, since, nameOf, trusted) {
+export function splitWindow(events, since, nameOf, trusted, viewer, completeFrom) {
   const recent = summarize(events.filter((event) => (Number(event?.created_at) || 0) >= since), nameOf, trusted);
   const older = summarize(events, nameOf, trusted).threads.filter((thread) => thread.lastAt < since).slice(0, MAX_OLDER);
+  // The inbox drops old mentions and caps rows. Only certify absence
+  // when the channel read covers every message since the root.
+  if (viewer) {
+    const mentioned = new Set();
+    const messages = events.filter(event => !isTagged(event));
+    for (const event of messages) {
+      if (Array.isArray(event.tags) && event.tags.some(tag =>
+        Array.isArray(tag) && tag[0] === "p" && typeof tag[1] === "string" && tag[1].toLowerCase() === viewer)) {
+        mentioned.add(threadRoot(event));
+      }
+    }
+    // The retained message cap may split the oldest second even on an exhausted page.
+    const covered = messages.length < MESSAGE_LIMIT ? completeFrom
+      : Math.max(completeFrom, Math.min(...messages.map(event => Number(event.created_at))) + 1);
+    for (const thread of [...recent.threads, ...older]) {
+      if (mentioned.has(thread.root)) thread.viewerMentioned = true;
+      else if (thread.startedAt != null && thread.startedAt >= covered) thread.viewerMentioned = false;
+    }
+  }
   return { ...recent, older };
 }
 
@@ -605,7 +624,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
       }
       const { events, truncated, completeFrom } = await readChannel(exec, ws.channel, history, since, ws.directory);
       await resolveNames(new Set(events.map((event) => event?.pubkey).filter((key) => typeof key === "string")));
-      const summary = splitWindow(events, since, nameOf, trusted);
+      const summary = splitWindow(events, since, nameOf, trusted, viewer, completeFrom);
       // Threads in the window first: they take the root read budget before quiet ones.
       await nameOldRoots(ws.channel, [...summary.threads, ...summary.older], trusted);
       const agentsPending = await addAgents(ws.channel, events, [...summary.threads, ...summary.older], completeFrom);
@@ -620,7 +639,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
     for (const entry of shared) {
       const { events, truncated, completeFrom } = await readChannel(exec, entry.channel, history, since, entry.directory);
       await resolveNames(new Set(events.map((event) => event?.pubkey).filter((key) => typeof key === "string")));
-      const summary = splitWindow(events, since, nameOf, trusted);
+      const summary = splitWindow(events, since, nameOf, trusted, viewer, completeFrom);
       await nameOldRoots(entry.channel, [...summary.threads, ...summary.older], trusted);
       const agentsPending = await addAgents(entry.channel, events, [...summary.threads, ...summary.older], completeFrom);
       // The CLI's answer for the shared channel; the roster read only fills a missing one.

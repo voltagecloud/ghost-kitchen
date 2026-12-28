@@ -2093,7 +2093,11 @@ test("viewer results, mentions and team updates keep independent visibility and 
   const answer = thread(1, viewer);
   const reply = { at: answer.lastAt, id: hex(100), author: { pubkey: otherViewer }, preview: "Answer" };
   answer.recentReplies = [reply];
+  const summary = { pubkey: sam, owner: { pubkey: viewer }, at: answer.lastAt,
+    state: "stopped", source: "summary", text: "Answer" };
+  answer.agents = [summary];
   const team = thread(2, otherViewer);
+  team.viewerMentioned = false;
   const unknown = thread(3, null);
   const own = thread(4, otherViewer);
   own.agents.push({ pubkey: sam, owner: { pubkey: viewer }, state: "stopped", at: own.lastAt });
@@ -2110,8 +2114,26 @@ test("viewer results, mentions and team updates keep independent visibility and 
   assert.equal(model.counts.done_today, 5);
   assert.deepEqual(model.cards.filter(c => c.teamActivity).map(c => c.root), [team.root]);
   assert.equal(model.cards.at(-1).root, team.root);
+  team.viewerMentioned = true;
+  assert.equal(build({}).cards.some(c => c.teamActivity), false);
+  delete team.viewerMentioned;
+  assert.equal(build({}).cards.some(c => c.teamActivity), false);
+  team.viewerMentioned = false;
   const card = model.cards[0];
   assert.equal(card.root, answer.root);
+  const marker = () => build({}).cards.find(c => c.root === answer.root)?.newResult;
+  answer.agents = [];
+  reply.preview = "starting on it now";
+  assert.equal(marker(), null);
+  reply.preview = "[order-up-worker run=123 role=review] status";
+  answer.agents = [summary];
+  assert.equal(marker(), null);
+  reply.preview = "which one?";
+  answer.agents = [summary, { ...summary, pubkey: hex(99), owner: { pubkey: otherViewer },
+    state: "needs-you", text: reply.preview }];
+  assert.equal(marker(), null);
+  answer.agents = [summary];
+  reply.preview = "Answer";
   assert.ok(card.newResult);
   assert.equal(card.canCheck, false);
   assert.equal(build(null).cards.some(c => c.newResult), false);
@@ -2120,6 +2142,11 @@ test("viewer results, mentions and team updates keep independent visibility and 
   await store().check({ channel: opsChannel, root: answer.root,
     checkedAtMs: card.newResult.activityMs, watermarkId: card.newResult.watermarkId });
   const saved = await store().state();
+  activity.status = "error";
+  await assert.rejects(store().state(), /activity unavailable/);
+  activity.status = "live";
+  const recovered = await store().state();
+  assert.equal(build(recovered).cards.find(c => c.root === answer.root).newResult, null);
   assert.equal(saved.checked[card.key], undefined);
   const read = () => build(saved).cards.find(c => c.root === answer.root);
   assert.equal(read().newResult, null);
@@ -2138,10 +2165,13 @@ test("viewer results, mentions and team updates keep independent visibility and 
   assert.equal(build({}).cards.some(c => c.newResult), false);
   answer.paused = null;
   reply.id = hex(102);
-  assert.ok(read().newResult);
+  answer.agents = [summary];
+  assert.equal(read().newResult, null);
   answer.lastAt++;
   reply.at++;
   reply.id = hex(101);
+  assert.equal(read().newResult, null);
+  summary.at++;
   assert.ok(read().newResult);
   answer.starter = null;
   assert.equal(read().newResult, null);
