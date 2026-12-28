@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  CATCHUP_BUCKETS,
   MAX_BLOCKS_PER_CARD,
   MAX_SHOW_ROWS_PER_BLOCK,
   MAX_SOURCE_EXCERPT_LEN,
@@ -235,16 +236,16 @@ test("buildGhostKitchenCatchupBoard handles non-software channels, personas, pre
   assert.equal(model.hasPersonaActors, true);
   assert.equal(model.counts.needs_you, 2); // hex(1) decision + hex(5) unread owner mention preserved!
   assert.equal(model.counts.in_progress, 1);
-  assert.equal(model.counts.ready_to_check, 1);
-  assert.equal(model.counts.done_today, 1);
-  assert.equal(boardSidebarLabel(model.counts), "Board · 2 needs you · 1 check");
+  assert.equal(model.counts.ready_to_check, 0);
+  assert.equal(model.counts.done_today, 2);
+  assert.equal(boardSidebarLabel(model.counts), "Board · 2 needs you");
 
   // Persona swim-lane grouping exposes Forger and Pointman lanes cleanly.
   const byPersona = groupCatchupCards(model.cards, "actor");
   assert.ok(byPersona.some((l) => l.label === "Forger"));
   assert.ok(byPersona.some((l) => l.label === "Pointman"));
 
-  // Newer reply after checkedAt automatically re-surfaces thread hex(4) to ready_to_check.
+  // A newer informational reply stays in Done today.
   const updatedActivity = structuredClone(activity);
   updatedActivity.channels[0].threads[3].lastAt = NOW_SECS - 30;
   const resurfaced = buildGhostKitchenCatchupBoard({
@@ -255,8 +256,8 @@ test("buildGhostKitchenCatchupBoard handles non-software channels, personas, pre
     nowMs: NOW,
     localDayStartMs: DAY_START,
   });
-  assert.equal(resurfaced.counts.ready_to_check, 3); // hex(3), hex(4) resurfaced, hex(5)
-  assert.equal(resurfaced.counts.done_today, 0);
+  assert.equal(resurfaced.counts.ready_to_check, 0);
+  assert.equal(resurfaced.counts.done_today, 3);
 });
 
 test("indexVerifiedLinkedBindings drops denied/guest, cross-viewer, stale, and ambiguous bindings while keeping verified links", () => {
@@ -410,7 +411,7 @@ test("indexVerifiedLinkedBindings drops denied/guest, cross-viewer, stale, and a
   assert.equal(brokkrCard?.orderUpRunId, runA);
   const guestCard = model.cards.find((c) => c.root === hex(20));
   assert.equal(guestCard?.orderUpRunId, null);
-  assert.equal(guestCard?.bucket, "ready_to_check");
+  assert.equal(guestCard?.bucket, "done_today");
 
   // Negative control: two distinct threads citing the exact same ticket text ("LAB-479") with
   // no server-verified binding MUST NOT link to any Order Up run or PR via text parsing!
@@ -614,7 +615,7 @@ test("server catchup store requires currentActivity, isolates viewers, preserves
     assert.equal(modelAfterExpiry.cards.find((c) => c.root === hex(1))?.bucket, "done_today");
 
     // Distinct same-second reply with UNCHANGED message count (messages: 2) and full 64-hex IDs
-    // sharing the first 32 characters (`hex(501)` vs `hex(502)`) MUST resurface!
+    // sharing the first 32 characters (`hex(501)` vs `hex(502)`) must update the receipt.
     currentA = {
       ...liveSnapshotA,
       channels: [
@@ -643,7 +644,7 @@ test("server catchup store requires currentActivity, isolates viewers, preserves
       localDayStartMs: DAY_START,
     });
     const resurfacedCard = modelSameSecond.cards.find((c) => c.root === hex(1));
-    assert.equal(resurfacedCard?.bucket, "ready_to_check");
+    assert.equal(resurfacedCard?.bucket, "done_today");
     assert.match(resurfacedCard?.receipt ?? "", /Second reply in same second/);
 
     await Promise.all([
@@ -949,19 +950,19 @@ test("review regressions: internal worker filtering, newest-first receipts, paus
 
   // Multi-agent receipt & attribution select the newer second agent (Beta), not older Alpha.
   const multiCard = model.cards.find((c) => c.root === hex(0xdead));
-  assert.equal(multiCard?.bucket, "ready_to_check");
+  assert.equal(multiCard?.bucket, "done_today");
   assert.equal(multiCard?.receipt, "Newer correction from Beta: tier 2 cap is $500");
   assert.equal(multiCard?.actor?.name, "Beta");
 
   // Newest reply wins over older agent summary & older reply in newest-first recentReplies.
   const slideCard = model.cards.find((c) => c.root === hex(84));
-  assert.equal(slideCard?.bucket, "ready_to_check");
+  assert.equal(slideCard?.bucket, "done_today");
   assert.equal(slideCard?.receipt, "Found discrepancy on slide 4");
 
   // Paused thread with fresh working summary is NOT in_progress; derives "you" from `paused.pubkey === viewer`
   // and falls back to `paused.name` when paused by another human (wire contract `{ pubkey, name }`).
   const pausedCard = model.cards.find((c) => c.root === hex(85));
-  assert.equal(pausedCard?.bucket, "ready_to_check");
+  assert.equal(pausedCard?.bucket, "done_today");
   assert.match(pausedCard?.statusLine ?? "", /Paused by you/);
 
   const pausedByOtherActivity = structuredClone(activity);
@@ -973,7 +974,7 @@ test("review regressions: internal worker filtering, newest-first receipts, paus
     localDayStartMs: DAY_START,
   });
   const pausedOtherCard = pausedByOtherModel.cards.find((c) => c.root === hex(85));
-  assert.equal(pausedOtherCard?.bucket, "ready_to_check");
+  assert.equal(pausedOtherCard?.bucket, "done_today");
   assert.match(pausedOtherCard?.statusLine ?? "", /Paused by Graham/);
   assert.notEqual(
     pausedOtherCard?.watermarkId,
@@ -1039,7 +1040,7 @@ test("review regressions: internal worker filtering, newest-first receipts, paus
 
   // Sidebar omits `check` count before catchup state loads (`readyKnown: false`).
   assert.equal(boardSidebarLabel(model.counts, { readyKnown: false }), "Board · 1 needs you");
-  assert.equal(boardSidebarLabel(model.counts, { readyKnown: true }), "Board · 1 needs you · 3 check");
+  assert.equal(boardSidebarLabel(model.counts, { readyKnown: true }), "Board · 1 needs you");
 
   // Linked-binding normalization: case-variant duplicate roots (containing hex letters `dead`) & conflicting canPost rows are dropped.
   const letterRoot = hex(0xdead);
@@ -1058,7 +1059,7 @@ test("review regressions: internal worker filtering, newest-first receipts, paus
   );
 });
 
-test("summarize() lastAtRevision resurfaces a 4th same-second reply below max ID despite recentReplies=3 cap, and ignores expired history", async () => {
+test("summarize() lastAtRevision detects a 4th same-second reply below max ID despite recentReplies=3 cap, and ignores expired history", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "gk-catchup-rev-"));
   const stateFile = path.join(dir, "state.json");
   try {
@@ -1146,7 +1147,7 @@ test("summarize() lastAtRevision resurfaces a 4th same-second reply below max ID
       channels: [{ channel: opsChannel, name: "ops", canPost: true, threads: [t4] }],
     };
     const board4 = buildGhostKitchenCatchupBoard({ activity: act4, catchupState: persisted, nowMs: NOW, localDayStartMs: DAY_START });
-    assert.equal(board4.cards[0]?.bucket, "ready_to_check");
+    assert.equal(board4.cards[0]?.bucket, "done_today");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1389,7 +1390,7 @@ test("LAB-487 event-matched sourceOfTruth, authorization/revocation suppression,
               { pubkey: mayaKey, name: "Maya", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 60, text: "https://only-a-link.example/" },
             ],
           },
-          // 4. Non-needs_you (ready_to_check) -> absent-block parity (`sourceOfTruth: null`, `blocks: null`).
+          // 4. Non-needs_you (done_today) -> absent-block parity (`sourceOfTruth: null`, `blocks: null`).
           {
             root: rootReady,
             messages: 2,
@@ -1646,10 +1647,10 @@ test("LAB-487 event-matched sourceOfTruth, authorization/revocation suppression,
 
   // 4. Absent-block parity on non-needs_you cards: sourceOfTruth=null, blocks=null, byte-identical watermark.
   const readyCard = liveBoard.cards.find((c) => c.root === rootReady);
-  assert.equal(readyCard?.bucket, "ready_to_check");
+  assert.equal(readyCard?.bucket, "done_today");
   assert.equal(readyCard?.sourceOfTruth, null);
   assert.equal(readyCard?.blocks, null);
-  assert.equal(readyCard?.canCheck, true);
+  assert.equal(readyCard?.canCheck, false);
   const readyThread = makeActivity().channels[0].threads[3];
   const baseReadyWm = observeThreadWatermark(readyThread, null, null);
   const withEmptyBlocksWm = observeThreadWatermark(readyThread, null, null, []);
@@ -1721,7 +1722,7 @@ test("LAB-487 event-matched sourceOfTruth, authorization/revocation suppression,
   });
   // Mention-only thread must NOT enter needs_you or generate ask-respond when inbox is stale!
   const staleMentionCard = staleInboxBoard.cards.find((c) => c.root === rootMention);
-  assert.equal(staleMentionCard?.bucket, "ready_to_check", "stale inbox mention must not promote thread to needs_you");
+  assert.equal(staleMentionCard?.bucket, "done_today", "stale inbox mention must not promote thread to needs_you");
   assert.equal(staleMentionCard?.sourceOfTruth, null);
   assert.equal(staleMentionCard?.blocks, null);
   // Independently live activity decision (`rootReply`) still stays needs_you with live blocks.
@@ -1918,7 +1919,7 @@ test("LAB-487 missing/malformed viewer fail-closed: suppresses matched/unmatched
     localDayStartMs: DAY_START,
   });
   const legacyReadyCard = legacyParityBoard.cards.find((c) => c.root === rootLegacyReady);
-  assert.equal(legacyReadyCard?.bucket, "ready_to_check");
+  assert.equal(legacyReadyCard?.bucket, "done_today");
   assert.equal(legacyReadyCard?.title, "Legacy ready title");
   assert.equal(legacyReadyCard?.receipt, "Legacy ready receipt preserved for verified viewer");
   assert.equal(legacyReadyCard?.sourceOfTruth, null);
@@ -1973,7 +1974,7 @@ test("LAB-487 missing/malformed viewer fail-closed: suppresses matched/unmatched
     );
     const matched = board.cards.find((c) => c.root === rootMatched);
     assert.ok(matched, `${label}: matched thread row stays structurally tracked`);
-    assert.equal(matched.bucket, "ready_to_check");
+    assert.equal(matched.bucket, "done_today");
     assert.equal(matched.title, "#ops thread", `${label}: preview-derived title must be suppressed`);
     assert.equal(matched.receipt, null, `${label}: receipt must be suppressed`);
     assert.equal(matched.sourceOfTruth, null, `${label}: sourceOfTruth must be suppressed`);
@@ -1987,4 +1988,67 @@ test("LAB-487 missing/malformed viewer fail-closed: suppresses matched/unmatched
       `${label}: zero sensitive previews/receipts/prompts may appear in any card`,
     );
   }
+});
+
+test("only a verified pending PR review adds attention and a check action", () => {
+  assert.deepEqual(CATCHUP_BUCKETS, ["needs_you", "in_progress", "ready_to_check", "done_today"]);
+  const root = hex(90);
+  const thread = {
+    root, openable: true, lastAt: NOW_SECS - 30, messages: 2,
+    starter: { pubkey: otherViewer, name: "Other" }, participants: [],
+    rootPreview: "Order Up status", lastPreview: "Review PR #123", agents: [],
+  };
+  const activity = {
+    viewer, status: "live", marker: { epoch, sequence: 1 }, refreshedAt: NOW,
+    channels: [{ channel: opsChannel, name: "ops", canPost: true, threads: [thread] }],
+  };
+  const review = { state: "open", merged: false, action: "review", assignee: viewer, head: "a", requestId: "1" };
+  const binding = {
+    viewer, epoch, channel: opsChannel, root, runId: runA, state: "succeeded",
+    prUrl: "https://github.com/example/app/pull/123", review,
+  };
+  const build = (link, catchupState) => buildGhostKitchenCatchupBoard({
+    activity, nowMs: NOW, localDayStartMs: DAY_START, linkedBindings: link ? [link] : [], catchupState,
+    inbox: { status: "live", items: [{ channel: opsChannel, root_id: root, unread: true,
+      latest_event_time: thread.lastAt, preview: "FYI" }] },
+  });
+  for (const link of [null, { ...binding, review: undefined }, { ...binding, prUrl: null },
+    ...[{ merged: true }, { merged: undefined }, { state: "closed" }, { state: null },
+      { assignee: otherViewer }, { requestId: "" }].map(change => ({ ...binding, review: { ...review, ...change } }))]) {
+    const board = build(link);
+    assert.equal(board.cards[0].bucket, "done_today");
+    assert.equal(board.cards[0].canCheck, false);
+    assert.doesNotMatch(board.cards[0].statusLine, /Checked/);
+    assert.equal(board.attentionCount, 0);
+    assert.equal(boardSidebarLabel(board.counts), "Board");
+  }
+  thread.agents = [{ name: "Other agent", pubkey: sam, owner: { pubkey: otherViewer },
+    state: "stopped", source: "summary", at: thread.lastAt, text: "Complete" }];
+  assert.equal(build(null).cards[0].canCheck, false);
+  assert.equal(build(null).cards[0].bucket, "done_today");
+  thread.agents = [];
+  const board = build(binding);
+  const card = board.cards[0];
+  assert.equal(card.bucket, "ready_to_check");
+  assert.equal(card.statusLine, "Review PR #123");
+  assert.equal(card.canCheck, true);
+  assert.equal(board.attentionCount, 1);
+  assert.equal(boardSidebarLabel(board.counts), "Board · 1 PR to check");
+  const legacy = build(null).cards[0];
+  const previous = { checked: { [card.key]: legacy.activityMs }, watermarks: { [card.key]: legacy.watermarkId } };
+  assert.equal(build(binding, previous).cards[0].statusLine, "Checked · PR #123");
+  const saved = { checked: { [card.key]: card.activityMs }, watermarks: { [card.key]: card.watermarkId } };
+  const closed = build({ ...binding, review: { ...review, state: "closed" } }, saved).cards[0];
+  assert.equal(closed.checkedAtMs, null);
+  assert.doesNotMatch(closed.statusLine, /Checked/);
+  thread.lastAt++;
+  assert.equal(build(binding, saved).cards[0].bucket, "done_today");
+  for (const change of [{ head: "b" }, { requestId: "2" }, { action: "merge" }]) {
+    assert.equal(build({ ...binding, review: { ...review, ...change } }, saved).cards[0].bucket, "ready_to_check");
+  }
+  for (const state of ["waiting", "failed"]) {
+    assert.equal(build({ ...binding, state }, saved).cards[0].bucket, "needs_you");
+  }
+  thread.paused = { pubkey: viewer, name: "You" };
+  assert.equal(build(binding).cards[0].bucket, "done_today");
 });

@@ -1,4 +1,4 @@
-import type { PluginTheme } from "@getpaseo/plugin/client";
+import type { PluginTheme } from "@getpaseo/plugin";
 import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
@@ -23,6 +23,11 @@ type Binding = {
   childId: string; handoffId: string; runId: string | null; revision: number; attempt: number;
   // Independent grants from the current authenticated read, never from row data.
   decisionId?: string;
+  prUrl?: string | null;
+  review?: {
+    state: string; merged: boolean; assignee: string; action: "review" | "merge";
+    head: string; requestId: string;
+  } | null;
   openOrigin?: string;
   recheckAndOpen?: (stillAllowed: () => boolean) => void;
 };
@@ -117,7 +122,7 @@ export function goalReads(
           const exactUrl = (next: GoalRead) => {
             const grant = next.bindings.find((b) => b.childId === childId && b.handoffId === handoffId &&
               b.runId === runId && b.attempt === attempt && b.revision === revision && b.openOrigin === binding.openOrigin);
-            return grant && sameScope(next) && permittedUrl(next, grant);
+            return grant && sameScope(next) ? permittedUrl(next, grant) : null;
           };
           if (!exactUrl(current)) return;
           intent = exactUrl;

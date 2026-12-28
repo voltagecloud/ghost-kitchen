@@ -53,6 +53,7 @@ export type VerifiedBoardBinding = {
   readonly outcome?: string | null;
   readonly updatedAt?: string | null;
   readonly prUrl?: string | null;
+  readonly review?: GoalRead["bindings"][number]["review"];
 };
 
 export type BoardLinkedResult = {
@@ -358,7 +359,8 @@ function evaluateVerifiedBoardLinks({
           blocker,
           outcome: goal.outcome,
           updatedAt: goal.updatedAt,
-          prUrl: null,
+          prUrl: sanitizeLinkForDisplay(rawBinding.prUrl),
+          review: rawBinding.review?.assignee === read.viewer ? rawBinding.review : null,
         },
         goal,
       });

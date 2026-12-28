@@ -908,10 +908,9 @@ export function contributeCatchupBoard(
       readonly tone: string;
     }> = [
       { id: "catchup", label: "Catch up", count: model.catchupCount, tone: "accent" },
-      { id: "needs_you", label: "Needs you", count: model.counts.needs_you, tone: "danger" },
-      { id: "ready_to_check", label: "Check", count: model.counts.ready_to_check, tone: "warning" },
-      { id: "in_progress", label: "Active", count: model.counts.in_progress, tone: "accent" },
-      { id: "done_today", label: "Done", count: model.counts.done_today, tone: "success" },
+      ...CATCHUP_BUCKETS.map((id) => ({
+        id, label: BUCKET_META[id].shortLabel, count: model.counts[id], tone: BUCKET_META[id].tone,
+      })),
     ];
 
     const pad = layout.compact ? 14 : 24;
@@ -1137,8 +1136,9 @@ export function contributeCatchupBoard(
               </View>
             ) : (
               <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-                {model.counts.needs_you} needs you · {model.counts.ready_to_check} ready to check ·{" "}
-                {model.counts.in_progress} active · {model.counts.done_today} done today
+                {CATCHUP_BUCKETS.map((id) =>
+                  `${model.counts[id]} ${id === "in_progress" ? "active" : BUCKET_META[id].label.toLowerCase()}`
+                ).join(" · ")}
               </Text>
             )}
 
@@ -1244,11 +1244,7 @@ export function contributeCatchupBoard(
               const showContainer = lane.kind !== "container";
               const phoneCards =
                 phoneFilter === "catchup"
-                  ? [
-                      ...lane.byBucket.needs_you,
-                      ...lane.byBucket.ready_to_check,
-                      ...lane.byBucket.in_progress,
-                    ]
+                  ? CATCHUP_BUCKETS.flatMap((id) => id === "done_today" ? [] : lane.byBucket[id])
                   : lane.byBucket[phoneFilter];
               if (layout.compact && phoneCards.length === 0 && showHeader) return null;
 

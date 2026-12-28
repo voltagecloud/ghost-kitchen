@@ -475,7 +475,20 @@ const client = {
   },
 };
 
-const stop = contributeCatchupBoard(client, useActivity, useInbox);
+function useReviews() {
+  const activity = useActivity();
+  const linkedBindings = (activity?.channels ?? []).flatMap(({ channel, threads }) =>
+    threads.filter(t => [1, 5].includes(parseInt(t.root, 16))).map(({ root, lastAt }) => ({
+      channel, root, viewer: activity.viewer, epoch: activity.marker.epoch,
+      runId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa" + root.slice(-1),
+      state: "succeeded", prUrl: "https://github.com/example/app/pull/" + root.slice(-1),
+      // Each fixture update for Ada and Forge includes a distinct head.
+      review: { state: "open", merged: false, assignee: activity.viewer, action: "review",
+        head: String(lastAt), requestId: "1" },
+    })));
+  return { linkedBindings, runOpeners: new Map(), runOpenError: null };
+}
+const stop = contributeCatchupBoard(client, useActivity, useInbox, useReviews);
 const Screen = screens.get(BOARD_SCREEN).Component;
 const Sidebar = sidebarItems.get(BOARD_SCREEN).Component;
 
@@ -735,7 +748,7 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
 
     // 2. Verify 4 columns sit side-by-side in the first channel lane.
     const colRects = await page.evaluate(() => {
-      const wanted = ["NEEDS YOU", "READY TO CHECK", "IN PROGRESS", "DONE TODAY"];
+      const wanted = ["NEEDS YOU", "IN PROGRESS", "READY TO CHECK", "DONE TODAY"];
       const headings = [...document.querySelectorAll("h2")];
       return wanted.map((name) => {
         const el = headings.find((h) => h.textContent?.trim() === name);
@@ -847,10 +860,10 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).click();
     const reopenAda = page.getByRole("button", { name: "Move Q3 vendor renewal checklist back to Ready to check" });
     await reopenAda.waitFor();
-    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("2 check"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("1 PR to check"));
     await reopenAda.click();
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).waitFor();
-    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("3 check"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("2 PRs to check"));
     await session.mount(false);
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).waitFor();
 

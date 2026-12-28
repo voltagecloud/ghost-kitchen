@@ -35,6 +35,7 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   goal?: string | null;
  *   step?: string | null;
  *   prUrl?: string | null;
+ *   review?: { state: string; merged: boolean; assignee: string; action: "review" | "merge"; head: string; requestId: string } | null;
  *   updatedAt?: string | null;
  *   blocker?: string | null;
  *   outcome?: string | null;
@@ -155,8 +156,8 @@ import { isOrderUpWorkerText } from "./threads.mjs";
 /** @type {readonly CatchupBucket[]} */
 export const CATCHUP_BUCKETS = [
   "needs_you",
-  "ready_to_check",
   "in_progress",
+  "ready_to_check",
   "done_today",
 ];
 
@@ -220,6 +221,17 @@ function splitWatermark(wm) {
   return { threadPart: wm, linkedPart: null, linkedMs: 0 };
 }
 
+function legacyCheckMatches(at, saved, current, legacyThreadPart, threadMs, displayMs) {
+  if (!saved) return displayMs <= at;
+  const before = splitWatermark(saved);
+  const now = splitWatermark(current);
+  if (threadMs > at || (threadMs === at && before.threadPart !== now.threadPart &&
+      before.threadPart !== legacyThreadPart)) return false;
+  return !now.linkedPart || (before.linkedPart
+    ? before.linkedPart === now.linkedPart
+    : now.linkedMs <= at);
+}
+
 /** @type {Record<CatchupBucket, { label: string; shortLabel: string; emptyText: string; tone: "danger" | "warning" | "accent" | "success" }>} */
 export const BUCKET_META = {
   needs_you: {
@@ -231,7 +243,7 @@ export const BUCKET_META = {
   ready_to_check: {
     label: "Ready to check",
     shortLabel: "Check",
-    emptyText: "All finished work checked.",
+    emptyText: "No PRs awaiting your review or merge decision.",
     tone: "warning",
   },
   in_progress: {
@@ -243,14 +255,14 @@ export const BUCKET_META = {
   done_today: {
     label: "Done today",
     shortLabel: "Done",
-    emptyText: "Nothing wrapped up yet today.",
+    emptyText: "No other updates today.",
     tone: "success",
   },
 };
 
 // Strip C0/C1 controls (except \t, \n, \r needed for line parsing) and Unicode format/bidi overrides (`\p{Cf}`),
 // matching `plainText` in `channels/shared/status.mjs`.
-const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu;
+const CONTROL_CHARS = /(?![\t\n\r])[\p{Cc}\p{Cf}]/gu;
 
 /** Normalized case-insensitive thread route key (`channel:root`). */
 export function normalizedThreadKey(channel, root) {
@@ -644,7 +656,25 @@ function parseIsoMs(raw) {
 function prShortLabel(url) {
   if (!url) return null;
   const match = /\/pull\/(\d+)/.exec(url);
-  return match ? `PR #${match[1]}` : "PR open";
+  return match ? `PR #${match[1]}` : "PR";
+}
+
+// Only the authorized per-thread binding can grant a review. Message and run
+// timestamps are deliberately excluded from the persisted review identity.
+function pendingReview(linked, url, viewer) {
+  const review = linked?.review;
+  if (linked?.state !== "succeeded" || review?.state !== "open" || review.merged !== false ||
+      review.assignee !== viewer || (review.action !== "review" && review.action !== "merge") ||
+      typeof review.head !== "string" || !review.head.trim() ||
+      typeof review.requestId !== "string" || !review.requestId.trim() || !url) return null;
+  const pr = new URL(url);
+  const match = /^\/[^/]+\/[^/]+\/pull\/([1-9]\d*)\/?$/.exec(pr.pathname);
+  if (pr.origin !== "https://github.com" || !match) return null;
+  const identity = [pr.pathname.replace(/\/$/, ""), review.action, review.head, review.requestId];
+  return {
+    label: (review.action === "merge" ? "Decide on merge" : "Review") + " PR #" + match[1],
+    watermark: "review:" + sha256Hex(JSON.stringify(identity)).slice(0, 32),
+  };
 }
 
 function newestReplyOf(thread) {
@@ -1471,47 +1501,23 @@ export function buildGhostKitchenCatchupBoard({
         !hasBlocking &&
         (agentInfo.active.length > 0 || linked?.state === "running" || linked?.state === "pending");
 
-      if (!isNeedsYou && !hasBlocking && !isActive && displayActivityMs < dayStartMs && !liveMention?.unread) {
+      const review = chWritable && !paused && !isNeedsYou && !hasBlocking && !isActive
+        ? pendingReview(linked, linkedPrUrl, viewer)
+        : null;
+
+      // Existing thread checks use the original timestamp and watermark format.
+      // A review check survives chatter, refreshes and temporary binding loss.
+      const checked = review && checkedAtMs !== null && (
+        checkedWatermarkId?.startsWith("review:")
+          ? checkedWatermarkId === review.watermark
+          : legacyCheckMatches(checkedAtMs, checkedWatermarkId, watermarkId, legacyThreadPart,
+              threadActivityMs, displayActivityMs)
+      );
+
+      const ready = review && !checked;
+      if (!ready && !isNeedsYou && !hasBlocking && !isActive && displayActivityMs < dayStartMs && !liveMention?.unread) {
         continue;
       }
-
-      // Compare thread-only watermarks and linked-run watermarks independently so:
-      // 1. Any same-second thread change resurfaces even if linked reads are unavailable.
-      // 2. A temporary linked-read outage (`currentWm.linkedPart === null`) never resurrects a
-      //    previously checked card, and restoring the same linked revision keeps it checked.
-      // 3. A genuinely newer linked-run revision or post-check completion resurfaces cleanly.
-      const checkedWm = splitWatermark(checkedWatermarkId);
-      const currentWm = splitWatermark(watermarkId);
-      const threadPartMatches =
-        checkedWm.threadPart === currentWm.threadPart ||
-        (legacyThreadPart !== null && checkedWm.threadPart === legacyThreadPart);
-      const sameSecondThreadChanged =
-        checkedAtMs !== null &&
-        threadActivityMs === checkedAtMs &&
-        checkedWm.threadPart !== null &&
-        currentWm.threadPart !== null &&
-        !threadPartMatches;
-      const linkedActivityChanged =
-        checkedAtMs !== null &&
-        currentWm.linkedPart !== null &&
-        (checkedWm.linkedPart !== null
-          ? checkedWm.linkedPart !== currentWm.linkedPart
-          : currentWm.linkedMs > checkedAtMs);
-      const legacyLinkedUpdate =
-        checkedAtMs !== null &&
-        checkedWatermarkId === null &&
-        displayActivityMs > checkedAtMs;
-
-      const checked =
-        !isNeedsYou &&
-        !hasBlocking &&
-        !isActive &&
-        !unreadOwnerMention &&
-        checkedAtMs !== null &&
-        threadActivityMs <= checkedAtMs &&
-        !sameSecondThreadChanged &&
-        !linkedActivityChanged &&
-        !legacyLinkedUpdate;
 
       /** @type {CatchupBucket} */
       let bucket;
@@ -1566,24 +1572,10 @@ export function buildGhostKitchenCatchupBoard({
           ? cleanReceiptText(lead?.text || linked?.step || newestReply?.preview || thread.lastPreview)
           : null;
         receiptSource = receipt ? (lead?.text ? "summary" : linked?.step ? "status" : "excerpt") : null;
-      } else if (checked) {
-        bucket = "done_today";
-        priority = 20;
-        statusTone = "success";
-        statusLine = linkedPrTag ? `Checked · ${linkedPrTag}` : "Checked";
-        if (allowPreviewText) {
-          const picked = pickNewestReceipt(thread, agentInfo, liveMention, linked);
-          receipt = picked.receipt;
-          receiptSource = picked.receiptSource;
-          if (picked.winningAgentEntry) actor = buildPersonaActor(picked.winningAgentEntry);
-        } else {
-          receipt = null;
-          receiptSource = null;
-        }
       } else {
-        bucket = "ready_to_check";
-        priority = paused ? 9 : agentInfo.stopped.length > 0 ? 8 : 12;
-        statusTone = "warning";
+        bucket = ready ? "ready_to_check" : "done_today";
+        priority = ready ? 8 : 20;
+        statusTone = ready ? "warning" : "muted";
         const pausedByYou = Boolean(
           paused &&
             viewer &&
@@ -1593,11 +1585,13 @@ export function buildGhostKitchenCatchupBoard({
         const baseStatus = paused
           ? `Paused by ${plainText(pausedByYou ? "you" : thread.paused?.name || "owner", 24)}`
           : agentInfo.stopped.length > 0
-            ? "Finished · Unseen"
+            ? "Finished"
             : liveMention?.unread
               ? "Unread reply"
               : "Updated today";
-        statusLine = linkedPrTag ? `${baseStatus} · ${linkedPrTag}` : baseStatus;
+        if (ready) statusLine = review.label;
+        else if (checked) statusLine = `Checked · ${linkedPrTag}`;
+        else statusLine = linkedPrTag ? `${baseStatus} · ${linkedPrTag}` : baseStatus;
         if (allowPreviewText) {
           const picked = pickNewestReceipt(thread, agentInfo, liveMention, linked);
           receipt = picked.receipt;
@@ -1624,11 +1618,11 @@ export function buildGhostKitchenCatchupBoard({
         receipt,
         receiptSource: receipt ? receiptSource : null,
         activityMs: threadActivityMs,
-        watermarkId,
+        watermarkId: review?.watermark ?? watermarkId,
         ageText: formatAgeMs(displayActivityMs, nowMs),
         unseen: bucket === "needs_you" || bucket === "ready_to_check",
         canCheck: bucket === "ready_to_check" && checkKey !== null && !hasBlocking,
-        checkedAtMs,
+        checkedAtMs: checked ? checkedAtMs : null,
         channel: ch.channel,
         root: thread.root,
         openable: hasVerifiedViewer,
@@ -1864,12 +1858,9 @@ export function groupCatchupCards(cards, groupBy) {
   }
 
   lanes.sort((a, b) => {
-    if (b.counts.needs_you !== a.counts.needs_you) return b.counts.needs_you - a.counts.needs_you;
-    if (b.counts.ready_to_check !== a.counts.ready_to_check) {
-      return b.counts.ready_to_check - a.counts.ready_to_check;
-    }
-    if (b.counts.in_progress !== a.counts.in_progress) {
-      return b.counts.in_progress - a.counts.in_progress;
+    for (const bucket of CATCHUP_BUCKETS) {
+      const diff = b.counts[bucket] - a.counts[bucket];
+      if (diff) return diff;
     }
     return a.label.localeCompare(b.label);
   });
@@ -1885,7 +1876,7 @@ export function groupCatchupCards(cards, groupBy) {
 export function boardSidebarLabel(counts, { readyKnown = true } = {}) {
   const details = [];
   if (counts.needs_you > 0) details.push(`${counts.needs_you} needs you`);
-  if (readyKnown && counts.ready_to_check > 0) details.push(`${counts.ready_to_check} check`);
+  if (readyKnown && counts.ready_to_check > 0) details.push(`${counts.ready_to_check} PR${counts.ready_to_check === 1 ? "" : "s"} to check`);
   if (details.length === 0 && counts.in_progress > 0) details.push(`${counts.in_progress} active`);
   return details.length > 0 ? `Board · ${details.join(" · ")}` : "Board";
 }
