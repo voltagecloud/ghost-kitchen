@@ -20,8 +20,8 @@ const fixture = await mkdtemp(path.join(os.tmpdir(), "buzz-inbox-test-"));
 const oldPath = process.env.PATH;
 const oldFixture = process.env.INBOX_FIXTURE;
 const feeds = [];
-const until = async (predicate) => {
-  for (let n = 0; n < 300; n++) { if (await predicate()) return; await delay(10); }
+const until = async (predicate, attempts = 300) => {
+  for (let n = 0; n < attempts; n++) { if (await predicate()) return; await delay(10); }
   throw new Error("fixture did not reach expected state");
 };
 try {
@@ -85,7 +85,7 @@ else {
   const threads = createThreads({ owner: hex(5), home: fixture });
   const metadata = [];
   const paseo = { agents: {
-    list: async () => ({ entries: [], pageInfo: {} }),
+    list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
     ref: (id) => ({ setMetadata: async (value) => { metadata.push({ id, value }); } }),
   } };
   assert.deepEqual(await threads.open({ channel, root: item.root_id }, paseo), { agentId: threadAgentId, imported: true });
@@ -309,7 +309,7 @@ else {
       if (launches <= 3) {
         // A competing launch already exited by the time we recheck.
         contention = contention === channel ? agentId : channel;
-        return { code: 1 };
+        return { code: 1, stderr: "all 10000 Buzz bridges are in use; retry when a bridge exits" };
       }
       return { code: 0, stdout: JSON.stringify({ agentId }) };
     }
@@ -325,17 +325,11 @@ else {
   assert.equal(waiting.current().error, null);
   assert.equal(launches, 0);
   for (const row of backlog) await line(row);
-  const beforeOverflow = probes;
   free = 1;
-  await until(() => probes >= beforeOverflow + 4);
+  await until(() => launches >= 1, 1200);
   assert.equal(waiting.current().error, null);
-  assert.equal(launches, 0);
-  free = 0;
-  const beforeCleanup = probes;
-  await until(() => probes > beforeCleanup);
-  await rm(records, { recursive: true });
-  free = 1;
-  await until(() => delivered.length === 3);
+  // Allow the three contention retries their individual history read deadlines.
+  await until(() => delivered.length === 3, 3500);
   await waiting.close();
   assert.deepEqual(delivered, ["71", "72", "73"]);
   assert.equal(launches, 4);

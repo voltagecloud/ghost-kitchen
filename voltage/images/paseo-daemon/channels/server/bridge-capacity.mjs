@@ -7,7 +7,6 @@ const configuredMaxBridges = Number.parseInt(process.env.BUZZ_MAX_BRIDGES ?? "",
 export const MAX_BRIDGES = Number.isInteger(configuredMaxBridges) && configuredMaxBridges > 0
   ? configuredMaxBridges
   : 10000;
-export const MAX_RECORDS = 2000;
 
 // Race only reads. The losing continuation has no journal or dispatch access.
 export async function boundedRead(read, timeoutMs = 10_000, stop) {
@@ -44,6 +43,10 @@ export async function bridgeCapacity(exec, signal) {
   return snapshot;
 }
 
+// The bridge's own refusal (buzz-cli `bridge_admission.rs`), echoed in the
+// failed import's response. A host-wide counter can move for another launch.
+const BRIDGE_REFUSED = /\ball \d+ Buzz bridges are in use\b/;
+
 // The writer lock dies with its process. A CLI timeout or process death
 // doesn't cancel daemon work, so commit reservations in a separate database
 // before dispatch. Never age them out based on elapsed time.
@@ -58,9 +61,15 @@ export async function withImportLock(paseoHome, work) {
     journal = new DatabaseSync(`${paseoHome}/buzz-import-pending.sqlite`);
     journal.exec("CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY)");
     const remove = journal.prepare("DELETE FROM pending WHERE id = ?");
+    const pending = new Set(journal.prepare("SELECT id FROM pending ORDER BY id").all().map(row => row.id));
     return await work({
+      version: digest([...pending].join("")),
+      pending: key => pending.size > 0 && pending.has(digest(key)),
+      // Reservations other than `key`'s own. Paseo serializes imports of one
+      // provider/session and refuses a second live one, so an uncertain import
+      // may be dispatched again in the slot it already holds.
+      others: key => pending.size - (pending.has(digest(key)) ? 1 : 0),
       reconcile(sessions) {
-        const pending = new Set(journal.prepare("SELECT id FROM pending").all().map(row => row.id));
         for (const session of sessions) {
           if (!pending.size) break;
           const id = digest(session);
@@ -71,6 +80,7 @@ export async function withImportLock(paseoHome, work) {
       async dispatch(provider, sessionId, launch, { json = false } = {}) {
         const id = digest(`${provider}\0${sessionId}`);
         const { changes } = journal.prepare("INSERT OR IGNORE INTO pending VALUES (?)").run(id);
+        pending.add(id);
         // A failed spawn must never cancel a previous uncertain attempt.
         const result = await launch();
         let confirmed = result.code === 0;
@@ -80,7 +90,13 @@ export async function withImportLock(paseoHome, work) {
             confirmed = typeof id === "string" && !!id;
           } catch { confirmed = false; }
         }
-        if (confirmed || (changes && result.notStarted)) remove.run(id);
+        // Only this request's refusal makes it retryable. Never infer one
+        // from a timeout, process death, lost response or other contention.
+        const rejected = changes && result.code === 1 && BRIDGE_REFUSED.test(`${result.stderr}\n${result.stdout}`);
+        if (confirmed || (changes && result.notStarted) || rejected) {
+          remove.run(id);
+          pending.delete(id);
+        }
         return result;
       },
     });

@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentRecords } from "./channels/server/agent-records.mjs";
 export { agentRecords };
-import { boundedRead, MAX_RECORDS, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./channels/server/bridge-capacity.mjs";
+import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./channels/server/bridge-capacity.mjs";
 import { isBuzzProvider, isThreadsProvider } from "./providers.mjs";
 
 export const LIMITS = Object.freeze({
@@ -278,7 +278,11 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
   // A session ID alone cannot distinguish our late commit from a concurrent
   // manual import. Retain the same label through this listing's retries.
   const restoreIds = new Map();
-  const scan = () => boundedRead(signal => agentRecords(agentsDir, list, signal, restoreIds),
+  const interested = new Set([...buzzIds, ...providers.map(provider => provider.id)]);
+  const scan = claims => boundedRead(signal => agentRecords(agentsDir, list, signal, restoreIds, {
+    providers: interested, pending: claims?.pending,
+    sessions: new Set(pending.map(item => `${item.provider.id}\0${item.sessionId}`)),
+  }),
     Math.min(limits.scanMs ?? 10_000, deadline - Date.now()));
   const before = await scan();
   await pool(providers, limits.concurrency, async (provider) => {
@@ -316,7 +320,7 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
     }
     return results;
   };
-  let budget = limits.maxImports;
+  let budget = limits.maxImports, free;
   try {
     await boundedRead(signal => pool(pending, limits.concurrency, async item => {
       signal.throwIfAborted();
@@ -328,14 +332,15 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
       const remaining = deadline - Date.now();
       const capacity = await boundedRead(signal => bridgeCapacity((command, args, timeout) =>
         exec(command, args, Math.min(timeout, remaining), undefined, undefined, signal)), remaining);
-      budget = Math.min(budget, capacity?.free ?? 0);
+      free = capacity.free;
+      budget = Math.min(budget, free);
     }
   } catch (error) {
     return deferPending(error);
   }
   const drain = async claims => {
     let records;
-    try { records = await scan(); }
+    try { records = await scan(claims); }
     catch (error) {
       if (error.name === "TimeoutError") return deferPending(error);
       throw error;
@@ -360,8 +365,10 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
           break;
         }
         // No awaits between this snapshot and launching the next parallel group.
-        if (i && budget > 0) {
-          try { records = await scan(); }
+        // An uncertain earlier attempt already holds its slot.
+        const held = ({ provider, sessionId }) => Boolean(claims?.pending(`${provider.id}\0${sessionId}`));
+        if (i && (budget > 0 || queue.slice(i, i + limits.concurrency).some(held))) {
+          try { records = await scan(claims); }
           catch (error) {
             if (error.name !== "TimeoutError") throw error;
             for (const { result } of queue.slice(i)) result.state = "deadline";
@@ -369,14 +376,16 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
           }
         }
         const reserved = claims?.reconcile(records.sessions) ?? 0;
-        budget = Math.min(budget, MAX_RECORDS - records.total - reserved);
-        await pool(queue.slice(i, i + limits.concurrency), limits.concurrency, async ({ provider, sessionId, target, result }) => {
+        if (claims) budget = Math.min(budget, free - reserved);
+        await pool(queue.slice(i, i + limits.concurrency), limits.concurrency, async item => {
+          const { provider, sessionId, target, result } = item;
+          const retry = held(item);
           if (restoreIds.has(provider.id) && records.providers.has(provider.id)) result.state = "not_fresh";
           else if (records.sessions.has(`${provider.id}\0${sessionId}`)) result.state = "known";
-          else if (budget <= 0) result.state = admission ? "capacity" : "over_limit";
+          else if (retry ? claims.others(`${provider.id}\0${sessionId}`) >= free : budget <= 0) result.state = admission ? "capacity" : "over_limit";
           else if (Date.now() >= deadline) result.state = "deadline";
           else {
-            budget--;
+            if (!retry) budget--;
             result.cwd = target;
             const restoreId = restoreIds.get(provider.id);
             const label = restoreId ? ["--label", `buzz.restore=${restoreId}`] : [];

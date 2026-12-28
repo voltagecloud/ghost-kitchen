@@ -1256,3 +1256,213 @@ console.log("test-threads: ok");
   assert.deepEqual(skipped, { agentId: null, imported: false, background: true });
   assert.equal(f2.imports.length, 0, "owner-authored Order Up worker thread must not auto-import into foreground");
 }
+
+function largeHome(count) {
+  const f = fixture();
+  f.agents = Array.from({ length: count }, (_, i) => ({
+    id: `native-${i}`, provider: "native", metadata: {}, archivedAt: i % 2 ? "old" : null,
+    persistence: { provider: "native", sessionId: String(i) },
+  }));
+  return f;
+}
+
+for (const size of [1999, 2000, 2001, 2085, 10001]) {
+  test(`Open at ${size} records prefers the last live binding and revalidates repeat opens`, async () => {
+    const f = largeHome(size);
+    f.events[root].pubkey = owner;
+    f.events[root].tags.push(["d", `buzz-acp:${alias}`]);
+    const live = { id: "live", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+      persistence: { provider: PROVIDER, sessionId: root } };
+    f.agents[size - 2] = { ...live, id: "old", archivedAt: "old", persistence: { provider: PROVIDER, sessionId: alias } };
+    f.agents[size - 1] = live;
+    const open = () => f.threads.open({ channel, root }, f.paseo);
+    assert.equal((await open()).agentId, live.id);
+    const list = f.paseo.agents.list;
+    f.paseo.agents.list = () => assert.fail("verified repeat needs no list");
+    assert.equal((await open()).agentId, live.id);
+    f.paseo.agents.list = list;
+    live.metadata[THREAD_KEY] = `buzz://message?channel=${other}&id=${hex(99)}`;
+    await assert.rejects(open(), /moved/);
+    assert.equal(f.imports.length, 0);
+  });
+}
+
+// Retries a paused search the way the Board's Retry does, within a fixed bound.
+async function retried(open, limit = 40) {
+  for (let call = 1; ; call++) {
+    try { return await open(); }
+    catch (error) {
+      if (call === limit || !/Retry to continue|Search incomplete/i.test(error.message)) throw error;
+    }
+  }
+}
+
+test("resumed missing and archived opens import only once after a complete search", async () => {
+  for (const archived of [true, false]) {
+    const f = largeHome(13001);
+    if (archived) f.agents[500] = { id: "archive", provider: PROVIDER, cwd: home, archivedAt: "old",
+      metadata: {}, persistence: { provider: PROVIDER, sessionId: root } };
+    const open = () => f.threads.open({ channel, root }, f.paseo);
+    await assert.rejects(open(), /Retry to continue/);
+    assert.equal(f.imports.length, 0);
+    await assert.rejects(open(), /Confirmed 12800 of 13001/);
+    const [a, b] = await Promise.all([open(), open()]);
+    assert.equal(a.agentId, archived ? "archive" : "agent-1");
+    assert.deepEqual(a, b);
+    assert.equal(f.imports.length, 1);
+    assert.equal(f.agents.filter(agent => agent.persistence.sessionId === root && !agent.archivedAt).length, 1);
+  }
+});
+
+test("a session added behind a paused search's cursor blocks the import", async () => {
+  const f = largeHome(13001);
+  f.events[root].pubkey = owner;
+  f.events[root].tags.push(["d", `buzz-acp:${alias}`]);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  // Both page boundaries of the processed prefix stay as they were.
+  f.agents[500] = { id: "interior", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+    persistence: { provider: PROVIDER, sessionId: alias } };
+  await assert.rejects(retried(open), /history changed/);
+  assert.equal(f.imports.length, 0);
+  assert.equal((await open()).agentId, "interior");
+  assert.equal(f.imports.length, 0);
+});
+
+test("routine activity and reordering do not invalidate a paused search", async () => {
+  const f = largeHome(13001);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  f.agents[0].updatedAt = "later";
+  f.agents[0].status = "running";
+  [f.agents[1], f.agents[2]] = [f.agents[2], f.agents[1]];
+  assert.equal((await retried(open)).agentId, "agent-1");
+  assert.equal(f.imports.length, 1);
+});
+
+test("a confirmation that times out examines the last page again", async () => {
+  const f = largeHome(13001);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  const list = f.paseo.agents.list;
+  f.paseo.agents.list = async query => {
+    if (!query.page.cursor) throw Object.assign(new Error("slow list"), { name: "TimeoutError" });
+    return list(query);
+  };
+  await assert.rejects(open(), /could not confirm them in time/);
+  assert.equal(f.imports.length, 0);
+  f.paseo.agents.list = list;
+  f.agents[13000] = { id: "late", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+    persistence: { provider: PROVIDER, sessionId: root } };
+  assert.equal((await open()).agentId, "late");
+  assert.equal(f.imports.length, 0);
+});
+
+test("invalidated continuation, changed generation and truncated totals cannot authorize import", async () => {
+  const f = largeHome(13001);
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  f.agents[0].id = "replaced";
+  await assert.rejects(retried(open), /history changed/);
+  const list = f.paseo.agents.list;
+  f.paseo.agents.list = async query => ({ ...await list(query), sync: { generation: query.page.cursor ?? "first" } });
+  await assert.rejects(open(), /history changed/);
+  f.paseo.agents.list = async () => ({ entries: [], pageInfo: { hasMore: false, totalCount: 1 } });
+  await assert.rejects(open(), /history changed/);
+  assert.equal(f.imports.length, 0);
+});
+
+for (const archived of [true, false]) test(`a running agent cannot block a multi-page Open (archived=${archived})`, async () => {
+  const f = largeHome(2085);
+  if (archived) f.agents[500] = { id: "archive", provider: PROVIDER, cwd: home, archivedAt: "old",
+    metadata: {}, persistence: { provider: PROVIDER, sessionId: root } };
+  const list = f.paseo.agents.list;
+  let calls = 0;
+  f.paseo.agents.list = query => {
+    Object.assign(f.agents[0], { updatedAt: String(++calls), status: "running", lastUserMessageAt: String(calls),
+      activeTurn: { turnId: String(calls) } });
+    return list(query);
+  };
+  assert.equal((await f.threads.open({ channel, root }, f.paseo)).agentId, archived ? "archive" : "agent-1");
+  assert.equal(f.imports.length, 1);
+});
+
+test("a search paused inside a page skips no session when activity reorders it", async t => {
+  const f = largeHome(3);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  f.agents[2] = { id: "live", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+    persistence: { provider: PROVIDER, sessionId: root } };
+  const list = f.paseo.agents.list;
+  let stall = true;
+  f.paseo.agents.list = async query => {
+    const page = await list(query);
+    // The deadline passes while the second row is examined.
+    const second = page.entries[1].agent, persistence = second.persistence;
+    if (stall) Object.defineProperty(second, "persistence", { enumerable: true, get: () => {
+      if (stall) clock += 9_500;
+      stall = false;
+      return persistence;
+    } });
+    return page;
+  };
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  // The unexamined match moves ahead of the rows already examined.
+  f.agents.unshift(f.agents.pop());
+  assert.equal((await open()).agentId, "live");
+  assert.equal(f.imports.length, 0);
+});
+
+// The head reread keeps the same first row while the listing grows behind it.
+for (const [name, change] of [
+  ["snapshot and total", page => ({ ...page.pageInfo, snapshotId: "second", totalCount: 3 })],
+  ["total", page => ({ ...page.pageInfo, totalCount: 3 })],
+  ["snapshot", page => ({ ...page.pageInfo, snapshotId: "second" })],
+  ["pagination", page => ({ ...page.pageInfo, hasMore: false, nextCursor: null })],
+]) test(`a confirmation read with a changed ${name} imports nothing`, async () => {
+  const f = fixture();
+  const rows = [0, 1].map(n => ({ entry: { agent: { id: `other-${n}`, provider: PROVIDER, metadata: {},
+    persistence: { provider: PROVIDER, sessionId: `other-${n}` } } } }));
+  let heads = 0;
+  f.paseo.agents.list = async ({ page: { cursor } }) => {
+    const page = { entries: [rows[cursor ? 1 : 0].entry],
+      pageInfo: { hasMore: !cursor, nextCursor: cursor ? null : "1", snapshotId: "first", totalCount: 2 } };
+    return !cursor && ++heads > 1 ? { ...page, pageInfo: change(page) } : page;
+  };
+  await assert.rejects(f.threads.open({ channel, root }, f.paseo), /history changed/);
+  assert.equal(heads, 2);
+  assert.equal(f.imports.length, 0);
+});
+
+test("a resumed confirmation rejects a snapshot that changes on a later read", async () => {
+  const f = largeHome(13001);
+  const list = f.paseo.agents.list;
+  let snapshot = "first";
+  f.paseo.agents.list = async query => {
+    const page = await list(query);
+    return { ...page, pageInfo: { ...page.pageInfo, snapshotId: snapshot } };
+  };
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  await assert.rejects(open(), /Confirmed/);
+  snapshot = "second";
+  await assert.rejects(open(), /history changed/);
+  assert.equal(f.imports.length, 0);
+});
+
+for (const archived of [false, true]) test(`slow pages finish across deadlines and import once (archived=${archived})`, async t => {
+  const f = largeHome(13001);
+  if (archived) f.agents[500] = { id: "archive", provider: PROVIDER, cwd: home, archivedAt: "old",
+    metadata: {}, persistence: { provider: PROVIDER, sessionId: root } };
+  let clock = Date.now(), reads = 0, calls = 0;
+  t.mock.method(Date, "now", () => clock);
+  const list = f.paseo.agents.list;
+  // About ten pages fit a deadline; one walk needs 66.
+  f.paseo.agents.list = async query => { reads++; clock += 1_000; return list(query); };
+  const opened = await retried(() => { calls++; return f.threads.open({ channel, root }, f.paseo); });
+  assert.equal(opened.agentId, archived ? "archive" : "agent-1");
+  assert.equal(f.imports.length, 1);
+  assert.ok(calls > 10 && calls < 25, `${calls} calls`);
+  assert.ok(reads < 180, `${reads} page reads`);
+});

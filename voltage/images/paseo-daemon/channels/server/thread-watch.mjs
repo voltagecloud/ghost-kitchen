@@ -7,6 +7,7 @@
 // `buzz paseo workspace list`: owned workspaces plus the `shared` channels
 // when the CLI reports them) decides which channels are watched, so the
 // watcher reads no channel that is not in that list.
+import { pageSearch } from "./agent-pages.mjs";
 import { dirname } from "node:path";
 import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./bridge-capacity.mjs";
 import { bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
@@ -22,7 +23,6 @@ export const FIRST_LIMIT = 25;
 /** The watcher imports nothing while the daemon has this many live Buzz bridges. */
 export const MAX_LIVE = MAX_BRIDGES;
 const AGENT_PAGE = 100;
-const AGENT_PAGES = 20;
 /** New roots imported per channel and tick; more stay waiting. */
 export const NEW_LIMIT = 25;
 /** Each read starts this long before the last one, for late or skewed events. */
@@ -128,10 +128,9 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
   const save = () => (saving = saving.then(write, write));
 
   // Count a session immediately, but only retire work for a verified route.
-  const reserve = change => {
+  const reserve = () => {
     if (!budget) return;
     budget.live++;
-    if (change === "created") budget.total++;
   };
   const unlisten = threads.onOpen(async ({ channel, root, at }) => {
     const entry = (await ensure()).channels[channel];
@@ -144,9 +143,10 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
   const listChannels = async () => [...new Set((await threads.bound()).map((ws) => ws.channel.toLowerCase()))];
 
   /** Share restore’s cap across thread and worker bridges. Native chats use neither. */
-  const countSessions = (alias, target, previous) => boundedRead(async signal => {
-    let candidate;
+  const pages = pageSearch();
+  const countSessions = (alias, target, previous, claims, root) => boundedRead(async signal => {
     const capacity = admission ? await bridgeCapacity(exec, signal) : null;
+    if (capacity && !target) return { live: capacity.limit - capacity.free, free: capacity.free, contention: capacity.contention };
     // Snapshot a moved alias before the final listing so any sessions
     // created during a slow timeline read are included in the census.
     let verified;
@@ -154,27 +154,27 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       const live = await liveBinding(paseo, previous.id, readBudget(signal));
       if (live.current.provider === PROVIDER && live.recorded && live.recorded !== target) verified = live.current;
     }
-    const sessions = new Set();
-    const cursors = new Set();
-    let cursor, live = 0, total = 0;
-    // Match findAgent's duplicate scan, including archives and this pass's imports.
-    for (let page = 0; page < AGENT_PAGES; page++) {
+    const key = JSON.stringify([target, alias, claims?.version]);
+    const read = async run => {
       signal.throwIfAborted();
-      const listed = await paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } });
-      if (!Array.isArray(listed.entries) || listed.entries.length > AGENT_PAGE ||
-          typeof listed.pageInfo?.hasMore !== "boolean" || (listed.pageInfo.hasMore && !listed.entries.length)) {
-        throw new Error("incomplete Paseo agent page");
-      }
-      for (const { agent } of listed.entries) {
-        total++;
+      const result = await boundedRead(run, scanMs, signal);
+      signal.throwIfAborted();
+      return result;
+    };
+    for await (const { entries, state, last, confirm } of pages(paseo, key, read, AGENT_PAGE, { live: 0, sessions: new Set() })) {
+      let { candidate, live, sessions } = state;
+      for (const { agent } of entries) {
+        signal.throwIfAborted();
         const managedBackground = Boolean(agent.background || agent.labels?.["order-up.run"] || agent.labels?.["kitchen.run"]);
         if (admission) {
           const provider = agent.persistence?.provider ?? agent.provider;
           if (typeof provider !== "string" || !provider) throw new Error("missing Paseo agent provider");
           for (const id of [sessionIdOf(agent.persistence), agent.persistence?.nativeHandle]) {
             if (id) {
-              sessions.add(`${provider}\0${id}`);
-              if (managedBackground) sessions.add(`${PROVIDER}\0${id}`);
+              const handle = `${provider}\0${id}`;
+              if ((provider === PROVIDER && (id === root || id === alias)) || claims.pending(handle)) sessions.add(handle);
+              const rooted = `${PROVIDER}\0${id}`;
+              if (managedBackground && (id === root || id === alias || claims.pending(rooted))) sessions.add(rooted);
             }
             if (!managedBackground && provider === PROVIDER && id === alias && HEX64.test(alias)) {
               if (candidate && candidate !== agent) throw new Error("ambiguous thread alias");
@@ -187,8 +187,9 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         // The plugin can register buzz-threads without an ACP config entry.
         if (!provider || provider === PROVIDER || provider.startsWith(`${PROVIDER}/`) || await bridgeProvider({ provider }, providers)) live++;
       }
-      if (listed.pageInfo.hasMore === false || total >= AGENT_PAGE * AGENT_PAGES) {
-        if (!admission) return { live, total };
+      if (last) {
+        await confirm();
+        if (!admission) return { live };
         // Keep the original handle in the claim census. Only waive its
         // collision when the verified session still owns the alias.
         const archived = candidate?.archivedAt && storedThread(candidate);
@@ -198,13 +199,10 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
           candidate.lastUserMessageAt === verified.lastUserMessageAt &&
           candidate.activeTurn?.turnId === verified.activeTurn?.turnId &&
           storedThread(candidate) === storedThread(verified);
-        return { live: capacity.limit - capacity.free, total, contention: capacity.contention, sessions, moved };
+        return { live: capacity.limit - capacity.free, free: capacity.free, contention: capacity.contention, sessions, moved };
       }
-      cursor = listed.pageInfo.nextCursor;
-      if (!cursor || cursors.has(cursor)) throw new Error("the Paseo agent list did not advance");
-      cursors.add(cursor);
+      Object.assign(state, { candidate, live });
     }
-    throw new Error("agent scan exceeds 2000 records");
   }, scanMs, stop.signal);
 
   /** Import one root: it is handled once its session exists, or its retry is scheduled. */
@@ -213,7 +211,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       // Resolve workspaces, relay events and duplicate sessions before taking
       // the writer lock. Only the final recount and dispatch need exclusion.
       const admit = (dispatch, sessions, alias) => withImportLock(dirname(stateFile), async claims => {
-        const current = await countSessions(sessions[1], `buzz://message?channel=${channel}&id=${root}`, alias).catch(error => {
+        const current = await countSessions(sessions[1], `buzz://message?channel=${channel}&id=${root}`, alias, claims, root).catch(error => {
           budget = null;
           log("thread watch paused: final agent recount failed; retrying next tick");
           throw error;
@@ -221,19 +219,27 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         stop.signal.throwIfAborted();
         const collisions = current.moved ? [root] : sessions;
         if (entry.work[root] !== item || collisions.some(id => current.sessions.has(`${PROVIDER}\0${id}`))) {
-          budget = null;
-          throw new Error("thread changed during recount");
+          throw Object.assign(new Error("thread changed during recount"), { name: "Deferred" });
         }
-        current.total += claims.reconcile(current.sessions);
-        if (current.total >= AGENT_PAGE * AGENT_PAGES || current.live >= maxLive) {
-          budget = null;
+        claims.reconcile(current.sessions);
+        const full = current.free === 0 || current.live >= maxLive;
+        // Reservations can fill the free slots while an earlier uncertain
+        // import may still be retried in its own. Skip only this root then.
+        if (full || claims.others(`${PROVIDER}\0${root}`) >= current.free) {
+          if (full) budget = null;
           if (now() >= nextWarning) {
-            log("thread watch paused: check bridge slots and pending imports against the 2000-session limit; retrying next tick");
+            log("thread watch paused: check bridge slots and pending imports; retrying next tick");
             nextWarning = now() + 15 * 60_000;
           }
-          throw new Error("automatic import capacity exhausted");
+          throw Object.assign(new Error("automatic import capacity exhausted"), { name: "Deferred" });
         }
-        return claims.dispatch(PROVIDER, root, dispatch, { json: true });
+        // An uncertain import of this thread's other handle must settle first.
+        if (sessions.some(id => id !== root && claims.pending(`${PROVIDER}\0${id}`))) {
+          throw new Error("an earlier import of this thread is unconfirmed");
+        }
+        return claims.dispatch(PROVIDER, root, dispatch, {
+          json: true,
+        });
       });
       const result = await threads.importNew({ channel, root }, paseo, admission ? admit : undefined);
       entry.handled[root] = item.at;
@@ -242,6 +248,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       // Record each import at once, so a crash cannot import it twice.
       if (result.imported) await save();
     } catch (error) {
+      if (error?.name === "SearchPaused" || error?.name === "Deferred") return;
       if (closed || entry.work[root] !== item || !budget || error?.errcode === 5) return;
       // A concurrent reopen may have won the last slot. Even if it has
       // already exited, the denial must not spend this root's failure budget.
@@ -334,11 +341,11 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       if (closed) return;
       if (item.retry && item.retry.next > now()) continue;
       if (unsaved || attempts >= NEW_LIMIT || !budget) break;
-      if (budget.live >= maxLive || budget.total >= AGENT_PAGES * AGENT_PAGE) {
+      if (budget.live >= maxLive || budget.free === 0) {
         if (now() >= nextWarning) {
           const limits = [];
           if (budget.live >= maxLive) limits.push(`Buzz bridge budget (${budget.live}/${maxLive})`);
-          if (budget.total >= AGENT_PAGES * AGENT_PAGE) limits.push(`session scan limit (${budget.total}/${AGENT_PAGES * AGENT_PAGE})`);
+          if (budget.free === 0) limits.push("no free bridge slots");
           log(`thread watch paused: reached ${limits.join(" and ")}; queued threads retry automatically`);
           nextWarning = now() + 15 * 60_000;
         }
