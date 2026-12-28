@@ -236,7 +236,8 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     for (;;) {
       let listed, entries;
       if (stored) {
-        const found = await read(() => records(sessions, thread));
+        const found = await read(() => records(sessions, thread))
+          .catch((error) => { throw Object.assign(error, { recordLookup: true }); });
         // Unarchived now but absent above: it changed while we looked.
         if (found.some((agent) => !agent.archivedAt && !seen.has(agent.id) && agent.persistence?.provider === PROVIDER)) {
           throw new Error("Paseo did not list this thread's unarchived session. Retry to open it.");

@@ -8,7 +8,7 @@
 // when the CLI reports them) decides which channels are watched, so the
 // watcher reads no channel that is not in that list.
 import { dirname, join } from "node:path";
-import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./bridge-capacity.mjs";
+import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, reservationId, withImportLock } from "./bridge-capacity.mjs";
 import { bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
 import { storedThread } from "../shared/handoffs.mjs";
 import { PROVIDER, sessionIdOf } from "../shared/threads.mjs";
@@ -91,6 +91,10 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
   const stop = new AbortController();
   let nextWarning = 0;
   let budget = null;
+  let nextRecordWarning = 0;
+  // Set for the rest of a pass once reservations fill every free slot: only a
+  // root that holds one of them can still import.
+  let reserved = null;
   let paseo = null, state = null, timer = null, running = null, closed = false, loading = null, saving = Promise.resolve();
   // Set when the state could not be saved: imports stop until a save works,
   // so a crash cannot forget an import and revive a session later.
@@ -203,7 +207,13 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
     }
   }, scanMs, stop.signal);
 
-  /** Import one root: it is handled once its session exists, or its retry is scheduled. */
+  /** An unanswered record lookup, as opposed to a failed import. */
+  const lookupFailed = (error) => { throw Object.assign(error, { recordLookup: true }); };
+
+  /**
+   * Import one root: it is handled once its session exists, or its retry is
+   * scheduled. Returns true when pending reservations kept it from being tried.
+   */
   const importRoot = async (channel, entry, root, item) => {
     try {
       // Resolve workspaces, relay events and duplicate sessions before taking
@@ -221,25 +231,33 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
           throw new Error("thread changed during recount");
         }
         // An archived record of this root appeared: an import would revive it.
-        const appeared = await boundedRead(() => threads.records([root], `buzz://message?channel=${channel}&id=${root}`), scanMs, stop.signal);
+        const appeared = await boundedRead(() => threads.records([root], `buzz://message?channel=${channel}&id=${root}`), scanMs, stop.signal).catch(lookupFailed);
         if (appeared.some(agent => agent.archivedAt && sessionIdOf(agent.persistence) === root && agent.persistence.provider === PROVIDER)) {
           budget = null;
           throw new Error("thread changed during recount");
         }
-        const full = () => claims.others(`${PROVIDER}\0${root}`) >= current.free;
-        claims.reconcile(current.sessions);
-        // A committed import may since have been archived; its record shows it.
-        if (full() && current.free) {
-          const stored = await boundedRead(signal => agentRecords(join(dirname(stateFile), "agents"), undefined, signal), scanMs, stop.signal);
-          claims.reconcile(stored.sessions);
-        }
-        if (full() || current.live >= maxLive) {
-          budget = null;
+        const exhausted = () => {
           if (now() >= nextWarning) {
             log("thread watch paused: check bridge slots and pending imports; retrying next tick");
             nextWarning = now() + 15 * 60_000;
           }
-          throw new Error("automatic import capacity exhausted");
+          return new Error("automatic import capacity exhausted");
+        };
+        const full = () => claims.others(`${PROVIDER}\0${root}`) >= current.free;
+        claims.reconcile(current.sessions);
+        // A committed import may since have been archived; its record shows it.
+        if (full() && current.free) {
+          const stored = await boundedRead(signal => agentRecords(join(dirname(stateFile), "agents"), undefined, signal), scanMs, stop.signal).catch(lookupFailed);
+          claims.reconcile(stored.sessions);
+        }
+        if (!current.free || current.live >= maxLive) {
+          budget = null;
+          throw exhausted();
+        }
+        // Slots are free but reserved: the roots holding them must still run.
+        if (full()) {
+          reserved = claims.pending();
+          throw Object.assign(exhausted(), { reserved: true });
         }
         return claims.dispatch(PROVIDER, root, dispatch, { json: true });
       });
@@ -251,6 +269,19 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       if (result.imported) await save();
     } catch (error) {
       if (closed || entry.work[root] !== item || !budget || error?.errcode === 5) return;
+      if (error?.reserved) return true;
+      // A failed record lookup says nothing about this import: it spends no
+      // attempt. One record naming only this thread delays only this thread;
+      // otherwise no root can be checked, so the tick pauses.
+      if (error?.recordLookup) {
+        if (error.thisThread) item.retry = { attempts: item.retry?.attempts ?? 0, next: now() + RETRY_MS[0] };
+        else budget = null;
+        if (error.thisThread || now() >= nextRecordWarning) {
+          log(`thread watch could not check thread ${root.slice(0, 8)} of ${channel}: ${error.message}`);
+          if (!error.thisThread) nextRecordWarning = now() + 15 * 60_000;
+        }
+        return;
+      }
       // A concurrent reopen may have won the last slot. Even if it has
       // already exited, the denial must not spend this root's failure budget.
       if (admission) {
@@ -349,7 +380,9 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         }
         break;
       }
-      else { attempts++; await importRoot(channel, entry, root, item); }
+      if (reserved && !reserved.has(reservationId(`${PROVIDER}\0${root}`))) continue;
+      // A root blocked by reservations does not use up the pass's limit.
+      if (!(await importRoot(channel, entry, root, item))) attempts++;
     }
     // The next read starts at `cursor - OVERLAP_SECS`: an older root cannot be new again.
     entry.cursor = Math.max(entry.cursor, nowSecs);
@@ -375,6 +408,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
     const retired = Object.entries(state.channels).filter(([, entry]) => entry.retiredAt !== undefined)
       .sort(([, a], [, b]) => a.retiredAt - b.retiredAt);
     while (Object.keys(state.channels).length > MAX_CHANNELS && retired.length) delete state.channels[retired.shift()[0]];
+    reserved = null;
     try { budget = await countSessions(); }
     catch {
       if (now() >= nextWarning) {

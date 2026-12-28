@@ -46,7 +46,7 @@ export async function bridgeCapacity(exec, signal) {
 // The writer lock dies with its process. A CLI timeout or process death
 // doesn't cancel daemon work, so commit reservations in a separate database
 // before dispatch. Never age them out based on elapsed time.
-const digest = (key) => createHash("sha256").update(key).digest("hex");
+export const reservationId = (key) => createHash("sha256").update(key).digest("hex");
 
 // The daemon answered that its import failed, so it cannot commit later. A lost
 // connection or a timeout says nothing about that, and keeps the reservation.
@@ -70,18 +70,20 @@ export async function withImportLock(paseoHome, work) {
     const others = journal.prepare("SELECT count(*) AS n FROM pending WHERE id != ?");
     return await work({
       /** Slots held by attempts for other sessions; a retry reuses its own. */
-      others: (key) => others.get(digest(key)).n,
+      others: (key) => others.get(reservationId(key)).n,
+      /** The `reservationId` of every unresolved attempt. */
+      pending: () => new Set(journal.prepare("SELECT id FROM pending").all().map(row => row.id)),
       reconcile(sessions) {
         const pending = new Set(journal.prepare("SELECT id FROM pending").all().map(row => row.id));
         for (const session of sessions) {
           if (!pending.size) break;
-          const id = digest(session);
+          const id = reservationId(session);
           if (pending.delete(id)) remove.run(id);
         }
         return pending.size;
       },
       async dispatch(provider, sessionId, launch, { json = false } = {}) {
-        const id = digest(`${provider}\0${sessionId}`);
+        const id = reservationId(`${provider}\0${sessionId}`);
         const { changes } = journal.prepare("INSERT OR IGNORE INTO pending VALUES (?)").run(id);
         // A failed spawn must never cancel a previous uncertain attempt.
         const result = await launch();

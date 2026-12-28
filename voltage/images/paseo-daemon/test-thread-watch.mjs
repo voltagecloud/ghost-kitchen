@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createThreads } from "./channels/server/threads.mjs";
-import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE as DEFAULT_MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
+import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE as DEFAULT_MAX_LIVE, RETRY_MS, createThreadWatch } from "./channels/server/thread-watch.mjs";
 import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
 import { PROVIDER } from "./channels/shared/threads.mjs";
 import { fakeRecords } from "./test-fixtures/session-records.mjs";
@@ -1483,4 +1483,65 @@ test("many missing roots across two channels all import despite a large history"
   await watch.close();
   assert.equal(new Set(f.imports.map((entry) => entry.sessionId)).size, 50);
   assert.equal(f.imports.length, 50);
+});
+
+test("a reservation held by an older root does not stall the watcher", async () => {
+  const f = await fixture({
+    listing: () => ({
+      workspaces: [{ slug: "pay", directory: "pay", channel: owned }],
+      shared: [{ channel: shared, name: "Team", directory: `@${shared}`, can_post: false }],
+    }),
+  });
+  const late = f.root(owned, NOW - 3);
+  let commit;
+  const attempts = [];
+  f.threads = createThreads({ records: fakeRecords(() => f.agents), owner, home, exec: async (command, args) => {
+    if (command !== "paseo") return f.exec(command, args);
+    attempts.push(args.at(-1));
+    if (commit) return f.exec(command, args);
+    commit = () => f.exec(command, args);
+    return { code: -1, stdout: "", stderr: "timeout" };
+  } });
+  const watch = managed(f, { free: 1 });
+  await watch.tick();
+  const newer = [f.root(owned, NOW - 2), f.root(owned, NOW - 1)];
+  const other = f.root(shared, NOW - 1);
+  // The owner is due again: it is tried although newer roots are blocked first.
+  f.clock += RETRY_MS[0];
+  await watch.tick();
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(f.imports.length, 1);
+  // One import per tick: each one takes the only free slot until the next count.
+  await settle(watch);
+  await settle(watch);
+  await watch.close();
+  assert.deepEqual(new Set(f.imports.map(i => i.sessionId)), new Set([late, ...newer, other]));
+  assert.equal(f.imports.length, 4);
+  assert.ok(!f.logs.some((line) => line.includes("gave up")));
+});
+
+for (const thisThread of [false, true]) test(`a failed record lookup spends no retry attempt (${thisThread ? "one thread" : "every thread"})`, async () => {
+  const f = await fixture();
+  const bad = f.root(owned, NOW - 1), good = f.root(owned, NOW - 2);
+  let broken = true;
+  const records = fakeRecords(() => f.agents);
+  f.threads = createThreads({ owner, home, exec: f.exec, records: async (sessions, thread) => {
+    if (broken && (!thisThread || sessions[0] === bad)) {
+      throw Object.assign(new Error("could not read Paseo agent record x.json; retry to open this thread"), thisThread && { thisThread });
+    }
+    return records(sessions, thread);
+  } });
+  const watch = f.watch();
+  for (let i = 0; i <= RETRY_MS.length + 1; i++) {
+    await watch.tick();
+    f.clock += RETRY_MS.at(-1);
+  }
+  assert.deepEqual(f.imports.map(i => i.sessionId), thisThread ? [good] : []);
+  assert.ok(f.logs.some((line) => line.includes("x.json")));
+  assert.ok(!f.logs.some((line) => line.includes("gave up")));
+  broken = false;
+  await watch.tick();
+  await watch.close();
+  assert.deepEqual(new Set(f.imports.map(i => i.sessionId)), new Set([good, bad]));
 });

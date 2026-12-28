@@ -119,7 +119,7 @@ export function createSessionRecords(agentsDir, { list = readdir, signal } = {})
     const found = [];
     for (const { agent, source, file } of await fresh()) {
       if (!agent) {
-        if (sessions.some((id) => source.includes(id))) throw unreadable(file);
+        if (sessions.some((id) => source.includes(id))) throw Object.assign(unreadable(file), { thisThread: true });
         continue;
       }
       const handles = [sessionIdOf(agent.persistence), agent.persistence?.nativeHandle];
