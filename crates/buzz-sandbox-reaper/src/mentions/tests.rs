@@ -10,6 +10,7 @@ mod revoked;
 mod shared_denial;
 mod shared_live;
 mod workflow;
+mod workflow_webhook;
 
 use std::sync::Arc;
 use std::time::Duration;

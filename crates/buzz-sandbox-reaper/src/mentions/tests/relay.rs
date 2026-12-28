@@ -196,7 +196,7 @@ async fn connection(
                         if matches!(id.as_str(), "mention-gateways" | "mention-gateway-profiles" | "mention-gateway-channel" | "mention-channel" | "mention-listing") {
                             assert_eq!(filter["consistency"], json!("strong"));
                         }
-                        let allowed = |event: &Event| matches!(event.kind.as_u16(), 0 | 24210 | 30177 | 30181) || event.tags.iter().any(|tag| tag.as_slice() == ["h", CHANNEL] || tag.as_slice() == ["d", CHANNEL]);
+                        let allowed = |event: &Event| matches!(event.kind.as_u16(), 0 | 13534 | 24210 | 30177 | 30181) || event.tags.iter().any(|tag| tag.as_slice() == ["h", CHANNEL] || tag.as_slice() == ["d", CHANNEL]);
                         let mut history: Vec<_> = stored.lock().unwrap().iter().filter(|e| matches(&filter,e) && allowed(e)).cloned().collect();
                         history.sort_by_key(|e| std::cmp::Reverse((e.created_at, e.id)));
                         history.truncate(filter["limit"].as_u64().unwrap_or(1000) as usize);
