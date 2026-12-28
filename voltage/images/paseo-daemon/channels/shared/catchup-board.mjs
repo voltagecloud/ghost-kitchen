@@ -963,7 +963,14 @@ function pickNewestReceipt(thread, agentInfo, mention, linked) {
   }
 
   if (candidates.length === 0) return { receipt: null, receiptSource: null, winningAgentEntry: null };
-  candidates.sort((a, b) => b.atMs - a.atMs || b.rank - a.rank);
+  candidates.sort((a, b) => {
+    const order = b.atMs - a.atMs || b.rank - a.rank;
+    if (order || !a.agentEntry || !b.agentEntry) return order;
+    // Match rosterFacts so opening the receipt acknowledges the displayed revision.
+    const left = a.agentEntry.agent.summaryId ?? "";
+    const right = b.agentEntry.agent.summaryId ?? "";
+    return left === right ? 0 : left > right ? -1 : 1;
+  });
   return {
     receipt: candidates[0].text,
     receiptSource: candidates[0].source,

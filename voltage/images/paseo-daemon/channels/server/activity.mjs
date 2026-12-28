@@ -249,6 +249,12 @@ export function summarize(events, nameOf, trusted = new Set()) {
   return { threads: list, people: [...people].slice(0, MAX_PEOPLE).map(nameOf) };
 }
 
+// The retained message cap may split the oldest second even on an exhausted page.
+function messageCoverage(messages, completeFrom) {
+  return messages.length < MESSAGE_LIMIT ? completeFrom
+    : Math.max(completeFrom, Math.min(...messages.map(event => Number(event.created_at))) + 1);
+}
+
 /**
  * Split one channel read, newest messages first, into `threads`, the
  * summary of the messages in the window exactly as a read of the window
@@ -271,9 +277,7 @@ export function splitWindow(events, since, nameOf, trusted, viewer, completeFrom
         mentioned.add(threadRoot(event));
       }
     }
-    // The retained message cap may split the oldest second even on an exhausted page.
-    const covered = messages.length < MESSAGE_LIMIT ? completeFrom
-      : Math.max(completeFrom, Math.min(...messages.map(event => Number(event.created_at))) + 1);
+    const covered = messageCoverage(messages, completeFrom);
     for (const thread of [...recent.threads, ...older]) {
       if (mentioned.has(thread.root)) thread.viewerMentioned = true;
       else if (thread.startedAt != null && thread.startedAt >= covered) thread.viewerMentioned = false;
@@ -489,6 +493,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
    * many agents are not checked yet: they show once the CLI answers.
    */
   const addAgents = async (channel, events, threads, completeFrom) => {
+    const covered = messageCoverage(events.filter(event => !isTagged(event)), completeFrom);
     const evidence = agentEvidence(events, channel, threadRoot);
     const wanted = threads.flatMap((thread) => [...(evidence.get(thread.root)?.values() ?? [])].map(evidenceEvent)).filter(Boolean);
     await check(channel, wanted);
@@ -519,7 +524,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
       const rows = threadAgents(agents, { checked: answerOf, isPublic, now: nowSecs });
       const shown = (row) => ({ ...row, name: nameOf(row.pubkey), owner: row.owner === null ? null : person(row.owner) });
       const facts = rosterFacts(rows, {
-        viewer, complete: unchecked === 0 && thread.startedAt != null && thread.startedAt >= completeFrom,
+        viewer, complete: unchecked === 0 && thread.startedAt != null && thread.startedAt >= covered,
       });
       thread.agentFacts = {
         ...facts,

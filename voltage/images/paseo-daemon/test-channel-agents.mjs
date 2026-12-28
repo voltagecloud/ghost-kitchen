@@ -554,7 +554,7 @@ const crowd = Array.from({ length: 16 }, (_, n) => hex(100 + n));
 const last = hex(200);
 
 /** One thread through the real projection; `agents` are `{ pubkey, owner, state, text, at }`. */
-async function boardOver(agents, { starter = sam, shared = () => true, unchecked = [] } = {}) {
+async function boardOver(agents, { starter = sam, addReplies, shared = () => true, unchecked = [] } = {}) {
   const root = message(starter, nowSecs - 3600, "Release checklist");
   const events = [root], speakers = new Map();
   const post = ({ pubkey, owner: by, state = "stopped", text = `Summary ${pubkey.slice(-3)}`, at = nowSecs - 600 }) => {
@@ -564,6 +564,7 @@ async function boardOver(agents, { starter = sam, shared = () => true, unchecked
     return event;
   };
   for (const agent of agents) post(agent);
+  addReplies?.(root, events, speakers);
   const fake = relay(events, { speakers,
     activity: (list) => ({ channel, owners: list.map((key) => ({ owner: key, public: shared(key) })) }) });
   // The Board acts only where the viewer's role can post.
@@ -614,6 +615,34 @@ test("Board: a working agent past the preview holds New result, then supplies it
   // Opening it is recorded at the clipped summary's time, so it does not come back.
   await run.store.check({ channel, root: thread.root, checkedAtMs: card.newResult.activityMs, watermarkId: card.newResult.watermarkId });
   assert.equal((await run.read()).card.newResult, null);
+});
+
+test("Board: a retained root can lose an attested reply in the same second", async () => {
+  const { thread, card } = await boardOver(stoppedCrowd(), {
+    starter: owner,
+    addReplies(root, events, speakers) {
+      const reply = message(last, root.created_at, "Starting", root.id, [auth]);
+      speakers.set(reply.id, { agent: true, owner });
+      events.push(reply);
+      for (let n = 1; n <= 199; n++) events.push(message(sam, root.created_at + n, "Update", root.id));
+    },
+  });
+  assert.equal(thread.agents.length, 16);
+  assert.equal(card.newResult, null);
+  assert.equal(thread.agentFacts.complete, false);
+  assert.equal(card.teamActivity, false);
+});
+
+test("Board: same-second receipt, actor and watermark follow the greatest summary ID", async () => {
+  const { thread, card } = await boardOver([...stoppedCrowd(), { pubkey: last, owner, text: "Final report" }], { starter: owner });
+  assert.ok(!thread.agents.some((agent) => agent.pubkey === last));
+  assert.equal(thread.agentFacts.latest.pubkey, last);
+  assert.equal(card.receipt, "Final report");
+  assert.equal(card.actor.pubkey, last);
+  assert.deepEqual(card.newResult, {
+    activityMs: (nowSecs - 600) * 1000,
+    watermarkId: `result:summary:${thread.agentFacts.latest.summaryId}`,
+  });
 });
 
 test("Board: exactly 16 agents still report a New result", async () => {
