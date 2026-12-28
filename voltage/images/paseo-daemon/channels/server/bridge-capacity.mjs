@@ -7,7 +7,10 @@ const configuredMaxBridges = Number.parseInt(process.env.BUZZ_MAX_BRIDGES ?? "",
 export const MAX_BRIDGES = Number.isInteger(configuredMaxBridges) && configuredMaxBridges > 0
   ? configuredMaxBridges
   : 10000;
-export const MAX_RECORDS = 2000;
+export const MAX_RECORDS = 10_000;
+// Paseo 0.22.4 caps fetch_agents_request at 200 records per page.
+export const AGENT_PAGE = 200;
+export const AGENT_PAGES = MAX_RECORDS / AGENT_PAGE;
 
 // Race only reads. The losing continuation has no journal or dispatch access.
 export async function boundedRead(read, timeoutMs = 10_000, stop) {

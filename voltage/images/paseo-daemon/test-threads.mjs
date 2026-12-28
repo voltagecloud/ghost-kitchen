@@ -828,14 +828,24 @@ function fixture(providers) {
   }
 }
 
-{
+for (const count of [251, 2001, 10000]) {
   // The search pages through the whole agent list.
   const f = fixture();
-  for (let i = 0; i < 250; i++) {
+  for (let i = 0; i < count - 1; i++) {
     f.agents.push({ id: `x${i}`, provider: "claude", cwd: "/", archivedAt: null, metadata: {}, persistence: { provider: "claude", sessionId: `s${i}` } });
   }
   f.agents.push({ id: "late", provider: PROVIDER, cwd: "/", archivedAt: null, metadata: { [CHANNEL_KEY]: channel }, persistence: { provider: PROVIDER, sessionId: root } });
   assert.deepEqual(await f.threads.open({ channel, root }, f.paseo), { agentId: "late", imported: false });
+
+  f.agents.unshift({ ...f.agents[0], id: "extra" });
+  if (count === 10000) {
+    await assert.rejects(f.threads.open({ channel, root }, f.paseo), /more than 10000 Paseo agents/);
+    assert.equal(f.imports.length, 0);
+  }
+  const missing = fixture();
+  missing.agents.push(...f.agents.filter(agent => agent.id !== "late"));
+  assert.equal((await missing.threads.open({ channel, root }, missing.paseo)).imported, true);
+  assert.equal(missing.imports.length, 1);
 }
 
 {

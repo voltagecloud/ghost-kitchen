@@ -8,7 +8,7 @@
 // when the CLI reports them) decides which channels are watched, so the
 // watcher reads no channel that is not in that list.
 import { dirname } from "node:path";
-import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./bridge-capacity.mjs";
+import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, AGENT_PAGE, AGENT_PAGES, MAX_RECORDS, withImportLock } from "./bridge-capacity.mjs";
 import { bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
 import { storedThread } from "../shared/handoffs.mjs";
 import { PROVIDER, sessionIdOf } from "../shared/threads.mjs";
@@ -21,8 +21,6 @@ export const FIRST_SECS = 7 * 24 * 60 * 60;
 export const FIRST_LIMIT = 25;
 /** The watcher imports nothing while the daemon has this many live Buzz bridges. */
 export const MAX_LIVE = MAX_BRIDGES;
-const AGENT_PAGE = 100;
-const AGENT_PAGES = 20;
 /** New roots imported per channel and tick; more stay waiting. */
 export const NEW_LIMIT = 25;
 /** Each read starts this long before the last one, for late or skewed events. */
@@ -187,7 +185,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         // The plugin can register buzz-threads without an ACP config entry.
         if (!provider || provider === PROVIDER || provider.startsWith(`${PROVIDER}/`) || await bridgeProvider({ provider }, providers)) live++;
       }
-      if (listed.pageInfo.hasMore === false || total >= AGENT_PAGE * AGENT_PAGES) {
+      if (listed.pageInfo.hasMore === false || total >= MAX_RECORDS) {
         if (!admission) return { live, total };
         // Keep the original handle in the claim census. Only waive its
         // collision when the verified session still owns the alias.
@@ -204,7 +202,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       if (!cursor || cursors.has(cursor)) throw new Error("the Paseo agent list did not advance");
       cursors.add(cursor);
     }
-    throw new Error("agent scan exceeds 2000 records");
+    throw new Error(`agent scan exceeds ${MAX_RECORDS} records`);
   }, scanMs, stop.signal);
 
   /** Import one root: it is handled once its session exists, or its retry is scheduled. */
@@ -225,10 +223,10 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
           throw new Error("thread changed during recount");
         }
         current.total += claims.reconcile(current.sessions);
-        if (current.total >= AGENT_PAGE * AGENT_PAGES || current.live >= maxLive) {
+        if (current.total >= MAX_RECORDS || current.live >= maxLive) {
           budget = null;
           if (now() >= nextWarning) {
-            log("thread watch paused: check bridge slots and pending imports against the 2000-session limit; retrying next tick");
+            log(`thread watch paused: check bridge slots and pending imports against the ${MAX_RECORDS}-session limit; retrying next tick`);
             nextWarning = now() + 15 * 60_000;
           }
           throw new Error("automatic import capacity exhausted");
@@ -334,11 +332,11 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       if (closed) return;
       if (item.retry && item.retry.next > now()) continue;
       if (unsaved || attempts >= NEW_LIMIT || !budget) break;
-      if (budget.live >= maxLive || budget.total >= AGENT_PAGES * AGENT_PAGE) {
+      if (budget.live >= maxLive || budget.total >= MAX_RECORDS) {
         if (now() >= nextWarning) {
           const limits = [];
           if (budget.live >= maxLive) limits.push(`Buzz bridge budget (${budget.live}/${maxLive})`);
-          if (budget.total >= AGENT_PAGES * AGENT_PAGE) limits.push(`session scan limit (${budget.total}/${AGENT_PAGES * AGENT_PAGE})`);
+          if (budget.total >= MAX_RECORDS) limits.push(`session scan limit (${budget.total}/${MAX_RECORDS})`);
           log(`thread watch paused: reached ${limits.join(" and ")}; queued threads retry automatically`);
           nextWarning = now() + 15 * 60_000;
         }
