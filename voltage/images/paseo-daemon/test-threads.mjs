@@ -1287,6 +1287,16 @@ for (const size of [1999, 2000, 2001, 2085, 10001]) {
   });
 }
 
+// Retries a paused search the way the Board's Retry does, within a fixed bound.
+async function retried(open, limit = 40) {
+  for (let call = 1; ; call++) {
+    try { return await open(); }
+    catch (error) {
+      if (call === limit || !/Retry to continue|Search incomplete/i.test(error.message)) throw error;
+    }
+  }
+}
+
 test("resumed missing and archived opens import only once after a complete search", async () => {
   for (const archived of [true, false]) {
     const f = largeHome(13001);
@@ -1295,6 +1305,7 @@ test("resumed missing and archived opens import only once after a complete searc
     const open = () => f.threads.open({ channel, root }, f.paseo);
     await assert.rejects(open(), /Retry to continue/);
     assert.equal(f.imports.length, 0);
+    await assert.rejects(open(), /Confirmed 12800 of 13001/);
     const [a, b] = await Promise.all([open(), open()]);
     assert.equal(a.agentId, archived ? "archive" : "agent-1");
     assert.deepEqual(a, b);
@@ -1312,7 +1323,7 @@ test("a session added behind a paused search's cursor blocks the import", async 
   // Both page boundaries of the processed prefix stay as they were.
   f.agents[500] = { id: "interior", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
     persistence: { provider: PROVIDER, sessionId: alias } };
-  await assert.rejects(open(), /history changed/);
+  await assert.rejects(retried(open), /history changed/);
   assert.equal(f.imports.length, 0);
   assert.equal((await open()).agentId, "interior");
   assert.equal(f.imports.length, 0);
@@ -1325,7 +1336,7 @@ test("routine activity and reordering do not invalidate a paused search", async 
   f.agents[0].updatedAt = "later";
   f.agents[0].status = "running";
   [f.agents[1], f.agents[2]] = [f.agents[2], f.agents[1]];
-  assert.equal((await open()).agentId, "agent-1");
+  assert.equal((await retried(open)).agentId, "agent-1");
   assert.equal(f.imports.length, 1);
 });
 
@@ -1352,7 +1363,7 @@ test("invalidated continuation, changed generation and truncated totals cannot a
   const open = () => f.threads.open({ channel, root }, f.paseo);
   await assert.rejects(open(), /Retry to continue/);
   f.agents[0].id = "replaced";
-  await assert.rejects(open(), /history changed/);
+  await assert.rejects(retried(open), /history changed/);
   const list = f.paseo.agents.list;
   f.paseo.agents.list = async query => ({ ...await list(query), sync: { generation: query.page.cursor ?? "first" } });
   await assert.rejects(open(), /history changed/);
@@ -1401,4 +1412,57 @@ test("a search paused inside a page skips no session when activity reorders it",
   f.agents.unshift(f.agents.pop());
   assert.equal((await open()).agentId, "live");
   assert.equal(f.imports.length, 0);
+});
+
+// The head reread keeps the same first row while the listing grows behind it.
+for (const [name, change] of [
+  ["snapshot and total", page => ({ ...page.pageInfo, snapshotId: "second", totalCount: 3 })],
+  ["total", page => ({ ...page.pageInfo, totalCount: 3 })],
+  ["snapshot", page => ({ ...page.pageInfo, snapshotId: "second" })],
+  ["pagination", page => ({ ...page.pageInfo, hasMore: false, nextCursor: null })],
+]) test(`a confirmation read with a changed ${name} imports nothing`, async () => {
+  const f = fixture();
+  const rows = [0, 1].map(n => ({ entry: { agent: { id: `other-${n}`, provider: PROVIDER, metadata: {},
+    persistence: { provider: PROVIDER, sessionId: `other-${n}` } } } }));
+  let heads = 0;
+  f.paseo.agents.list = async ({ page: { cursor } }) => {
+    const page = { entries: [rows[cursor ? 1 : 0].entry],
+      pageInfo: { hasMore: !cursor, nextCursor: cursor ? null : "1", snapshotId: "first", totalCount: 2 } };
+    return !cursor && ++heads > 1 ? { ...page, pageInfo: change(page) } : page;
+  };
+  await assert.rejects(f.threads.open({ channel, root }, f.paseo), /history changed/);
+  assert.equal(heads, 2);
+  assert.equal(f.imports.length, 0);
+});
+
+test("a resumed confirmation rejects a snapshot that changes on a later read", async () => {
+  const f = largeHome(13001);
+  const list = f.paseo.agents.list;
+  let snapshot = "first";
+  f.paseo.agents.list = async query => {
+    const page = await list(query);
+    return { ...page, pageInfo: { ...page.pageInfo, snapshotId: snapshot } };
+  };
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  await assert.rejects(open(), /Confirmed/);
+  snapshot = "second";
+  await assert.rejects(open(), /history changed/);
+  assert.equal(f.imports.length, 0);
+});
+
+for (const archived of [false, true]) test(`slow pages finish across deadlines and import once (archived=${archived})`, async t => {
+  const f = largeHome(13001);
+  if (archived) f.agents[500] = { id: "archive", provider: PROVIDER, cwd: home, archivedAt: "old",
+    metadata: {}, persistence: { provider: PROVIDER, sessionId: root } };
+  let clock = Date.now(), reads = 0, calls = 0;
+  t.mock.method(Date, "now", () => clock);
+  const list = f.paseo.agents.list;
+  // About ten pages fit a deadline; one walk needs 66.
+  f.paseo.agents.list = async query => { reads++; clock += 1_000; return list(query); };
+  const opened = await retried(() => { calls++; return f.threads.open({ channel, root }, f.paseo); });
+  assert.equal(opened.agentId, archived ? "archive" : "agent-1");
+  assert.equal(f.imports.length, 1);
+  assert.ok(calls > 10 && calls < 25, `${calls} calls`);
+  assert.ok(reads < 180, `${reads} page reads`);
 });

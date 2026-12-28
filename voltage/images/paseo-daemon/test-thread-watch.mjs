@@ -1641,6 +1641,46 @@ test("a background worker found later releases another root's lost reservation",
   await withImportLock(f.dir, claims => assert.equal(claims.reconcile([]), 0));
 });
 
+test("a census whose stats alone exceed one deadline resumes and sees later rewrites", async () => {
+  const { agentRecords } = await import("./restore.mjs");
+  const { readdir, mkdir, writeFile, rename, stat } = await import("node:fs/promises");
+  const f = await fixture();
+  const dir = `${f.dir}/stats`;
+  await mkdir(`${dir}/project`, { recursive: true });
+  const record = sessionId => JSON.stringify({ provider: "native", persistence: { provider: "native", sessionId } });
+  for (let i = 0; i < 2_000; i++) await writeFile(`${dir}/project/${i}.json`, record(`s${i}`));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const stats = [];
+  const reader = {
+    stat: async file => { stats.push(file); await new Promise(resolve => setTimeout(resolve, 5)); return stat(file, { bigint: true }); },
+    source: file => readFile(file, "utf8"),
+  };
+  const scan = () => agentRecords(dir, readdir, AbortSignal.timeout(250), undefined, undefined, reader);
+  let records, slices = 0, rewritten;
+  while (!records) {
+    assert.ok(++slices < 20, "the census must make progress");
+    try { records = await scan(); }
+    catch (error) { assert.equal(error.name, "TimeoutError"); }
+    await new Promise(resolve => setTimeout(resolve, 50));
+    if (!rewritten) {
+      // An already verified record changes between slices.
+      rewritten = stats[0];
+      await writeFile(`${dir}/project/tmp`, record("switched"));
+      await rename(`${dir}/project/tmp`, rewritten);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  assert.ok(slices > 2, `${slices} slices`);
+  assert.equal(records.total, 2_000);
+  assert.equal(records.sessions.size, 2_000);
+  assert.ok(records.sessions.has("native\0switched"), "a verified row is read again after its rewrite");
+  assert.ok(stats.length <= 2_000 + 16 * slices + 1, `${stats.length} stats`);
+  // A completed census ends the round: the next one stats every file again.
+  stats.length = 0;
+  await agentRecords(dir, readdir, undefined, undefined, undefined, reader);
+  assert.equal(stats.length, 2_000);
+});
+
 test("rewriting a record during the census is not a change; adding one is", async () => {
   const { agentRecords } = await import("./restore.mjs");
   const { readdir, mkdir, writeFile, rename, stat } = await import("node:fs/promises");

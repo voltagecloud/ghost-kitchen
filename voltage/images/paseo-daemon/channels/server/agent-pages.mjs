@@ -30,10 +30,18 @@ async function list(paseo, page) {
   }
 }
 
-// Paseo exposes opaque cursors and no snapshot, so keep only a cursor, a digest
+// A fixed-size Bloom filter of row facts, for a confirmation that spans retries.
+const BLOOM_BYTES = 256 * 1024;
+const bits = digest => Array.from({ length: 7 }, (_, n) => parseInt(digest.slice(n * 8, n * 8 + 8), 16) % (BLOOM_BYTES * 8));
+const remember = (bloom, digest) => { for (const bit of bits(digest)) bloom[bit >> 3] |= 1 << (bit & 7); };
+const remembered = (bloom, digest) => bits(digest).every(bit => bloom[bit >> 3] & (1 << (bit & 7)));
+const timedOut = error => error.name === "TimeoutError" || error.message?.includes("Worker search incomplete");
+
+// Paseo exposes opaque cursors and no snapshot, so keep only cursors, digests
 // and the caller's reduction. A search that waited for a retry may have missed a
-// change anywhere behind its cursor: `confirm` re-reads the whole list in one
-// uninterrupted walk before the caller trusts that something is absent.
+// change anywhere behind its cursor: `confirm` walks the whole list again, in
+// resumable slices, before the caller trusts that something is absent. Every
+// read of either walk must still carry the first read's snapshot and totals.
 export function pageSearch() {
   const paused = new Map();
   return async function* pages(paseo, key, read, limit, initial) {
@@ -54,64 +62,89 @@ export function pageSearch() {
     };
     const pause = (message = `Searched ${scan.count} Paseo sessions. Retry to continue.`) => {
       if (paused.size >= 32) paused.delete(paused.keys().next().value);
-      paused.set(key, { ...scan, until: Date.now() + 300_000 });
+      // A resumed search confirms with its own walk, so drop the per-row set.
+      paused.set(key, { ...scan, seen: undefined, until: Date.now() + 300_000 });
       throw Object.assign(new Error(message), { name: "SearchPaused" });
+    };
+    // `offset` rows precede this page in its walk.
+    const verify = (page, offset, cursor) => {
+      const { hasMore, snapshotId, prevCursor, totalCount, total = totalCount } = page.pageInfo;
+      const end = offset + page.entries.length;
+      // Not sync.headSeq: it advances with activity.
+      const stamp = JSON.stringify([snapshotId, total, page.sync?.generation]);
+      scan.stamp ??= stamp;
+      if ((prevCursor && prevCursor !== cursor) || stamp !== scan.stamp ||
+          (total != null && (!Number.isSafeInteger(total) || (hasMore ? total <= end : total !== end)))) throw changed();
+      return end;
+    };
+    // Brent's cycle detector backs the short recent-cursor window.
+    const advance = (walk, cursor) => {
+      if (typeof cursor !== "string" || !cursor || cursor.length > 4096 ||
+          walk.recent.includes(cursor) || cursor === walk.anchor) {
+        throw new Error("the Paseo agent list did not advance");
+      }
+      return () => {
+        walk.cursor = cursor;
+        walk.recent.push(cursor);
+        if (walk.recent.length > 64) walk.recent.shift();
+        if (!walk.distance || ++walk.distance >= walk.interval) {
+          walk.anchor = cursor;
+          walk.interval *= 2;
+          walk.distance = 1;
+        }
+      };
     };
     for (let n = 0; n < 64; n++) {
       if (n && n % 8 === 0) await setImmediate();
       let page;
       try { page = await fetch(scan.cursor); }
       catch (error) {
-        if (scan.count && (error.name === "TimeoutError" || error.message?.includes("Worker search incomplete"))) pause();
+        if (scan.count && timedOut(error)) pause();
         throw error;
       }
-      const { hasMore, nextCursor, snapshotId, totalCount, total = totalCount } = page.pageInfo;
-      if (page.pageInfo.prevCursor && page.pageInfo.prevCursor !== scan.cursor) throw changed();
-      // Not sync.headSeq: it advances with activity.
-      const stamp = JSON.stringify([snapshotId, total, page.sync?.generation]);
+      const { hasMore, nextCursor } = page.pageInfo;
       const signature = identity(page.entries);
       if (scan.partial !== undefined && scan.partial !== signature) throw changed();
-      if (!scan.count) scan.stamp = stamp;
-      const end = scan.count + page.entries.length;
-      if (stamp !== scan.stamp || (total != null && (!Number.isSafeInteger(total) ||
-          (hasMore ? total <= end : total !== end)))) throw changed();
-      // Brent's cycle detector backs the short recent-cursor window.
-      if (hasMore && (typeof nextCursor !== "string" || !nextCursor || nextCursor.length > 4096 ||
-          scan.recent.includes(nextCursor) || nextCursor === scan.anchor)) {
-        throw new Error("the Paseo agent list did not advance");
-      }
+      const end = verify(page, scan.count, scan.cursor);
+      const commit = hasMore ? advance(scan, nextCursor) : undefined;
       const sum = BigInt.asUintN(256, scan.sum + signature);
       const rows = page.entries.map(facts);
-      // One uninterrupted search only needs the head read again: anything new
-      // or rebound sorts there. A searched row that moved up is not a change.
-      const confirm = async () => {
-        if (!resumed) {
-          if (!scan.count) return;
-          const current = rows.reduce((seen, row) => seen.add(row), new Set(scan.seen));
-          if (!(await fetch()).entries.every(row => current.has(facts(row)))) throw changed();
-          return;
+      // Anything new or rebound sorts to the head, so it is read again after
+      // each complete walk. A searched row that moved up is not a change.
+      const head = async (known, single) => {
+        const first = await fetch();
+        verify(first, 0);
+        if (first.pageInfo.hasMore === single || !first.entries.every(row => known(facts(row)))) throw changed();
+      };
+      const walk = async () => {
+        const check = scan.check ??= { count: 0, sum: 0n, recent: [], interval: 1, bloom: new Uint8Array(BLOOM_BYTES) };
+        for (let pages = 0; !check.done; pages++) {
+          if (pages === 64) pause(`Confirmed ${check.count} of ${end} Paseo sessions. Retry to continue.`);
+          if (pages && pages % 8 === 0) await setImmediate();
+          const current = await fetch(check.cursor);
+          const next = verify(current, check.count, check.cursor);
+          if (next > end) throw changed();
+          const more = current.pageInfo.hasMore;
+          const step = more ? advance(check, current.pageInfo.nextCursor) : undefined;
+          for (const row of current.entries) remember(check.bloom, facts(row));
+          check.sum = BigInt.asUintN(256, check.sum + identity(current.entries));
+          check.count = next;
+          if (more) step();
+          else check.done = true;
         }
-        let cursor, seen = 0, total = 0n;
+        if (check.count !== end || check.sum !== sum) throw changed();
+        await head(row => remembered(check.bloom, row), !scan.count && !hasMore);
+      };
+      const confirm = async () => {
+        if (!resumed && !scan.count) return;
         try {
-          for (let pageNumber = 1; ; pageNumber++) {
-            if (pageNumber % 8 === 0) await setImmediate();
-            const current = await fetch(cursor);
-            const info = current.pageInfo;
-            seen += current.entries.length;
-            total = BigInt.asUintN(256, total + identity(current.entries));
-            // Every later page is non-empty, so this also ends a cursor cycle.
-            if (seen > end) throw changed();
-            if (!info.hasMore) break;
-            if (typeof info.nextCursor !== "string" || !info.nextCursor) throw changed();
-            cursor = info.nextCursor;
-          }
+          if (resumed) return await walk();
+          const current = rows.reduce((seen, row) => seen.add(row), new Set(scan.seen));
+          await head(row => current.has(row), false);
         } catch (error) {
-          if (error.name === "TimeoutError" || error.message?.includes("Worker search incomplete")) {
-            pause(`Searched ${end} Paseo sessions but could not confirm them in time. Retry to continue.`);
-          }
+          if (timedOut(error)) pause(`Searched ${end} Paseo sessions but could not confirm them in time. Retry to continue.`);
           throw error;
         }
-        if (seen !== end || total !== sum) throw changed();
       };
       const suspend = message => {
         scan.partial = signature;
@@ -122,15 +155,8 @@ export function pageSearch() {
       if (!hasMore) return;
       scan.count = end;
       scan.sum = sum;
-      for (const row of rows) scan.seen.add(row);
-      scan.cursor = nextCursor;
-      scan.recent.push(nextCursor);
-      if (scan.recent.length > 64) scan.recent.shift();
-      if (!scan.distance || ++scan.distance >= scan.interval) {
-        scan.anchor = nextCursor;
-        scan.interval *= 2;
-        scan.distance = 1;
-      }
+      if (!resumed) for (const row of rows) scan.seen.add(row);
+      commit();
     }
     pause();
   };
