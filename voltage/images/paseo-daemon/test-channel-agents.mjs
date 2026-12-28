@@ -657,6 +657,21 @@ test("Board: the viewer's blocked agent past the preview needs them", async () =
   assert.equal(card.receipt, "No access");
 });
 
+test("Board: preview coverage keeps redundant active and blocked rows out of the snapshot", async () => {
+  for (const state of ["working", "waiting", "blocked"]) {
+    const agents = crowd.map((pubkey) => ({ pubkey, owner }));
+    const { thread, card } = await boardOver([
+      { ...agents[0], state, text: "Visible update" }, ...agents.slice(1),
+      { pubkey: last, owner, state, at: nowSecs - 60, text: "Redundant update" },
+    ], { starter: owner });
+    assert.equal(card.bucket, state === "blocked" ? "needs_you" : "in_progress");
+    assert.equal(card.receipt, "Visible update");
+    assert.equal(thread.agentFacts.active, null);
+    assert.equal(thread.agentFacts.viewerBlocked, null);
+    assert.ok(!JSON.stringify(thread).includes("Redundant update"));
+  }
+});
+
 test("Board: a private agent past the preview blocks New result and adds nothing about itself", async () => {
   const { thread, card } = await boardOver([...stoppedCrowd(), { pubkey: last, owner: avery, state: "working", text: "Secret plan" }],
     { starter: owner, shared: (key) => key !== avery });
