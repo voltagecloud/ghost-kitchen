@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { freshness } from "../shared/thread-status.mjs";
 
@@ -51,8 +52,10 @@ function trustedOrigin(value) {
 // Only the hosted grant publisher can select runs. Never take a run ID,
 // viewer, link, or permission from a client or session metadata.
 export function createLinkedRuns({ owner, feed, speakers, cli, env = process.env,
-  read = () => readFile(env.ORDER_UP_LINKED_RUNS_FILE || GRANTS, "utf8"), request = (...args) => fetch(...args) }) {
+  read: suppliedRead, request = (...args) => fetch(...args) }) {
   const api = env.ORDER_UP_SERVER_API;
+  const file = env.ORDER_UP_LINKED_RUNS_FILE || GRANTS;
+  const read = suppliedRead ?? (() => readFile(file, "utf8"));
   const origin = trustedOrigin(env.ORDER_UP_AUTHENTICATED_LOGBOOK_ORIGIN);
   const headers = { "X-Order-Up-Local": "1" };
   if (env.ORDER_UP_API_TOKEN) headers["X-Order-Up-Token"] = env.ORDER_UP_API_TOKEN;
@@ -144,6 +147,12 @@ export function createLinkedRuns({ owner, feed, speakers, cli, env = process.env
       return null;
     }
   };
+  readRuns.sourceAvailable = () => {
+    if (api !== "http://127.0.0.1:8741") return false;
+    if (suppliedRead) return true;
+    try { return statSync(file).isFile(); } catch { return false; }
+  };
+
   /**
    * The owner's decisions the grant names, for the decision notifier: each
    * route as JSON `[parentId, channel, root]` and key as JSON `[runId,

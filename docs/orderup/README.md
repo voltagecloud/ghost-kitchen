@@ -362,7 +362,10 @@ separate owner-scoped contract; do not invent a channel or root for it.
 `server/linked-decisions.mjs` sends one Paseo notification per
 (runId, decision id, owner) when the read above returns the owner's decision.
 It re-reads each route the grant names with a decision, every minute, after
-the first app or RPC connects. It refreshes the activity feed for that pass
+the first app or RPC connects with the local API configured and the grant
+file present. Removal stops the timer on its next tick. After the file
+returns, the next app subscription or RPC that attaches the notifier
+restarts it. It refreshes the activity feed for that pass
 only when no app keeps it live. The title is "Your decision" and the body is
 the goal. The question never appears in a push. Sent keys persist in
 `$PASEO_HOME/buzz-linked-decisions.json`, so reconnects, restarts, failed

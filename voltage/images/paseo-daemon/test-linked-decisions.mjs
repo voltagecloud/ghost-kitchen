@@ -1,7 +1,7 @@
 // One actionable push per (run, decision, recipient), driven by the real
 // linked read with synthetic grants, CLI decisions and native run replies.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -254,4 +254,42 @@ test("a pending failed read does not hold another thread's decision", async (t) 
   }
   assert.equal(w.sent.length, 1);
   assert.ok(n.covers("child-2"));
+});
+
+test("missing and removed grant mounts stay idle until a fresh attachment", async (t) => {
+  const w = await setup(t);
+  const file = w.stateFile + ".grant";
+  const read = createLinkedRuns({ owner, env: {
+    ORDER_UP_SERVER_API: "http://127.0.0.1:8741", ORDER_UP_LINKED_RUNS_FILE: file,
+  } });
+  let reads = 0;
+  const probe = t.mock.fn(read.sourceAvailable);
+  const n = w.make({ read, sourceAvailable: probe, intervalMs: 10, granted: async () => {
+    reads++;
+    return read.grantedDecisions();
+  } });
+  t.after(() => n.close());
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  n.attach({});
+  t.mock.timers.tick(80);
+  await n.tick();
+  assert.equal(probe.mock.callCount(), 1);
+  assert.equal(reads, 0);
+  await writeFile(file, JSON.stringify(w.grant));
+  t.mock.timers.tick(80);
+  assert.equal(reads, 0);
+  await pass(n);
+  assert.equal(reads, 1);
+  await rm(file);
+  probe.mock.resetCalls();
+  t.mock.timers.tick(80);
+  assert.equal(probe.mock.callCount(), 1);
+  await n.tick();
+  assert.equal(reads, 1);
+  await writeFile(file, JSON.stringify(w.grant));
+  t.mock.timers.tick(80);
+  await n.tick();
+  assert.equal(reads, 1);
+  await pass(n);
+  assert.equal(reads, 2);
 });

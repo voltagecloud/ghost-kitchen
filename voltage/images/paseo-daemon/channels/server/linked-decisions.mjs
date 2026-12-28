@@ -31,7 +31,7 @@ const parse = (source) => {
  * requires when no app keeps it live.
  */
 export function createLinkedDecisions({ owner, read, granted, notifications, stateFile, prepare = async () => {},
-  log = () => {}, intervalMs = INTERVAL_MS }) {
+  sourceAvailable = read.sourceAvailable ?? (() => true), log = () => {}, intervalMs = INTERVAL_MS }) {
   let state = null, paseo = null, timer = null, running = null, closed = false, unsaved = false;
   const abort = new AbortController();
   const load = async () => state ??= parse(await readFile(stateFile, "utf8").catch(() => "{}"));
@@ -126,22 +126,28 @@ export function createLinkedDecisions({ owner, read, granted, notifications, sta
   };
 
   const tick = () => {
+    if (!timer || closed) return;
+    if (!sourceAvailable()) {
+      clearInterval(timer);
+      timer = null;
+      return;
+    }
     running ??= pass().catch((error) => log(`linked decisions: ${error?.message ?? error}`)).finally(() => { running = null; });
     return running;
   };
 
   return {
-    /** The first handler context starts the passes; later attaches only refresh the API. */
+    /** A handler attachment can activate a newly mounted source without polling for it. */
     attach(api) {
       paseo = api;
-      if (timer || closed) return;
+      if (timer || closed || !sourceAvailable()) return;
       timer = setInterval(tick, intervalMs);
       timer.unref?.();
       void tick();
     },
     tick,
     /** An open, already pushed decision for this child: the delegated watch skips its own question push. */
-    covers: (childId) => !!state?.open.some((e) => e.childId === childId),
+    covers: (childId) => !!state?.open.some((e) => e.childId === childId) && sourceAvailable(),
     async close() {
       closed = true;
       clearInterval(timer);
