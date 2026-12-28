@@ -295,7 +295,7 @@ else {
   let free = 0, probes = 0, launches = 0, contention = channel;
   const records = path.join(fixture, "agents");
   await mkdir(records);
-  await Promise.all(Array.from({ length: 2001 }, (_, i) =>
+  await Promise.all(Array.from({ length: 10001 }, (_, i) =>
     writeFile(path.join(records, i + ".json"), JSON.stringify({ provider: "native" }))));
   const delivered = [];
   const fallback = createInboxPush({ admission: true, paseoHome: fixture, delays: [], exec: async (cmd, args) => {

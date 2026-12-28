@@ -19,7 +19,7 @@ export async function agentRecords(agentsDir, list = readdir, signal, restoreIds
   const live = new Map();
   const files = [];
   const add = file => {
-    if (files.length >= MAX_RECORDS) throw new HistoryLimitExceeded("Paseo history exceeds the automatic scan budget");
+    if (files.length >= MAX_RECORDS) throw new HistoryLimitExceeded(`Paseo history exceeds the automatic scan budget of ${MAX_RECORDS} records`);
     files.push(file);
   };
   let entries = [];

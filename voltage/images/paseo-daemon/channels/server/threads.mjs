@@ -5,6 +5,7 @@
 // daemon the same import request, and the bridge's `session/load` replays the
 // thread from its root id. The plugin process is a fork of the daemon, so the
 // CLI reaches it with the daemon's own PASEO_HOME.
+import { AGENT_PAGE, AGENT_PAGES, MAX_RECORDS } from "./bridge-capacity.mjs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { rootWorkspace, run, threadRoot } from "./activity.mjs";
@@ -17,8 +18,6 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The session alias the bridge records on a thread root it started (bridge.rs). */
 const ALIAS = /^buzz-acp:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const IMPORT_TIMEOUT_MS = 60_000;
-const AGENT_PAGE = 200;
-const AGENT_PAGES = 10;
 const MAX_MEMBERS = 1000;
 const PROFILE_BATCH = 200;
 /** Requests that run CLI helpers at once, and requests that may wait for a slot. */
@@ -324,7 +323,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       cursor = listed.pageInfo.nextCursor;
       if (!cursor) throw new Error("the Paseo agent list did not advance");
     }
-    throw new Error(`more than ${AGENT_PAGES * AGENT_PAGE} Paseo agents; archive old sessions and retry`);
+    throw new Error(`more than ${MAX_RECORDS} Paseo agents (including archived sessions)`);
   };
 
   /**
