@@ -1606,3 +1606,35 @@ for (const compact of [true, false]) test((compact ? "phone: " : "desktop: ") + 
     assert.doesNotMatch(text, /Schedule pending|Open run/);
   }
 });
+
+test("activity ticks without a grant source read nothing, and a returned source reads again", async (t) => {
+  const now = clock(t);
+  const read = projection();
+  const route = { channel, root: read.root };
+  let calls = 0;
+  const useRead = load(output).sharedReads(async ({ generation }) => { calls++; return { ...read, generation }; });
+  const host = await pillOf(t, { registered: true, viewer: read.viewer, agentId: "native" });
+  const tick = (linkedRunSource) => host.set(null, now * 1000, { viewer: read.viewer, linkedRunSource });
+  await tick(false);
+  let current;
+  function Probe() {
+    current = useRead(read.parentId, 0, route);
+    return null;
+  }
+  let view;
+  await act(async () => { view = create(React.createElement(Probe)); });
+  t.after(() => act(() => view.unmount()));
+  for (let i = 0; i < 3; i++) await tick(false);
+  assert.equal(calls, 0);
+  assert.equal(current, null);
+  await tick(true);
+  assert.equal(calls, 1);
+  assert.ok(current.bindings.length);
+  await tick(false);
+  assert.equal(current, null, "a removed source clears the old result");
+  await tick(false);
+  assert.equal(calls, 1);
+  await tick(true);
+  assert.equal(calls, 2);
+  assert.ok(current.bindings.length);
+});

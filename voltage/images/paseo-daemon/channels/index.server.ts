@@ -152,7 +152,7 @@ export default function contribute(server: PluginServerContext) {
     delegated.attach(context.paseo);
     decisions?.attach(context.paseo);
     const stop = feed.subscribe((snapshot: unknown) => {
-      context.push(snapshot as never).catch(() => log("activity push failed"));
+      context.push(readRuns.announce(snapshot) as never).catch(() => log("activity push failed"));
     });
     context.signal.addEventListener("abort", stop, { once: true });
   });

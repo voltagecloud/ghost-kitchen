@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { createLinkedRuns } from "./channels/server/linked-runs.mjs";
 
@@ -412,4 +415,19 @@ test("a stale activity feed, another root or another channel reads nothing", asy
   assert.equal(await f.read({ ...input, channel: "33333333-3333-4333-8333-333333333333" }), null);
   f.activity.refreshedAt = 0;
   assert.equal(await f.read(input), null);
+});
+
+test("the activity event says whether a grant source exists now", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "grant-source-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "linked-runs.json");
+  const env = { ORDER_UP_SERVER_API: "http://127.0.0.1:8741", ORDER_UP_LINKED_RUNS_FILE: file };
+  const read = createLinkedRuns({ owner, env });
+  const announced = () => read.announce({ status: "live" });
+  assert.deepEqual(announced(), { status: "live", linkedRunSource: false });
+  await writeFile(file, "{}");
+  assert.equal(announced().linkedRunSource, true);
+  await rm(file);
+  assert.equal(announced().linkedRunSource, false);
+  assert.equal(createLinkedRuns({ owner, env: {} }).announce({}).linkedRunSource, false);
 });

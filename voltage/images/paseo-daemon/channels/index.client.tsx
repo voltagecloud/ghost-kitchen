@@ -195,7 +195,7 @@ export function sharedReads(fetchRead: Parameters<typeof goalReads>[0]) {
         reads.begin()(null);
       }
       const finish = reads.begin();
-      if (activity?.status !== "live" || denied.get(activity)?.has(input.channel.toLowerCase()) || !activity.viewer || !activity.marker?.epoch ||
+      if (activity?.status !== "live" || activity.linkedRunSource === false || denied.get(activity)?.has(input.channel.toLowerCase()) || !activity.viewer || !activity.marker?.epoch ||
           freshness(activity, Date.now() / 1000).stale ||
           !activity.channels.some((c) => c.channel === input.channel && c.canPost === true)) {
         authAttempt += 1;

@@ -95,6 +95,11 @@ export const activitySnapshot = z.object({
    */
   viewer: z.string().nullable().optional(),
   channels: z.array(channelSummary),
+  /**
+   * Whether the daemon has a linked-run grant source now. False means the app
+   * makes no `thread.linked-runs` call and drops what it holds.
+   */
+  linkedRunSource: z.boolean().optional(),
 });
 
 export type ActivitySnapshot = z.infer<typeof activitySnapshot>;

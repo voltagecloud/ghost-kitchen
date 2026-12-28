@@ -43,7 +43,7 @@ async function harnessRun(flags, check) {
     const state = JSON.parse(await readFile(path.join(work, "state.json"), "utf8"));
     const read = () => client.invokePluginRpc("buzz-channels", "thread.linked-runs",
       { parentId: state.agentId, channel: state.channel, root: state.root, generation: 0 });
-    await check({ state, read });
+    await check({ state, read, client });
   } finally {
     clearTimeout(timer);
     await Promise.race([client.close(), sleep(5000)]).catch(() => {});
@@ -65,12 +65,20 @@ const sessions = async (state) => JSON.parse((await promisify(execFile)(path.joi
   ["agent", "ls", "--json", "--global", "--home", state.home], { timeout: 15_000 })).stdout).length;
 
 try {
-  await harnessRun(["--linked", "none"], async ({ state, read }) => {
+  await harnessRun(["--linked", "none"], async ({ state, read, client }) => {
     // Cold start: the method is registered (an unknown one throws) and nothing leaks without a grant.
     assert.equal(await read(), null);
     const before = await sessions(state);
+    // The app learns from the activity event whether it may call thread.linked-runs at all.
+    let source;
+    const activity = client.observePluginRpc("buzz-channels", "channels.activity", {});
+    activity.subscribe({ snapshot: () => {}, update: (message) => { source = message.payload.event?.linkedRunSource; } });
+    await activity.ready;
+    await until(() => source, (value) => value === false);
     await writeLinked(work, "decision");
     const full = await until(read, (r) => r?.snapshots?.length === 2);
+    await until(() => source, (value) => value === true, 90_000);
+    await activity.release();
     const [a, b] = full.snapshots;
     assert.equal(a.state, "waiting");
     assert.equal(a.decision.id, "window-1");

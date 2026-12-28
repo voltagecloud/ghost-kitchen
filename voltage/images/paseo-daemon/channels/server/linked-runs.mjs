@@ -153,6 +153,9 @@ export function createLinkedRuns({ owner, feed, speakers, cli, env = process.env
     try { return statSync(file).isFile(); } catch { return false; }
   };
 
+  /** The activity event the app sees: it reads linked runs only while a source exists. */
+  readRuns.announce = (snapshot) => ({ ...snapshot, linkedRunSource: readRuns.sourceAvailable() });
+
   /**
    * The owner's decisions the grant names, for the decision notifier: each
    * route as JSON `[parentId, channel, root]` and key as JSON `[runId,

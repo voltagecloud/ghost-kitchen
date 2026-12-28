@@ -193,6 +193,10 @@ null, error, stale activity, route change or permission loss. Convert
 allows open. After rechecking viewer, route, epoch, binding, attempt, revision and
 origin, open only the freshly returned canonical link. Never persist the URL.
 
+Each activity event carries `linkedRunSource`, true while the daemon can read a
+grant file. When it is false the app sends no `thread.linked-runs` call and
+clears what it holds. It reads again on the first event that says true.
+
 Hosted prerequisites (new configuration, disabled by default):
 
 * A trusted publisher atomically replaces the file in a private directory mounted

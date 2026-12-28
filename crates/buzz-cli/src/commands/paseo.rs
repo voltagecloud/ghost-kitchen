@@ -25,14 +25,7 @@ pub(crate) enum PaseoCmd {
         request: String,
     },
     /// Check this gateway's delegated posting access for a single linked read.
-    LinkedRead {
-        #[arg(long)]
-        owner: PublicKey,
-        #[arg(long)]
-        channel: uuid::Uuid,
-        #[arg(long)]
-        request: uuid::Uuid,
-    },
+    LinkedRead(linked_read::LinkedReadArgs),
     /// Read mentions in the owner's workspace channels.
     Inbox(inbox::InboxArgs),
     /// Stream a line for each new reply in chosen threads until interrupted.
@@ -460,25 +453,7 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             Ok(())
         }
         PaseoCmd::ChannelMembers { command } => channel_members::dispatch(command, client).await,
-        PaseoCmd::LinkedRead {
-            owner,
-            channel,
-            request,
-        } => {
-            let body = json!({"owner": owner, "channel": channel, "request": request});
-            let raw = client
-                .post_json_authed("/channels/delegated-access", &body)
-                .await?;
-            let response: Value = serde_json::from_str(&raw)
-                .map_err(|_| CliError::Other("invalid linked read response".into()))?;
-            let expected = json!({"owner": owner, "channel": channel, "request": request,
-                "gateway": client.keys().public_key(), "allowed": true});
-            if response != expected {
-                return Err(CliError::Auth("linked read unavailable".into()));
-            }
-            println!("{expected}");
-            Ok(())
-        }
+        PaseoCmd::LinkedRead(args) => linked_read::dispatch(args, client).await,
         PaseoCmd::Delegation { owner } => delegated::status(client, owner).await,
         PaseoCmd::Pairing {
             manager,
@@ -1086,6 +1061,7 @@ mod device_login;
 mod gemini_login;
 mod inbox;
 mod intake;
+mod linked_read;
 mod profile;
 mod recorded_usage;
 mod registered_settings;
