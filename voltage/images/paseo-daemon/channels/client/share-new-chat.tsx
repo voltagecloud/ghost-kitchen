@@ -5,7 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { z } from "zod";
 import { chatShareOffer } from "../shared/contracts";
-import { SHARE_KEY, VISIT_KEY } from "../shared/share-new.mjs";
+import { isNativeAssistant, SHARE_KEY, VISIT_KEY } from "../shared/share-new.mjs";
 import { directsText } from "./share-chat";
 import { requestId } from "./workspace-request";
 
@@ -17,6 +17,8 @@ type Screen = { projectId: string | null; local: boolean; visit: string | null }
 
 const audience = (workspace: string, people: string[]) =>
   `Everyone in the ${workspace} channel can read this chat: your messages and the assistant's answers are posted to a thread there. ${directsText(people)} Tool activity and reasoning stay private.`;
+
+const KEPT = "This draft will be sent as a private chat. To share it, use the Private pill of the chat after you send it.";
 
 /**
  * The Private or Shared choice of the New workspace screen. Paseo gives the
@@ -59,7 +61,8 @@ export function contributeShareNewChat(client: PluginClientContext) {
     useEffect(() => () => { screen = null; chosen = null; notify(); }, []);
     const shared = useChosen();
     if (!layout.compact || !shared || !local || shared.visit !== visit || shared.projectId !== projectId) return null;
-    return <Text testID="buzz-share-new-audience" style={[styles.line, { color: theme.colors.foregroundMuted }]}>Shared with {shared.workspace}. {audience(shared.workspace, shared.people)}</Text>;
+    // This item cannot read the provider, and the composer item that can is closed with its sheet.
+    return <Text testID="buzz-share-new-audience" style={[styles.line, { color: theme.colors.foregroundMuted }]}>Shared with {shared.workspace}. {audience(shared.workspace, shared.people)} This choice is for the provider you made it with: with another one, your message is not sent.</Text>;
   }
 
   function ShareChoice({ theme }: { theme: { colors: { foreground: string; border: string; statusWarning: string } } }) {
@@ -96,7 +99,9 @@ export function contributeShareNewChat(client: PluginClientContext) {
       if (creating && projectId && (offer || !choice || stale)) choose(shared && choice ? { ...choice, projectId } : null);
     }, [creating, projectId, offer, stale, shared, choice?.channel, choice?.visit]);
 
-    const available = creating ? Boolean(offer?.available && state?.visit) : shared;
+    // A draft in a workspace can have lost its choice to a reload, so it says it is Private.
+    const kept = composer.context === "draft" && !shared && isNativeAssistant(provider);
+    const available = creating ? Boolean(offer?.available && state?.visit) : shared || kept;
     if (composer.context === "agent" || !available) return null;
     const workspace = (shared ? choice?.workspace : offer?.workspace) ?? "this workspace";
     const people = (shared ? choice?.people : offer?.people) ?? [];
@@ -118,15 +123,15 @@ export function contributeShareNewChat(client: PluginClientContext) {
           <Modal title="Who can see this chat" open onOpenChange={setOpen}>
             <Modal.Content>
               <Text style={[styles.line, { color: theme.colors.foreground }]}>Private: only you can see this chat.</Text>
-              <Text style={[styles.line, { color: theme.colors.foreground }]}>Shared with {workspace}: {audience(workspace, people)}</Text>
+              <Text style={[styles.line, { color: theme.colors.foreground }]}>{kept ? KEPT : `Shared with ${workspace}: ${audience(workspace, people)}`}</Text>
               {error ? <Text accessibilityRole="alert" style={[styles.line, { color: theme.colors.statusWarning }]}>{error}</Text> : null}
-              <View style={styles.row}>
+              {kept ? null : <View style={styles.row}>
                 {option("Private", !shared, () => set(null))}
                 {option(`Shared with ${workspace}`, shared, () => {
                   if (!creating) { setOpen(false); return; }
                   if (offer?.channel && state?.visit && provider) set({ visit: state.visit, channel: offer.channel, provider, workspace, people });
                 })}
-              </View>
+              </View>}
             </Modal.Content>
           </Modal>
         ) : null}

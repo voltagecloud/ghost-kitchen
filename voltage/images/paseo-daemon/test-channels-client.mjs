@@ -1637,7 +1637,7 @@ test("the New workspace screen starts private and offers Shared with its audienc
   assert.equal(w.pill(), "Shared with engineering");
   assert.equal(w.tree().root.findAllByProps({ testID: "buzz-share-new-audience" }).length, 0, "the dialog showed it on a wide screen");
   await w.change({ compact: true });
-  assert.match(textOf(w.tree().root), /Shared with engineering\. Everyone in the engineering channel can read this chat/);
+  assert.match(textOf(w.tree().root), /Shared with engineering\. Everyone in the engineering channel can read this chat.*for the provider you made it with: with another one, your message is not sent\./);
   const choice = w.screen.metadata["buzz-chat-share"];
   assert.deepEqual([choice.channel, choice.provider, choice.visit], [id(1), "claude", w.screen.workspaceMetadata["buzz-chat-share-visit"]]);
 });
@@ -1682,7 +1682,7 @@ test("a retry in the workspace keeps the choice and can make it private", async 
   await w.change({ context: "draft" });
   assert.equal(w.pill(), "Shared with engineering", "the choice travels with the kept draft");
   await w.change({ provider: "codex" });
-  assert.equal(w.pill(), null, "another provider resets the kept draft too");
+  assert.equal(w.pill(), "Private", "another provider resets the kept draft too, and says so");
   assert.equal(w.screen.metadata["buzz-chat-share"], undefined);
   await w.change({ context: "new-workspace", provider: "claude" });
   await w.share();
@@ -1690,8 +1690,23 @@ test("a retry in the workspace keeps the choice and can make it private", async 
   await act(async () => w.tree().root.findByType("ComposerPill").props.onPress());
   await act(async () => w.tree().root.findByProps({ accessibilityLabel: "Private" }).props.onPress());
   await w.change({});
-  assert.equal(w.pill(), null);
+  assert.equal(w.pill(), "Private");
   assert.equal(w.screen.metadata["buzz-chat-share"], undefined);
+});
+
+test("a kept draft that lost its choice says it is Private before sending", async (t) => {
+  const w = await newWorkspace(t);
+  await w.share();
+  // A reload keeps the draft's text and loses its metadata.
+  delete w.screen.metadata["buzz-chat-share"];
+  await w.change({ context: "draft" });
+  await w.revisit();
+  assert.equal(w.pill(), "Private");
+  await act(async () => w.tree().root.findByType("ComposerPill").props.onPress());
+  assert.match(textOf(w.tree().root), /This draft will be sent as a private chat/);
+  assert.equal(w.tree().root.findAllByType("Pressable").length, 0, "a draft cannot be switched to Shared");
+  await w.change({ provider: "buzz-threads" });
+  assert.equal(w.pill(), null, "only assistant chats can be shared at all");
 });
 
 test("a chat with no channel to share with shows no pill", async (t) => {

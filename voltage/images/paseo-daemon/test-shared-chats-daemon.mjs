@@ -171,10 +171,10 @@ try {
   assert.deepEqual(offer, { available: true, workspace: "engineering", channel: CHANNEL, people: ["Mate"] });
   assert.equal((await owner.rpc("chat.share-offer", { projectId: project.projectId, provider: "buzz-threads" })).available, false);
   let visits = 0;
-  const create = (prompt, { chosen = `visit-${++visits}`, stored = chosen } = {}) => owner.client.createWorkspace({
+  const create = (prompt, { chosen = `visit-${++visits}`, stored = chosen, picked = ASSISTANT } = {}) => owner.client.createWorkspace({
     source: { kind: "directory", path: owner.cwd }, metadata: { [VISIT_KEY]: stored }, idempotencyKey: `new-${prompt}`,
     agent: { config: { provider: ASSISTANT, model: "m", cwd: owner.cwd }, initialPrompt: prompt,
-      metadata: { [SHARE_KEY]: { visit: chosen, channel: CHANNEL, provider: ASSISTANT, workspace: "engineering", people: ["Mate"] } } },
+      metadata: { [SHARE_KEY]: { visit: chosen, channel: CHANNEL, provider: picked, workspace: "engineering", people: ["Mate"] } } },
   });
   // Turns of the chat itself. Paseo's workspace naming also reads a new prompt, in its own session.
   const prompted = async (prompt) => (await readFile(calls, "utf8")).split("\n").filter((line) => line === `prompt ${JSON.stringify(prompt)}`).length;
@@ -208,6 +208,33 @@ try {
   assert.equal((await posts()).length, 7, "and the same thread");
   assert.equal(await prompted("Born shared"), 1);
   console.log("ok: a new chat chosen as Shared posts its first message and answer to one thread");
+  // Paseo opens an existing chat as a "create" again when it switches provider,
+  // with the metadata it was born with. Archiving has forgotten it by then.
+  const chat = made.agent.id;
+  await owner.rpc("chat.share", { agentId: chat, shared: false });
+  await owner.json("agent", "send", chat, "--prompt", "Secret after Make private");
+  await until("the private turn", async () => (await prompted("Secret after Make private")) === 1);
+  await owner.client.archiveAgent(chat);
+  await owner.client.refreshAgent(chat);
+  // A switch sends its message as the next turn.
+  await owner.client.switchAgentProvider(chat, { provider: "buzz-threads", model: "m", text: "Over to threads" });
+  await until("the switched turn", async () => (await owner.json("agent", "inspect", chat).then((row) => JSON.stringify(row))).includes("buzz-threads"));
+  await sleep(2000);
+  await owner.client.switchAgentProvider(chat, { provider: ASSISTANT, model: "m", text: "After switching back" });
+  await sleep(3000);
+  await owner.json("agent", "send", chat, "--prompt", "One more turn");
+  await sleep(3000);
+  assert.equal((await owner.rpc("chat.share-state", { agentId: chat })).shared, false, "a switched chat is not shared again");
+  assert.equal((await posts()).length, 7, JSON.stringify(await texts()));
+  console.log("ok: archive, unarchive and switching provider never share a chat or its history");
+
+  const mismatch = await create("Wrong provider", { picked: "buzz-threads" }).then((result) => result.error, (error) => error.message);
+  assert.match(mismatch, /your message was not sent/);
+  await sleep(2000);
+  assert.equal(await prompted("Wrong provider"), 0, "the chat never got the prompt");
+  assert.equal((await posts()).length, 7);
+  console.log("ok: a choice made for another provider sends nothing");
+
   await Promise.all([owner.client.close(), mate.client.close()]);
 } catch (error) { failed = error; }
 finally {

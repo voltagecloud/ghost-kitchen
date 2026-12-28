@@ -41,6 +41,8 @@ const MAX_PAGES = 20;
 const MESSAGE_LIMIT = 200;
 const SPEAKER_BATCH = 8;
 const TIMEOUT_MS = 30_000;
+/** Paseo gives up on an `agent.open.before` hook after 30 seconds. */
+export const BORN_MS = 20_000;
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -95,7 +97,7 @@ export function parseState(text) {
 export function createSharedChats({
   owner, people = new Map(), bound, home = process.env.HOME,
   stateFile = path.join(process.env.PASEO_HOME ?? ".", "buzz-shared-chats.json"),
-  exec = run, now = Date.now, intervalMs = INTERVAL_MS, safetyMs = SAFETY_MS, retryMs = RETRY_MS, spawnStream = undefined, log = () => {},
+  exec = run, now = Date.now, intervalMs = INTERVAL_MS, safetyMs = SAFETY_MS, retryMs = RETRY_MS, bornMs = BORN_MS, spawnStream = undefined, log = () => {},
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
   const stop = new AbortController();
@@ -172,19 +174,36 @@ export function createSharedChats({
    * New workspace screen. It runs before the provider opens, so a throw stops
    * the creation and the first prompt is never sent.
    */
-  const born = ({ agentId, workspaceId, provider, cwd, background, metadata }) => {
-    const choice = metadata?.[SHARE_KEY];
+  const born = (request) => {
+    const choice = request.metadata?.[SHARE_KEY];
     if (!record(choice)) return;
-    return serialize(async () => {
-      // A choice from an earlier visit of the screen, or for another provider, is not a choice.
-      const stored = workspaceId ? (await paseo.workspaces.ref(workspaceId).refresh())?.metadata : null;
-      if (!workspaceId || stored?.[VISIT_KEY] !== choice.visit || provider !== choice.provider) return;
+    let expired = false, deadline;
+    const late = new Promise((_, reject) => { deadline = setTimeout(() => { expired = true; reject(new Error("timed out")); }, bornMs); });
+    return Promise.race([start(request, choice, () => expired), late]).finally(() => clearTimeout(deadline)).catch((error) => {
+      log(`shared chat not started: ${error?.message ?? error}`);
+      throw new Error("Sharing could not be turned on, so your message was not sent. Try again, or choose Private.");
+    });
+  };
+
+  const start = async ({ agentId, workspaceId, provider, cwd, background }, choice, expired) => {
+    // Paseo also opens an existing chat as a "create", with the metadata it was
+    // born with: on a provider switch, or with no session to resume. Its history
+    // is never shared, so only a chat the host does not know yet goes on.
+    if (await paseo.agents.ref(agentId).refresh()) return;
+    // A choice from an earlier visit of the screen is not a choice.
+    const stored = workspaceId ? (await paseo.workspaces.ref(workspaceId).refresh())?.metadata : null;
+    if (!workspaceId || stored?.[VISIT_KEY] !== choice.visit) return;
+    // The screen can still say Shared, so starting it private would mislead.
+    if (provider !== choice.provider) throw new Error("the choice was made for another provider");
+    await serialize(async () => {
+      if (expired()) return;
       await ensure();
       if (state.chats[agentId]) return;
       const workspace = !background && isNativeAssistant(provider) ? await workspaceOf({ cwd }) : null;
       if (workspace?.channel.toLowerCase() !== choice.channel) {
         throw new Error("This chat cannot be shared with the chosen workspace.");
       }
+      if (expired()) return;
       // An earlier try in this workspace that never posted was replaced by this one.
       for (const [id, chat] of Object.entries(state.chats)) if (chat.born === workspaceId && !chat.root && !chat.outbox.length) delete state.chats[id];
       reserve();
@@ -194,9 +213,8 @@ export function createSharedChats({
         seen: {}, injected: [], turns: [], outbox: [], inbox: [], born: workspaceId,
       };
       try { await save(); } catch (error) { delete state.chats[agentId]; throw error; }
-    }).catch((error) => {
-      log(`shared chat not started: ${error?.message ?? error}`);
-      throw new Error("Sharing could not be turned on, so your message was not sent. Try again, or choose Private.");
+      // The deadline passed while saving: this chat is not created.
+      if (expired()) { delete state.chats[agentId]; await save(); }
     });
   };
 

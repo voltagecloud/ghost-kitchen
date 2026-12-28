@@ -4,3 +4,7 @@
 export const SHARE_KEY = "buzz-chat-share";
 /** Workspace metadata, set anew on each visit of the New workspace screen and each project change. */
 export const VISIT_KEY = "buzz-chat-share-visit";
+
+/** A personal assistant provider, as `server/scrub.mjs` tells it. */
+export const isNativeAssistant = (provider) => provider === "claude" || provider === "codex" ||
+  (typeof provider === "string" && /^wa-[a-z2-7]{26}$/.test(provider));
