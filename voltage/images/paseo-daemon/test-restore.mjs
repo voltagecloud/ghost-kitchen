@@ -77,7 +77,11 @@ const option = (name) => args[args.indexOf(name) + 1];
 if (args[0] !== "import" || args[args.length - 2] !== "--") process.exit(2);
 const call = { provider: option("--provider"), cwd: option("--cwd"), sessionId: args[args.length - 1], password: process.env.PASEO_PASSWORD };
 fs.appendFileSync(process.env.RESTORE_FIXTURE + ".imports", JSON.stringify(call) + "\\n");
-if (spec.failImports.includes(call.sessionId)) process.exit(1);
+if (spec.hang === call.sessionId) return setInterval(() => {}, 1000);
+if (spec.failImports.includes(call.sessionId)) {
+  if (args.includes("--json")) fs.writeSync(2, JSON.stringify({ error: { code: "AGENT_IMPORT_FAILED", message: "synthetic rejection" } }));
+  process.exit(1);
+}
 const records = path.join(process.env.PASEO_HOME, "agents", "imported");
 fs.mkdirSync(records, { recursive: true });
 fs.writeFileSync(path.join(records, call.provider + "-" + call.sessionId + ".json"), JSON.stringify({ labels: { "buzz.restore": option("--label").split("=")[1] }, id: call.sessionId, provider: call.provider, persistence: { provider: call.provider, sessionId: call.sessionId } }));
@@ -455,6 +459,22 @@ try {
   assert.deepEqual(retries, [undefined, [id(1), id(2)]]);
   assert.deepEqual(launched, [id(0), id(1), id(2)]);
   assert.deepEqual(recovery.pending(), []);
+  // Exercise the subprocess wrapper with one slot left across two passes.
+  for (const timeout of [false, true]) {
+    const shared = await makeHome(`rejected-${timeout}`);
+    await setFixture(shared.home, timeout ? { hang: id(0) } : { failImports: [id(0)] });
+    const attempt = async (index) => (await restore({
+      admission: true, home: shared.home, paseoHome: shared.paseoHome,
+      limits: { ...LIMITS, importMs: timeout && !index ? 250 : 5000 },
+      providers: [{ id: "worker", sessions: [listing(2)[index]], env: shared.env }],
+      exec: (command, ...args) => command === "buzz"
+        ? { code: 0, stdout: JSON.stringify({ limit: 40, free: 1, contention: randomUUID() }) }
+        : run(command, ...args),
+    }))[0].state;
+    assert.equal(await attempt(0), "import_failed");
+    assert.equal(await attempt(1), timeout ? "capacity" : "imported");
+  }
+
   // An unresolved reservation keeps its slot while this pass's imports use the
   // others. Rows an older image left in `pending` hold none.
   for (const concurrency of [1, 2]) {

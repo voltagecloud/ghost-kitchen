@@ -73,16 +73,17 @@ function killGroup(child) {
 
 /**
  * Run a command in its own process group with `env`, capturing at most 1 MiB
- * of stdout. The group is killed at `timeoutMs`. Resolves `{code, stdout}`;
+ * of stdout and stderr each. Only complete stderr can prove a rejection;
  * code -1 when the command could not start or timed out.
  */
 export function run(command, args, timeoutMs, env = process.env, launch = spawn, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) { resolve({ notStarted: true, code: -1, stdout: "" }); return; }
     let child;
-    try { child = launch(command, args, { env, detached: true, stdio: ["ignore", "pipe", "ignore"] }); }
+    try { child = launch(command, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] }); }
     catch { resolve({ notStarted: true, code: -1, stdout: "" }); return; }
     let stdout = "";
+    let stderr = "", stderrBytes = 0;
     let timedOut = false;
     const stop = () => { timedOut = true; killGroup(child); };
     const timer = setTimeout(stop, Math.max(1, timeoutMs));
@@ -92,9 +93,14 @@ export function run(command, args, timeoutMs, env = process.env, launch = spawn,
     child.on("close", (code) => {
       done();
       killGroup(child);
-      resolve({ code: timedOut ? -1 : code, stdout });
+      resolve({ code: timedOut ? -1 : code, stdout, stderr });
     });
     if (!child.pid) { done(); resolve({ notStarted: true, code: -1, stdout }); return; }
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderrBytes += Buffer.byteLength(chunk);
+      stderr = stderrBytes <= LIMITS.maxLineBytes ? stderr + chunk : null;
+    });
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (stdout.length < LIMITS.maxLineBytes) stdout += chunk;
@@ -380,7 +386,7 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
             result.cwd = target;
             const restoreId = restoreIds.get(provider.id);
             const label = restoreId ? ["--label", `buzz.restore=${restoreId}`] : [];
-            const dispatch = () => exec("paseo", ["import", "--provider", provider.id, "--cwd", target, ...label, "--", sessionId],
+            const dispatch = () => exec("paseo", ["import", "--json", "--provider", provider.id, "--cwd", target, ...label, "--", sessionId],
               Math.min(limits.importMs, deadline - Date.now()), provider.env);
             const imported = await (claims ? claims.dispatch(provider.id, sessionId, dispatch) : dispatch());
             if (imported.code === 0) result.state = "imported";

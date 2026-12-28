@@ -333,9 +333,10 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
           continue;
         }
         if (recorded !== thread && !matches) continue;
-        // Another channel's mark refuses revival and recovery even when the
-        // recorded thread matches.
-        if ((recorded && recorded !== thread) || (foreign && (recorded !== thread || agent.archivedAt || recovering))) {
+        // A failed confirmation can leave a revived exact handle live. Never
+        // repair its conflicting channel on retry. A live /fresh route with
+        // a different handle can still repair the old channel mark.
+        if ((recorded && recorded !== thread) || (foreign && (exact || recorded !== thread || agent.archivedAt))) {
           // An alias can be bypassed by importing the exact root. A native
           // handle equal to the requested root would collide on reimport.
           moved ||= exact;
@@ -410,6 +411,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       budget.check();
       if (!live) throw new Error("Could not confirm the imported history. Try again.");
       agent = live.current;
+      if (isOrderUpManagedAgent(agent)) throw new Error("Worker binding changed. Try again.");
+      if (holdsSession(agent.persistence, root) && agent.metadata?.[CHANNEL_KEY] &&
+          agent.metadata[CHANNEL_KEY] !== channel) throw new Error("Worker binding changed. Try again.");
       const exact = sessionIdOf(agent.persistence);
       const ordinary = !worker && !imported && exact === sessionId && (exact === root || UUID.test(exact));
       if (agent.provider !== PROVIDER || (live.recorded ? live.recorded !== link :

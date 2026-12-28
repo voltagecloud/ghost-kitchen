@@ -292,6 +292,19 @@ test("an import that revives another thread's or channel's record is undone and 
   }
 });
 
+test("retry after a missing confirmation cannot adopt a foreign exact handle", async () => {
+  const metadata = { [THREAD_KEY]: link(), [CHANNEL_KEY]: other };
+  const f = await revivedLate(agent("stray", root, { archivedAt: ARCHIVED, metadata }));
+  const ref = f.paseo.agents.ref;
+  f.paseo.agents.ref = (id) => ({ ...ref(id), refresh: async () => null });
+  await assert.rejects(open(f), /Could not confirm the imported session. Retry/);
+  f.paseo.agents.ref = ref;
+  await assert.rejects(open(f), /moved to another thread/);
+  assert.deepEqual(f.marked, []);
+  assert.deepEqual(f.agents[0].metadata, metadata);
+  assert.equal(f.imports.length, 1);
+});
+
 test("an import that revives background work is undone", async () => {
   const f = await revivedLate(agent("job", root, { archivedAt: ARCHIVED, labels: { "order-up.run": "1" } }));
   await assert.rejects(open(f), /background Order Up worker/);
