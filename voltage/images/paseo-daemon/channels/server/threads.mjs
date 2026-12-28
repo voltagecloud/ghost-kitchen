@@ -11,6 +11,7 @@ import { rootWorkspace, run, threadRoot } from "./activity.mjs";
 import { CHANNEL_KEY, PROVIDER, importId, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
 import { IMPORT_KEY, bridgeProvider, enqueueBinding, liveBinding, readBudget, reusedProviders, workerKey } from "./handoffs.mjs";
 import { THREAD_KEY, storedThread } from "../shared/handoffs.mjs";
+import { createSessionRecords } from "./session-records.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,7 +19,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALIAS = /^buzz-acp:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const IMPORT_TIMEOUT_MS = 60_000;
 const AGENT_PAGE = 200;
-const AGENT_PAGES = 10;
+// A key that never changes, so activity cannot move a session past a cursor.
+const AGENT_SORT = [{ key: "created_at", direction: "asc" }];
+/** Every unarchived agent, background ones included. Archived history is not listed. */
+export const liveAgents = (paseo, cursor) => paseo.agents.list({
+  filter: { includeArchived: false, includeBackground: true }, sort: AGENT_SORT,
+  page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) },
+});
 const MAX_MEMBERS = 1000;
 const PROFILE_BATCH = 200;
 /** Requests that run CLI helpers at once, and requests that may wait for a slot. */
@@ -74,13 +81,14 @@ function parse(what, stdout) {
  * are refused. Paseo gives RPC handlers no cancellation, so a request runs
  * until its helpers finish; `close()` stops them all.
  */
-export function createThreads({ owner, exec = run, home = homedir(), providers = reusedProviders(), startupReceiptLookup }) {
+export function createThreads({ owner, exec = run, home = homedir(), providers = reusedProviders(), startupReceiptLookup, records }) {
   const opening = new Map();
   const reading = new Map();
   const waiting = [];
   const listeners = new Set();
   const reservations = new Set();
   const stopping = new AbortController();
+  records ??= createSessionRecords(path.join(process.env.PASEO_HOME ?? path.join(home, ".paseo"), "agents"), { signal: stopping.signal });
   let active = 0;
   let signer = null;
   const cli = (command, args, timeoutMs) => exec(command, args, timeoutMs, stopping.signal);
@@ -221,18 +229,31 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       if (--remaining < 0) throw new Error("Worker search incomplete. Try again.");
       return read(run);
     };
-    let moved = false, unresolved = false;
-    let cursor, archived = null;
-    for (let page = 0; page < AGENT_PAGES; page++) {
-      const listed = await read(() => paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } }));
-      const entries = [...(listed?.entries ?? [])];
-      // Reconcile the exact import before any timeline work. An unrelated
-      // stalled alias must not hide a committed session on a later page.
-      if (recovering) {
-        const exact = entries.find(({ agent }) => !agent.archivedAt &&
-          agent.persistence?.provider === PROVIDER && sessionIdOf(agent.persistence) === sessions[0]);
-        if (exact) return exact.agent;
-        entries.length = 0;
+    let moved = false, unresolved = false, revivable = true;
+    let cursor, archived = null, stored = false;
+    // Unarchived agents first; then only the records that name this thread.
+    const seen = new Set(), cursors = new Set();
+    for (;;) {
+      let listed, entries;
+      if (stored) {
+        const found = await read(() => records(sessions, thread));
+        // Unarchived now but absent above: it changed while we looked.
+        if (found.some((agent) => !agent.archivedAt && !seen.has(agent.id) && agent.persistence?.provider === PROVIDER)) {
+          throw new Error("Paseo did not list this thread's unarchived session. Retry to open it.");
+        }
+        entries = found.filter((agent) => agent.archivedAt).map((agent) => ({ agent }));
+      } else {
+        listed = await read(() => liveAgents(paseo, cursor));
+        entries = [...(listed?.entries ?? [])];
+        for (const { agent } of entries) seen.add(agent.id);
+        // Reconcile the exact import before any timeline work. An unrelated
+        // stalled alias must not hide a committed session on a later page.
+        if (recovering) {
+          const exact = entries.find(({ agent }) => !agent.archivedAt &&
+            agent.persistence?.provider === PROVIDER && sessionIdOf(agent.persistence) === sessions[0]);
+          if (exact) return exact.agent;
+          entries = [];
+        }
       }
       const priority = ({ agent }) => storedThread(agent) === thread || sessions.includes(sessionIdOf(agent?.persistence));
       if (worker) entries.sort((a, b) => Number(priority(b)) - Number(priority(a)));
@@ -307,7 +328,10 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         if (recorded !== thread && (recorded || (agent.metadata?.[CHANNEL_KEY] && agent.metadata[CHANNEL_KEY] !== channel))) {
           // An alias can be bypassed by importing the exact root. A native
           // handle equal to the requested root would collide on reimport.
-          moved ||= sessionIdOf(handle) === sessions[0] || handle.nativeHandle === sessions[0];
+          const exact = sessionIdOf(handle) === sessions[0] || handle.nativeHandle === sessions[0];
+          moved ||= exact;
+          // Paseo would pick any archived record of this handle to revive.
+          if (exact && agent.archivedAt) revivable = false;
           continue;
         }
         if (!agent.archivedAt) return agent;
@@ -316,15 +340,23 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         if (!revive || sessionIdOf(handle) === sessions[0]) archived ??= agent;
         else if (handle.nativeHandle === sessions[0]) moved = true;
       }
-      if (!listed?.pageInfo?.hasMore) {
-        if (unresolved) throw new Error("Worker binding unavailable. Try again.");
-        if (moved && !archived) throw new Error("This session has moved to another thread. Refresh the handoff.");
-        return archived;
+      if (!stored && listed?.pageInfo?.hasMore) {
+        cursor = listed.pageInfo.nextCursor;
+        if (!cursor || cursors.has(cursor)) throw new Error("the Paseo agent list did not advance; retry");
+        cursors.add(cursor);
+        continue;
       }
-      cursor = listed.pageInfo.nextCursor;
-      if (!cursor) throw new Error("the Paseo agent list did not advance");
+      if (recovering) return null;
+      if (!stored) {
+        stored = true;
+        continue;
+      }
+      if (unresolved) throw new Error("Worker binding unavailable. Try again.");
+      if (moved && (!archived || (revive && !revivable))) {
+        throw new Error("This session has moved to another thread. Refresh the handoff.");
+      }
+      return archived;
     }
-    throw new Error(`more than ${AGENT_PAGES * AGENT_PAGE} Paseo agents; archive old sessions and retry`);
   };
 
   /**
@@ -437,7 +469,17 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       // The daemon may have committed before a timeout, or another client won.
       // Either way, a newly visible session consumes capacity.
       const raced = await findAgent(paseo, sessions, channel, worker, revive, { recovering: true }).catch(() => null);
-      if (raced) return finish(paseo, raced, channel, false, sessionIdOf(raced.persistence), event, worker, change);
+      if (raced) {
+        const recorded = storedThread(raced);
+        // A guard refusal can name a session that /fresh has since moved.
+        if (recorded && recorded !== `buzz://message?channel=${channel}&id=${root}` && /already imported/i.test(error.message)) {
+          throw new Error("This session has moved to another thread. Refresh the handoff.");
+        }
+        return finish(paseo, raced, channel, false, sessionIdOf(raced.persistence), event, worker, change);
+      }
+      if (/already imported/i.test(error.message)) {
+        throw new Error(`${error.message}; it could not be matched to this thread yet. Retry, or refresh the handoff.`);
+      }
       throw error;
     }
     return finish(paseo, { id: agentId, metadata: found?.metadata ?? null }, channel, true, sessionId, event, worker, change);
@@ -518,6 +560,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       if (reserve) reservations.add(reserve);
       return () => { listeners.delete(listener); reservations.delete(reserve); };
     },
+
+    /** The stored records that name these handles or this thread. */
+    records,
 
     /** The bound channels, owned and shared: `[{channel, directory, ...}]`. */
     bound: listWorkspaces,

@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentRecords } from "./channels/server/agent-records.mjs";
 export { agentRecords };
-import { boundedRead, MAX_RECORDS, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./channels/server/bridge-capacity.mjs";
+import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./channels/server/bridge-capacity.mjs";
 import { isBuzzProvider, isThreadsProvider } from "./providers.mjs";
 
 export const LIMITS = Object.freeze({
@@ -316,7 +316,7 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
     }
     return results;
   };
-  let budget = limits.maxImports;
+  let budget = limits.maxImports, free = Infinity;
   try {
     await boundedRead(signal => pool(pending, limits.concurrency, async item => {
       signal.throwIfAborted();
@@ -328,7 +328,8 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
       const remaining = deadline - Date.now();
       const capacity = await boundedRead(signal => bridgeCapacity((command, args, timeout) =>
         exec(command, args, Math.min(timeout, remaining), undefined, undefined, signal)), remaining);
-      budget = Math.min(budget, capacity?.free ?? 0);
+      free = Math.min(free, capacity?.free ?? 0);
+      budget = Math.min(budget, free);
     }
   } catch (error) {
     return deferPending(error);
@@ -368,12 +369,11 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
             break;
           }
         }
-        const reserved = claims?.reconcile(records.sessions) ?? 0;
-        budget = Math.min(budget, MAX_RECORDS - records.total - reserved);
+        claims?.reconcile(records.sessions);
         await pool(queue.slice(i, i + limits.concurrency), limits.concurrency, async ({ provider, sessionId, target, result }) => {
           if (restoreIds.has(provider.id) && records.providers.has(provider.id)) result.state = "not_fresh";
           else if (records.sessions.has(`${provider.id}\0${sessionId}`)) result.state = "known";
-          else if (budget <= 0) result.state = admission ? "capacity" : "over_limit";
+          else if (budget <= 0 || claims?.others(`${provider.id}\0${sessionId}`) >= free) result.state = admission ? "capacity" : "over_limit";
           else if (Date.now() >= deadline) result.state = "deadline";
           else {
             budget--;

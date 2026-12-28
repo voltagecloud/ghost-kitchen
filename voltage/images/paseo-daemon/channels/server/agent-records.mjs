@@ -1,10 +1,7 @@
 import { readdir, stat } from "node:fs/promises";
 import { MAX_READ_BYTES, listRecordDirectory, recordSource } from "./record-source.mjs";
 import path from "node:path";
-import { MAX_RECORDS } from "./bridge-capacity.mjs";
 import { sessionIdOf } from "../shared/threads.mjs";
-
-export class HistoryLimitExceeded extends Error {}
 
 /**
  * What the daemon's agent records in `agentsDir` say, archived ones
@@ -18,10 +15,7 @@ export async function agentRecords(agentsDir, list = readdir, signal, restoreIds
   const providers = new Set();
   const live = new Map();
   const files = [];
-  const add = file => {
-    if (files.length >= MAX_RECORDS) throw new HistoryLimitExceeded("Paseo history exceeds the automatic scan budget");
-    files.push(file);
-  };
+  const add = file => files.push(file);
   let entries = [];
   try { entries = await listRecordDirectory(list, agentsDir, signal); }
   catch (error) {

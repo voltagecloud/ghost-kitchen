@@ -7,7 +7,6 @@ const configuredMaxBridges = Number.parseInt(process.env.BUZZ_MAX_BRIDGES ?? "",
 export const MAX_BRIDGES = Number.isInteger(configuredMaxBridges) && configuredMaxBridges > 0
   ? configuredMaxBridges
   : 10000;
-export const MAX_RECORDS = 2000;
 
 // Race only reads. The losing continuation has no journal or dispatch access.
 export async function boundedRead(read, timeoutMs = 10_000, stop) {
@@ -49,6 +48,16 @@ export async function bridgeCapacity(exec, signal) {
 // before dispatch. Never age them out based on elapsed time.
 const digest = (key) => createHash("sha256").update(key).digest("hex");
 
+// The daemon answered that its import failed, so it cannot commit later. A lost
+// connection or a timeout says nothing about that, and keeps the reservation.
+function daemonRejected(result) {
+  if (result.code !== 1) return false;
+  try {
+    const { code, message } = JSON.parse(result.stderr).error;
+    return code === "AGENT_IMPORT_FAILED" && !/daemon client|connection|transport|time(d )?out|no response/i.test(message);
+  } catch { return false; }
+}
+
 export async function withImportLock(paseoHome, work) {
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(`${paseoHome}/buzz-import-lock.sqlite`);
@@ -58,7 +67,10 @@ export async function withImportLock(paseoHome, work) {
     journal = new DatabaseSync(`${paseoHome}/buzz-import-pending.sqlite`);
     journal.exec("CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY)");
     const remove = journal.prepare("DELETE FROM pending WHERE id = ?");
+    const others = journal.prepare("SELECT count(*) AS n FROM pending WHERE id != ?");
     return await work({
+      /** Slots held by attempts for other sessions; a retry reuses its own. */
+      others: (key) => others.get(digest(key)).n,
       reconcile(sessions) {
         const pending = new Set(journal.prepare("SELECT id FROM pending").all().map(row => row.id));
         for (const session of sessions) {
@@ -80,7 +92,7 @@ export async function withImportLock(paseoHome, work) {
             confirmed = typeof id === "string" && !!id;
           } catch { confirmed = false; }
         }
-        if (confirmed || (changes && result.notStarted)) remove.run(id);
+        if (confirmed || (changes && (result.notStarted || daemonRejected(result)))) remove.run(id);
         return result;
       },
     });

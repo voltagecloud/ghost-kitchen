@@ -7,6 +7,7 @@ import { createThreads } from "./channels/server/threads.mjs";
 import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE as DEFAULT_MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
 import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
 import { PROVIDER } from "./channels/shared/threads.mjs";
+import { fakeRecords } from "./test-fixtures/session-records.mjs";
 
 const MAX_LIVE = 40;
 
@@ -96,7 +97,7 @@ async function fixture({ listing, viewer = owner } = {}) {
       ref: (id) => ({ async setMetadata(patch) { f.onMetadata?.(f.agents.find((agent) => agent.id === id)); Object.assign(f.agents.find((agent) => agent.id === id).metadata, patch); } }),
     },
   };
-  f.threads = createThreads({ owner: viewer, exec: f.exec, home });
+  f.threads = createThreads({ records: fakeRecords(() => f.agents), owner: viewer, exec: f.exec, home });
   f.watch = (options = {}) => {
     const watch = createThreadWatch({
       owner: viewer, providers: async () => ({ worker: { extends: "acp", command: ["buzz", "acp-bridge"] } }), threads: f.threads, stateFile: f.stateFile, exec: f.exec, now: () => f.clock, intervalMs: 3_600_000, maxLive: MAX_LIVE,
@@ -204,20 +205,23 @@ test("native chats leave room for a thread and restart does not duplicate it", a
 
 test("an incomplete agent scan retains work and warns once until recovery", async () => {
   const f = await fixture();
-  f.live(2001, "claude");
+  f.live(201, "claude");
   const root = f.root(owned, NOW - 1);
+  const list = f.paseo.agents.list;
+  let stuck = true;
+  f.paseo.agents.list = async query => stuck
+    ? { entries: [{ agent: f.agents[0] }], pageInfo: { hasMore: true, nextCursor: "200" } } : list(query);
   const watch = f.watch();
   await settle(watch);
   assert.equal(f.imports.length, 0);
-  assert.equal(f.logs.filter((line) => line.includes("scan limit")).length, 1);
+  assert.equal(f.logs.filter((line) => line.includes("cannot count sessions")).length, 1);
   assert.ok(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root]);
-  f.agents[0].archivedAt = "x";
   for (let i = 0; i < 6; i++) {
     f.clock += 3600_000;
     await watch.tick();
   }
   assert.deepEqual(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root], { at: NOW - 1 });
-  f.agents.length = 105;
+  stuck = false;
   await settle(watch);
   await watch.close();
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
@@ -225,7 +229,7 @@ test("an incomplete agent scan retains work and warns once until recovery", asyn
 
 test("expired work is pruned while a newer root waits at capacity", async () => {
   const f = await fixture();
-  f.live(2001, "claude");
+  f.live(MAX_LIVE);
   f.root(owned, NOW - 1);
   const watch = f.watch();
   await settle(watch);
@@ -411,6 +415,7 @@ test("failed imports wait for their retry deadline, also at capacity", async () 
   let fail = true, tries = 0;
   const real = f.exec;
   f.threads = createThreads({
+    records: fakeRecords(() => f.agents),
     owner, home,
     exec: async (command, args) => {
       if (command === "paseo") tries++;
@@ -510,7 +515,6 @@ test("a truncated steady-state read keeps a continuation for the unread roots", 
 
 for (const [limit, count, provider] of [
   ["bridge budget", MAX_LIVE - 1, "worker"],
-  ["session scan limit", 1999, "claude"],
 ]) {
   test(`a created session consumes the last slot despite metadata failure (${limit})`, async () => {
     const f = await fixture();
@@ -534,6 +538,19 @@ for (const [limit, count, provider] of [
     assert.deepEqual(f.imports.map(({ sessionId }) => sessionId), [first, waiting]);
   });
 }
+
+for (const count of [1999, 2000, 2001, 2085, 10_001]) test(`${count} native sessions, mostly archived or live, never limit imports`, async () => {
+  for (const archived of [true, false]) {
+    const f = await fixture();
+    f.live(count, "claude");
+    if (archived) f.agents.forEach((agent, i) => { if (i % 4) agent.archivedAt = "x"; });
+    const roots = [f.root(owned, NOW - 1), f.root(owned, NOW - 2)];
+    const watch = f.watch();
+    await settle(watch);
+    await watch.close();
+    assert.deepEqual(f.imports.map((entry) => entry.sessionId), roots);
+  }
+});
 
 test("after capacity returns an existing chat leaves the free slot for a queued root", async () => {
   const f = await fixture();
@@ -572,6 +589,7 @@ for (const mode of ["normal", "stalled alias", "moved"]) test(`a timed-out impor
     return new Promise(() => {});
   } } };
   f.threads = createThreads({
+    records: fakeRecords(() => f.agents),
     owner, home,
     exec: async (command, args) => {
       const result = await f.exec(command, args);
@@ -627,6 +645,7 @@ test("a reopen wins slot 40 and exits before recheck: the root survives contenti
   const root = f.root(owned, NOW - 1);
   let races = 0;
   f.threads = createThreads({
+    records: fakeRecords(() => f.agents),
     owner, home,
     exec: async (command, args) => {
       if (command === "paseo" && races < 6) {
@@ -654,7 +673,7 @@ test("a reopen wins slot 40 and exits before recheck: the root survives contenti
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
 });
 
-test("managed admission fails closed on an invalid snapshot and still stops at 2000 records", async () => {
+test("managed admission fails closed on an invalid snapshot and counts slots, not records", async () => {
   const f = await fixture();
   const capacity = { free: 41 };
   f.root(owned, NOW - 1);
@@ -662,81 +681,88 @@ test("managed admission fails closed on an invalid snapshot and still stops at 2
   const watch = managed(f, capacity);
   await settle(watch);
   assert.equal(f.imports.length, 0);
-  f.live(1999, "claude");
+  f.live(2500, "claude");
+  capacity.free = 0;
+  await settle(watch);
+  assert.equal(f.imports.length, 0);
   capacity.free = 40;
   await settle(watch);
   await watch.close();
-  assert.equal(f.imports.length, 1);
-  assert.equal(f.agents.length, 2000);
+  assert.equal(f.imports.length, 2);
 });
 
-test("restore and watcher share the final record at 1999 and preserve queued work", async () => {
+test("restore and watcher share the final bridge slot and preserve queued work", async () => {
   const { restore } = await import("./restore.mjs");
-  const { mkdir, link } = await import("node:fs/promises");
   const f = await fixture();
-  const dir = join(f.dir, "agents");
-  await mkdir(dir);
-  const record = join(dir, "0.json");
-  await writeFile(record, JSON.stringify({ provider: "claude" }));
-  for (let i = 1; i < 1999; i++) await link(record, join(dir, `${i}.json`));
-  f.live(1999, "claude");
+  await history(f, 2085);
   const root = f.root(owned, NOW - 1);
   const capacity = { free: 0 };
   const watch = managed(f, capacity);
   await watch.tick();
-  capacity.free = 2;
+  capacity.free = 1;
   let attempts = 0;
   const results = await restore({
     admission: true, home: f.dir, paseoHome: f.dir,
     providers: [{ id: "worker", sessions: [{ sessionId: "restored", updated: NOW }] }],
     exec: async (command) => {
-      if (command === "buzz") return ok({ free: 2, limit: 40, contention: owned });
+      if (command === "buzz") return ok({ free: 1, limit: 40, contention: owned });
       attempts++;
-      // Restore owns the record reservation but has not committed it yet.
+      // Restore holds the writer lock and has not committed yet.
       await watch.tick();
-      f.live(1);
       return ok({});
     },
   });
   assert.equal(results[0].state, "imported");
   assert.equal(attempts, 1);
-  await settle(watch);
-  assert.equal(f.agents.length, 2000);
   assert.equal(f.imports.length, 0);
   assert.ok(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root]);
-  f.agents.shift();
   await settle(watch);
   await watch.close();
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
 });
 
-test("a timed-out import still owns record 2000 across watcher restart until the daemon commits", async () => {
+test("a timed-out import still owns the last slot across watcher restart until the daemon commits", async () => {
   const f = await fixture();
-  f.live(1999, "claude");
   const late = f.root(owned, NOW - 1);
   const waiting = f.root(owned, NOW - 2);
   let commit;
   const attempts = [];
-  f.threads = createThreads({ owner, home, exec: async (command, args) => {
+  f.threads = createThreads({ records: fakeRecords(() => f.agents), owner, home, exec: async (command, args) => {
     if (command !== "paseo" || commit) return f.exec(command, args);
     attempts.push(args.at(-1));
     commit = () => f.exec(command, args);
     return { code: -1, stdout: "", stderr: "timeout" };
   } });
-  const watch = managed(f, { free: 40 });
+  const watch = managed(f, { free: 1 });
   await watch.tick();
   await watch.close();
-  const restarted = managed(f, { free: 40 });
+  const restarted = managed(f, { free: 1 });
   await settle(restarted);
   assert.deepEqual(attempts, [late]);
   assert.equal(f.imports.length, 0);
   await commit();
   await settle(restarted);
-  assert.equal(f.agents.length, 2000);
-  f.agents.shift();
-  await settle(restarted);
   await restarted.close();
   assert.deepEqual(f.imports.map(i => i.sessionId), [late, waiting]);
+});
+
+test("only a daemon-reported import failure releases its slot", async () => {
+  const { withImportLock } = await import("./channels/server/bridge-capacity.mjs");
+  const f = await fixture();
+  const failed = (code, message) => ({ code: 1, stderr: JSON.stringify({ error: { code, message } }) });
+  await withImportLock(f.dir, async claims => {
+    const attempt = (id, result) => claims.dispatch(PROVIDER, id, async () => result);
+    await attempt("refused", failed("AGENT_IMPORT_FAILED", "Failed to import agent: all 40 Buzz bridges are in use"));
+    assert.equal(claims.reconcile([]), 0);
+    await attempt("closed", failed("AGENT_IMPORT_FAILED", "Failed to import agent: Daemon client closed"));
+    await attempt("slow", failed("DAEMON_REQUEST_TIMEOUT", "No response"));
+    await attempt("killed", { code: -1, stderr: "" });
+    assert.equal(claims.reconcile([]), 3);
+    assert.equal(claims.others(`${PROVIDER}\0closed`), 2, "a retry reuses its own slot");
+    // A later refusal does not settle the earlier uncertain attempt.
+    await attempt("killed", failed("AGENT_IMPORT_FAILED", "Failed to import agent: refused"));
+    assert.equal(claims.reconcile([]), 3);
+  });
 });
 
 async function restoreSessions(f, ids, dispatch) {
@@ -785,19 +811,16 @@ test("a rejected restore lane retains the lock until the sibling finishes", asyn
   assert.equal((await restoreSessions(f, ["other"], () => ok({})))[0].state, "imported");
 });
 
-test("restore timeout reserves the last record against watcher dispatch until visible", async () => {
+test("restore timeout reserves the last slot against watcher dispatch until visible", async () => {
   const f = await fixture();
-  f.live(1999, "claude");
   const root = f.root(owned, NOW - 1);
   const results = await restoreSessions(f, ["s0"], () => ({ code: -1 }));
   assert.equal(results[0].state, "import_failed");
-  const watch = managed(f, { free: 40 });
+  const watch = managed(f, { free: 1 });
   await settle(watch);
   assert.equal(f.imports.length, 0);
-  f.live(1, "worker");
-  await settle(watch);
-  assert.equal(f.agents.length, 2000);
-  f.agents.shift();
+  f.agents.push({ id: "restored", persistence: { provider: "worker", sessionId: "s0" } });
+  f.clock += 60_000;
   await settle(watch);
   await watch.close();
   assert.deepEqual(f.imports.map(i => i.sessionId), [root]);
@@ -815,14 +838,14 @@ async function history(f, count) {
 
 const freeSlot = () => ok({ free: 1, limit: 40, contention: owned });
 
-test("restore counts native creation before or during its probe, and imports once without it", async () => {
+test("restore sees its session created before or during its probe, and imports once without it", async () => {
   const { restore } = await import("./restore.mjs");
   const { rm } = await import("node:fs/promises");
   const f = await fixture();
-  const dir = await history(f, 1999);
+  const dir = await history(f, 2085);
   for (const timing of ["during", "before", "never"]) {
     const file = join(dir, "last.json");
-    const native = () => writeFile(file, JSON.stringify({ provider: "claude" }));
+    const native = () => writeFile(file, JSON.stringify({ persistence: { provider: "worker", sessionId: "retry" } }));
     if (timing === "before") await native();
     let attempts = 0;
     const [result] = await restore({
@@ -834,13 +857,11 @@ test("restore counts native creation before or during its probe, and imports onc
           return freeSlot();
         }
         attempts++;
-        await writeFile(join(dir, "worker.json"), JSON.stringify({ provider: "worker" }));
         return ok({});
       },
     });
     assert.equal(attempts, Number(timing === "never"), timing);
-    assert.equal(result.state, attempts ? "imported" : "capacity");
-    assert.equal((await readdir(dir)).length, 2000);
+    assert.equal(result.state, attempts ? "imported" : "known");
     if (!attempts) await rm(file);
   }
 });
@@ -848,7 +869,7 @@ test("restore counts native creation before or during its probe, and imports onc
 test("a moved hex alias does not block older managed imports, and is rechecked under the lock", async () => {
   for (const changed of [false, true, "full"]) {
     const f = await fixture();
-    if (changed === "full") f.live(1998, "claude");
+    if (changed === "full") f.live(10_000, "claude");
     const original = hex(84), moved = hex(85);
     const root = f.root(owned, NOW - 1, owner);
     f.events[owned][0].tags.push(["d", `buzz-acp:${original}`]);
@@ -870,14 +891,13 @@ test("a moved hex alias does not block older managed imports, and is rechecked u
     } });
     await settle(watch);
     await watch.close();
-    assert.deepEqual(f.imports.map(item => item.sessionId), changed === "full" ? [] : changed ? [older] : [root, older]);
+    assert.deepEqual(f.imports.map(item => item.sessionId), changed === true ? [older] : [root, older]);
   }
 });
 
 test("watcher recounts after the final probe, including native and same-thread creation", async () => {
   for (const same of [false, true, "alias"]) {
     const f = await fixture();
-    if (!same) f.live(1999, "claude");
     const root = f.root(owned, NOW - 1, owner);
     if (same === "alias") f.events[owned][0].tags.push(["d", `buzz-acp:${shared}`]);
     let probes = 0;
@@ -888,9 +908,8 @@ test("watcher recounts after the final probe, including native and same-thread c
           provider: PROVIDER, sessionId: "encoded", metadata: { pluginProviderPersistence: { data: { sessionId: shared } } },
         } });
         else if (same) f.agents.push({ id: "manual", persistence: { provider: PROVIDER, sessionId: root } });
-        else f.live(1, "claude");
       }
-      return freeSlot();
+      return !same && probes === 2 ? ok({ free: 0, limit: 40, contention: owned }) : freeSlot();
     } });
     await watch.tick();
     await watch.close();
@@ -933,7 +952,7 @@ test("a watcher timeout followed by a plugin record leaves restore the last slot
   const root = f.root(owned, NOW - 1);
   const dir = await history(f, 1998);
   let attempts = 0;
-  f.threads = createThreads({ owner, home, exec: async (cmd, args) => {
+  f.threads = createThreads({ records: fakeRecords(() => f.agents), owner, home, exec: async (cmd, args) => {
     if (cmd !== "paseo") return f.exec(cmd, args);
     attempts++;
     return { code: -1, stdout: "", stderr: "timeout" };
@@ -955,7 +974,7 @@ test("failed CLI spawn leaves the last record retryable", async () => {
   f.live(1999, "claude");
   f.root(owned, NOW - 1);
   let first = true;
-  f.threads = createThreads({ owner, home, exec: async (cmd, args) => {
+  f.threads = createThreads({ records: fakeRecords(() => f.agents), owner, home, exec: async (cmd, args) => {
     if (cmd !== "paseo" || !first) return f.exec(cmd, args);
     first = false;
     return run(join(f.dir, "missing"), []);
@@ -969,21 +988,24 @@ test("failed CLI spawn leaves the last record retryable", async () => {
   assert.equal(f.imports.length, 1);
 });
 
-test("fallback inbox import sees a native record created during its probe", async () => {
+test("fallback inbox import ignores history and waits only for a held slot", async () => {
   const { createInboxPush } = await import("./channels/server/inbox.mjs");
+  const { withImportLock } = await import("./channels/server/bridge-capacity.mjs");
   const f = await fixture();
-  const dir = await history(f, 1999);
+  const dir = await history(f, 2085);
+  await withImportLock(f.dir, claims => claims.dispatch(PROVIDER, "other", async () => ({ code: -1 })));
   let imports = 0;
   const push = createInboxPush({ admission: true, paseoHome: f.dir, delays: [], exec: async (command, args) => {
-    if (command === "buzz") {
-      await writeFile(join(dir, "native.json"), JSON.stringify({ provider: "claude" }));
-      return freeSlot();
-    }
-    if (args[0] === "import") imports++;
+    if (command === "buzz") return freeSlot();
+    if (args[0] === "import") { imports++; return ok({ agentId: "00000000-0000-4000-8000-000000000001" }); }
     return ok([]);
   } });
-  await assert.rejects(push({}), /inbox import deferred/);
+  const item = { mentioning_author: hex(1), mentioned_key: hex(2), channel: owned, preview: "hi" };
+  await assert.rejects(push(item), /inbox import deferred/);
   assert.equal(imports, 0);
+  await writeFile(join(dir, "other.json"), JSON.stringify({ persistence: { provider: PROVIDER, sessionId: "other" } }));
+  await push(item);
+  assert.equal(imports, 1);
 });
 
 test("a stalled final history read releases restore's lock without a late dispatch", { timeout: 3000 }, async () => {
@@ -1038,10 +1060,10 @@ test("spawn without pipes frees only a new claim and consumes the delayed error"
   await new Promise(resolve => setImmediate(resolve));
 });
 
-test("restore sees an archived native record created during working directory resolution", async () => {
+test("restore sees its archived record created during working directory resolution", async () => {
   const { restore, importCwd } = await import("./restore.mjs");
   const f = await fixture();
-  const dir = await history(f, 1999);
+  const dir = await history(f, 2085);
   const entered = Promise.withResolvers(), resume = Promise.withResolvers();
   const calls = [];
   const pass = restore({
@@ -1056,16 +1078,16 @@ test("restore sees an archived native record created during working directory re
   });
   await entered.promise;
   assert.deepEqual(calls, []);
-  await writeFile(join(dir, "native.json"), JSON.stringify({ provider: "claude", archivedAt: "2026-01-01" }));
+  await writeFile(join(dir, "native.json"), JSON.stringify({ archivedAt: "2026-01-01", persistence: { provider: "worker", sessionId: "retry" } }));
   resume.resolve();
-  assert.equal((await pass)[0].state, "capacity");
+  assert.equal((await pass)[0].state, "known");
   assert.deepEqual(calls, ["buzz"]);
 });
 
 test("later restore lanes recount after the previous pair and a native writer commit", async () => {
-  const { restore, failures } = await import("./restore.mjs");
+  const { restore } = await import("./restore.mjs");
   const f = await fixture();
-  const dir = await history(f, 1997);
+  const dir = await history(f, 2085);
   const launched = [];
   const results = await restore({
     admission: true, home: f.dir, paseoHome: f.dir,
@@ -1074,35 +1096,19 @@ test("later restore lanes recount after the previous pair and a native writer co
       if (command === "buzz") return ok({ free: 3, limit: 40, contention: owned });
       const sessionId = args.at(-1);
       launched.push(sessionId);
-      if (sessionId === "first") await writeFile(join(dir, "native.json"), JSON.stringify({ provider: "claude" }));
-      await writeFile(join(dir, sessionId + ".json"), JSON.stringify({ persistence: { provider: "worker", sessionId } }));
+      if (sessionId === "first") await writeFile(join(dir, "native.json"), JSON.stringify({ persistence: { provider: "worker", sessionId: "waiting" } }));
       return ok({});
     },
   });
   assert.deepEqual(launched, ["first", "second"]);
-  assert.equal((await readdir(dir)).length, 2000);
-  assert.equal(results[2].state, "capacity");
-  assert.deepEqual(failures(results).get("worker").sessions.map(s => s.sessionId), ["waiting"]);
+  assert.equal(results[2].state, "known");
 });
 
-test("an independent native commit after dispatch can cross 2000 and further automatic work defers", async () => {
+test("history of 10,000 records never defers restore", async () => {
   const f = await fixture();
-  const dir = await history(f, 1999);
-  const dispatched = Promise.withResolvers(), commit = Promise.withResolvers();
-  const pass = restoreSessions(f, ["inflight"], async sessionId => {
-    dispatched.resolve();
-    await commit.promise;
-    await writeFile(join(dir, "import.json"), JSON.stringify({ persistence: { provider: "worker", sessionId } }));
-    return ok({});
-  });
-  await dispatched.promise;
-  await writeFile(join(dir, "native.json"), JSON.stringify({ provider: "claude" }));
-  commit.resolve();
-  assert.equal((await pass)[0].state, "imported");
-  assert.equal((await readdir(dir)).length, 2001);
-  let launches = 0;
-  await assert.rejects(restoreSessions(f, ["later"], () => { launches++; return ok({}); }), /scan budget/);
-  assert.equal(launches, 0);
+  await history(f, 10_001);
+  const results = await restoreSessions(f, ["one", "two", "three"], () => ok({}));
+  assert.deepEqual(results.map(r => r.state), ["imported", "imported", "imported"]);
 });
 
 test("incomplete records defer restore until the duplicate can be identified", async () => {
@@ -1229,7 +1235,7 @@ for (const stage of ["recount", "contention"]) test(`shutdown cancels stalled ${
   const f = await fixture();
   const root = f.root(owned, NOW - 1);
   const entered = Promise.withResolvers();
-  f.threads = createThreads({ owner, home, exec: (cmd, args) =>
+  f.threads = createThreads({ records: fakeRecords(() => f.agents), owner, home, exec: (cmd, args) =>
     cmd === "paseo" ? { code: 1, stdout: "", stderr: "provider exited" } : f.exec(cmd, args) });
   let probes = 0;
   const watch = f.watch({ admission: true, exec: (cmd, args, timeout, signal) => {
@@ -1456,4 +1462,25 @@ test("three member instances discover shared conversations without mentions, eve
   assert.equal(clients[2].f.reads.length, before);
   assert.equal(clients[3].f.reads.length, 0);
   assert.deepEqual(clients.map(({ f }) => f.imports.length), [3, 3, 2, 0]);
+});
+
+test("many missing roots across two channels all import despite a large history", async () => {
+  const f = await fixture();
+  f.live(2085, "claude");
+  f.agents.forEach((agent, i) => { if (i < 1544) agent.archivedAt = "x"; });
+  const channels = f.listing;
+  f.listing = () => [...channels(), { slug: "other", directory: "other", channel: "99999999-9999-4999-8999-999999999999" }];
+  const second = "99999999-9999-4999-8999-999999999999";
+  f.events[second] = [];
+  for (let i = 0; i < 25; i++) { f.root(owned, NOW - 100 - i); f.root(second, NOW - 200 - i); }
+  const capacity = { free: 0 };
+  const watch = managed(f, capacity);
+  await watch.tick();
+  assert.equal(f.imports.length, 0);
+  capacity.free = 40;
+  f.clock += 3600_000;
+  await settle(watch);
+  await watch.close();
+  assert.equal(new Set(f.imports.map((entry) => entry.sessionId)).size, 50);
+  assert.equal(f.imports.length, 50);
 });

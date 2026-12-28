@@ -1108,6 +1108,10 @@ node --test "$(dirname "$0")/test-workspace-create.mjs"
 node --test "$(dirname "$0")/test-workspace-roster.mjs"
 node "$(dirname "$0")/test-threads.mjs"
 node --test "$(dirname "$0")/test-thread-watch.mjs"
+node --test "$(dirname "$0")/test-thread-sessions.mjs"
+docker run --rm --network none --tmpfs /tmp \
+  -v "$(cd "$(dirname "$0")" && pwd):/tmp/guard-tests:ro" --entrypoint node "$IMAGE" \
+  /tmp/guard-tests/test-import-guard.mjs /usr/local/lib/node_modules/@getpaseo/server
 node "$(dirname "$0")/test-speakers.mjs"
 node "$(dirname "$0")/test-downloads.mjs"
 node "$(dirname "$0")/test-status.mjs"

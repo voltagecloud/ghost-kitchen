@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { createCatchupStore } from "./channels/server/catchup.mjs";
+import { createThreads } from "./channels/server/threads.mjs";
 
 // Offline browser validation for CatchupBoardScreen (`channels/client/catchup-board.tsx`).
 // Bundles the REAL CatchupBoardScreen with React DOM + CSS-mapped React Native primitives
@@ -582,7 +583,7 @@ after(async () => {
   }
 });
 
-async function createSession({ bundlePath, viewport, hasTouch = false, initialActivity, initialInbox, initialOrderUpMode = "unavailable" }) {
+async function createSession({ openThread, bundlePath, viewport, hasTouch = false, initialActivity, initialInbox, initialOrderUpMode = "unavailable" }) {
   const stateDir = await mkdtemp(join(root, "state-"));
   const stateFile = join(stateDir, "buzz-catchup-state.json");
 
@@ -629,6 +630,7 @@ async function createSession({ bundlePath, viewport, hasTouch = false, initialAc
     if (name === "channels.catchup.uncheck") return await store.uncheck(input);
     if (name === "thread.open") {
       threadOpens.push(input);
+      if (openThread) return openThread(input);
       return { agentId: `agent-${input.root}` };
     }
     throw new Error(`Unexpected RPC: ${name}`);
@@ -1006,6 +1008,50 @@ test("phone (390x844, touch): >=44px tap targets, zero overflow, persona groupin
     }
 
     assert.deepEqual(session.pageErrors, [], `unexpected page errors: ${session.pageErrors.join("; ")}`);
+  } finally {
+    await session.close();
+  }
+});
+
+test("By channel Open keeps a failed thread unread, then opens its live session among 2,001 others", { skip, timeout: 45_000 }, async () => {
+  const ok = (value) => ({ code: 0, stdout: JSON.stringify(value) });
+  const threads = createThreads({ owner: OWNER, records: async () => [], exec: async (command, args) => {
+    assert.equal(command, "buzz", "must not dispatch an import");
+    if (args[0] === "paseo") return ok({ workspaces: [{ slug: "ops-triage", directory: "ops-triage", channel: CH_OPS, name: "Ops" }], shared: [] });
+    assert.ok(args.includes("thread"));
+    return ok([{ kind: 9, id: ROOT_ADA_READY, pubkey: OWNER, content: "Checklist", created_at: NOW_SECS, tags: [["h", CH_OPS]] }]);
+  } });
+  const live = { id: "late", metadata: {}, provider: "buzz-threads",
+    persistence: { provider: "buzz-threads", sessionId: ROOT_ADA_READY } };
+  const agents = [...Array.from({ length: 2001 }, (_, i) => ({ id: String(i), provider: "native",
+    persistence: { provider: "native" } })), live];
+  let broken = true;
+  const paseo = { agents: {
+    async list({ page }) {
+      const start = Number(page.cursor ?? 0), end = start + page.limit;
+      return { entries: agents.slice(start, end).map((agent) => ({ agent })),
+        pageInfo: { hasMore: end < agents.length, nextCursor: broken ? "200" : String(end) } };
+    },
+    ref: () => ({ timeline: { refetch: async () => ({ agent: live, entries: [] }) },
+      setMetadata: async (patch) => Object.assign(live.metadata, patch) }),
+  } };
+  const session = await createSession({
+    bundlePath: await bundlePromise, viewport: { width: 1280, height: 800 },
+    initialActivity: makeBaseActivity({}), initialInbox: makeBaseInbox(),
+    openThread: (input) => threads.open(input, paseo),
+  });
+  try {
+    const { page } = session;
+    await session.mount(false);
+    const open = page.getByRole("button", { name: "Open thread for Q3 vendor renewal checklist" });
+    await open.click();
+    await page.getByText(/did not advance/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__openedAgents), []);
+    await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).waitFor();
+    broken = false;
+    await open.click();
+    await page.getByRole("button", { name: "Move Q3 vendor renewal checklist back to Ready to check" }).waitFor();
+    assert.equal((await page.evaluate(() => window.__openedAgents)).length, 1);
   } finally {
     await session.close();
   }
