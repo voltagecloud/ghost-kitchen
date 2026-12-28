@@ -438,14 +438,34 @@ pub(super) async fn drain(
     journal: &mut Journal,
     permits: &Semaphore,
 ) -> Result<(), Error> {
-    while journal.state.pending.is_some() {
-        let pending = journal.state.pending.as_ref().ok_or(Error::Storage)?;
+    // Keep the correlation even if finish takes the prompt before a failed save.
+    if let Some(pending) = &journal.state.pending {
         let trace = Trace::of(identity, &pending.event);
-        let record = |step: Step<'_>| {
-            if let Some(trace) = &trace {
-                trace.record(step);
-            }
-        };
+        drain_pending(manager, identity, journal, permits, trace.as_ref())
+            .await
+            .inspect_err(|&error| {
+                if let Some(trace) = &trace {
+                    trace.record(Step::Interrupted(error));
+                }
+            })?;
+    }
+    flush_notices(identity, journal).await?;
+    super::abandonment::flush(manager, identity, journal).await
+}
+
+async fn drain_pending(
+    manager: &Manager,
+    identity: &Identity,
+    journal: &mut Journal,
+    permits: &Semaphore,
+    trace: Option<&Trace>,
+) -> Result<(), Error> {
+    let record = |step: Step<'_>| {
+        if let Some(trace) = trace {
+            trace.record(step);
+        }
+    };
+    while let Some(pending) = &journal.state.pending {
         if admission(
             identity,
             journal,
@@ -555,68 +575,84 @@ pub(super) async fn drain(
             }
             Err(_) => ManagerError::new(RefusalCode::DeliveryUnconfirmed, "").to_value(),
         };
-        let status = ReplyStatus::from_value(&result);
-        let ok = status.as_ref().map(|s| matches!(s, ReplyStatus::Ok));
-        let reply_error = match status {
-            Some(ReplyStatus::Refused(error)) => Some(error),
-            _ => None,
-        };
-        tracing::debug!(
-            event_id = %event.id,
-            ok,
-            code = reply_error
+        handle_reply(identity, journal, &event, &result, no_longer_remote, trace).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn handle_reply(
+    identity: &Identity,
+    journal: &mut Journal,
+    event: &Event,
+    result: &serde_json::Value,
+    no_longer_remote: bool,
+    trace: Option<&Trace>,
+) -> Result<(), Error> {
+    let record = |step: Step<'_>| {
+        if let Some(trace) = trace {
+            trace.record(step);
+        }
+    };
+    let status = ReplyStatus::from_value(result);
+    let ok = status.as_ref().map(|s| matches!(s, ReplyStatus::Ok));
+    let reply_error = match status {
+        Some(ReplyStatus::Refused(error)) => Some(error),
+        _ => None,
+    };
+    tracing::debug!(
+        event_id = %event.id,
+        ok,
+        code = reply_error
+            .as_ref()
+            .and_then(ManagerError::code)
+            .map(RefusalCode::metric_label),
+        "mention launch result"
+    );
+    if ok == Some(true) {
+        record(if no_longer_remote {
+            Step::NoLongerRemote
+        } else {
+            Step::Accepted
+        });
+        tokio::time::timeout(IO_TIMEOUT, journal.complete())
+            .await
+            .map_err(|_| Error::Deadline)??;
+    } else if awaits_end(reply_error.as_ref(), event.created_at, Timestamp::now()) {
+        // Nothing failed yet, so this does not use up an attempt.
+        if let Some(code) = reply_error.as_ref().and_then(ManagerError::code) {
+            record(Step::Refused(code, Next::AwaitRestore));
+        }
+        let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
+        pending.attempts = pending.attempts.saturating_sub(1);
+        pending.retry_at = Timestamp::now().as_secs() + RESTORE_RETRY_SECS;
+        tokio::time::timeout(IO_TIMEOUT, journal.save())
+            .await
+            .map_err(|_| Error::Deadline)??;
+    } else {
+        let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
+        let code = pending.record_failure(
+            reply_error
                 .as_ref()
                 .and_then(ManagerError::code)
-                .map(RefusalCode::metric_label),
-            "mention launch result"
+                .cloned()
+                .unwrap_or(RefusalCode::LaunchFailed),
+            journal.state.launches.contains_key(&event.id.to_hex()),
         );
-        if ok == Some(true) {
-            record(if no_longer_remote {
-                Step::NoLongerRemote
-            } else {
-                Step::Accepted
-            });
-            tokio::time::timeout(IO_TIMEOUT, journal.complete())
-                .await
-                .map_err(|_| Error::Deadline)??;
-        } else if awaits_end(reply_error.as_ref(), event.created_at, Timestamp::now()) {
-            // Nothing failed yet, so this does not use up an attempt.
-            if let Some(code) = reply_error.as_ref().and_then(ManagerError::code) {
-                record(Step::Refused(code, Next::AwaitRestore));
-            }
-            let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
-            pending.attempts = pending.attempts.saturating_sub(1);
-            pending.retry_at = Timestamp::now().as_secs() + RESTORE_RETRY_SECS;
-            tokio::time::timeout(IO_TIMEOUT, journal.save())
-                .await
-                .map_err(|_| Error::Deadline)??;
+        // `recovery_mode_conflict` is retried like `session_active`: a
+        // concurrent desktop recovery won, and the retry's ordinary
+        // deploy reuses its replacement.
+        if gives_up(reply_error.as_ref(), &code, pending.attempts) {
+            record(Step::Refused(&code, Next::GiveUp));
+            pending.notice = Some(failure_notice_from_reply(identity, event, &code, result)?);
         } else {
-            let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
-            let code = pending.record_failure(
-                reply_error
-                    .as_ref()
-                    .and_then(ManagerError::code)
-                    .cloned()
-                    .unwrap_or(RefusalCode::LaunchFailed),
-                journal.state.launches.contains_key(&event.id.to_hex()),
-            );
-            // `recovery_mode_conflict` is retried like `session_active`: a
-            // concurrent desktop recovery won, and the retry's ordinary
-            // deploy reuses its replacement.
-            if gives_up(reply_error.as_ref(), &code, pending.attempts) {
-                record(Step::Refused(&code, Next::GiveUp));
-                pending.notice = Some(failure_notice_from_reply(identity, &event, &code, &result)?);
-            } else {
-                record(Step::Refused(&code, Next::Retry));
-                pending.retry_at = Timestamp::now().as_secs() + 5 * u64::from(pending.attempts);
-            }
-            tokio::time::timeout(IO_TIMEOUT, journal.save())
-                .await
-                .map_err(|_| Error::Deadline)??;
+            record(Step::Refused(&code, Next::Retry));
+            pending.retry_at = Timestamp::now().as_secs() + 5 * u64::from(pending.attempts);
         }
+        tokio::time::timeout(IO_TIMEOUT, journal.save())
+            .await
+            .map_err(|_| Error::Deadline)??;
     }
-    flush_notices(identity, journal).await?;
-    super::abandonment::flush(manager, identity, journal).await
+    Ok(())
 }
 
 /// Bounded delivery attempts retain the exact signed event, including after a

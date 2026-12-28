@@ -64,6 +64,7 @@ pub(super) enum Step<'a> {
     Enqueued,
     AlreadyCompleted,
     EnqueueFailed(Error),
+    Interrupted(Error),
     /// The journaled prompt no longer passes admission; the listener stops.
     PendingInadmissible,
     /// An earlier attempt's abandonment was committed: completed, no launch.
@@ -128,6 +129,10 @@ impl Trace {
             Step::EnqueueFailed(error) => {
                 failure = error.to_string();
                 ("enqueue_failed", failure.as_str(), "", 0)
+            }
+            Step::Interrupted(error) => {
+                failure = error.to_string();
+                ("interrupted", failure.as_str(), "", 0)
             }
             Step::PendingInadmissible => ("outcome", "pending_inadmissible", "", 0),
             Step::AbandonmentConfirmed => ("outcome", "abandonment_confirmed", "", 0),

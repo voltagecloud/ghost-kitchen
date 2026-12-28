@@ -481,6 +481,96 @@ async fn every_failed_enqueue_is_traced_including_history_retries() {
 }
 
 #[tokio::test]
+async fn permit_failure_traces_the_interruption_before_any_attempt() {
+    let log = Log::capture();
+    let (relay, cluster, identity, mut journal) = seeded().await;
+    let prompt = webhook("permit failure", &keys("33"), &keys("11"), true);
+    relay.events.lock().unwrap().push(prompt.clone());
+    let permits = Semaphore::new(1);
+    permits.close();
+    let result = worker::session(
+        &sharing_manager(&cluster),
+        &identity,
+        &mut journal,
+        &permits,
+    )
+    .await;
+    assert_eq!(result, Err(Error::Deadline));
+    assert_eq!(
+        log.steps(&prompt),
+        [
+            "received history",
+            "enqueued",
+            "interrupted mention_deadline_exceeded"
+        ]
+    );
+    assert_eq!(journal.state.pending.as_ref().unwrap().attempts, 0);
+    assert!(cluster.lock().unwrap().sandboxes.is_empty());
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn retry_and_ending_handoff_replies_trace_distinct_pending_steps() {
+    let log = Log::capture();
+    // Only a verified agent handoff gets restoring=true. Exercise the worker
+    // with that manager reply, without granting a webhook restore authority.
+    for (code, restoring, expected, attempts) in [
+        ("session_active", false, "outcome session_active retry", 1),
+        (
+            "session_ending",
+            true,
+            "outcome session_ending await_restore",
+            0,
+        ),
+    ] {
+        let (relay, cluster, identity, mut journal) = seeded().await;
+        let sender = keys("44");
+        let target = identity.keys.public_key();
+        let source = EventBuilder::new(Kind::Custom(9), "request")
+            .tags([
+                Tag::parse(["h", CHANNEL]).unwrap(),
+                Tag::public_key(sender.public_key()),
+            ])
+            .sign_with_keys(&keys("33"))
+            .unwrap();
+        let prompt = buzz_sdk::sharing::task::handoff(
+            &source,
+            sender.public_key(),
+            target,
+            code,
+            Timestamp::now().as_secs(),
+        )
+        .unwrap()
+        .tags([
+            Tag::parse(["buzz:workflow", "true"]).unwrap(),
+            Tag::parse(["buzz:workflow-mention", &target.to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&sender)
+        .unwrap();
+        journal.enqueue(prompt.clone()).await.unwrap();
+        journal.state.pending.as_mut().unwrap().attempts = 1;
+        let trace = trace::Trace::of(&identity, &prompt).unwrap();
+        let reply = json!({"ok": false, "code": code, "restoring": restoring});
+        worker::handle_reply(
+            &identity,
+            &mut journal,
+            &prompt,
+            &reply,
+            false,
+            Some(&trace),
+        )
+        .await
+        .unwrap();
+        assert_eq!(log.steps(&prompt), [expected]);
+        let pending = journal.state.pending.as_ref().unwrap();
+        assert_eq!(pending.attempts, attempts);
+        assert!(pending.notice.is_none());
+        assert!(!completed(&cluster, &prompt));
+        relay.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn exhausted_and_inadmissible_pending_prompts_are_traced() {
     let log = Log::capture();
     let (relay, cluster, identity, mut journal) = seeded().await;
@@ -496,7 +586,13 @@ async fn exhausted_and_inadmissible_pending_prompts_are_traced() {
     journal.state.activated = prompt.created_at.as_secs() + 1;
     let result = worker::drain(&shared, &identity, &mut journal, &permits).await;
     assert!(matches!(result, Err(Error::Registration)), "{result:?}");
-    assert_eq!(log.steps(&prompt), ["outcome pending_inadmissible"]);
+    assert_eq!(
+        log.steps(&prompt),
+        [
+            "outcome pending_inadmissible",
+            "interrupted registration_invalid"
+        ]
+    );
     journal.state.activated = activated;
 
     worker::drain(&shared, &identity, &mut journal, &permits)
@@ -508,6 +604,7 @@ async fn exhausted_and_inadmissible_pending_prompts_are_traced() {
         log.steps(&prompt),
         [
             "outcome pending_inadmissible",
+            "interrupted registration_invalid",
             "outcome retry_exhausted give_up",
         ]
     );
