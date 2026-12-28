@@ -1,15 +1,19 @@
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
+import { THREAD_KEY } from "../shared/handoffs.mjs";
+import { CHANNEL_KEY, sessionIdOf } from "../shared/threads.mjs";
 
-const fingerprint = ({ entries, pageInfo, sync }) => createHash("sha256")
-  .update(JSON.stringify([entries, pageInfo, sync?.generation, sync?.headSeq])).digest("hex");
+// What decides whether a session exists and what it is bound to. Turn and
+// recency fields (status, usage, updatedAt, active turn, last message) are left
+// out, so a running agent cannot invalidate a search.
+const facts = ({ agent }) => createHash("sha256").update(JSON.stringify([
+  agent.id, agent.provider, agent.persistence?.provider, sessionIdOf(agent.persistence), agent.persistence?.nativeHandle,
+  agent.archivedAt, agent.metadata?.[CHANNEL_KEY], agent.metadata?.[THREAD_KEY],
+  ["order-up.run", "kitchen.run"].map(label => agent.labels?.[label]), agent.background, agent.cwd,
+])).digest("hex");
 
-// An order-independent sum of what decides whether a session exists. Routine
-// activity (status, usage, updatedAt) and reordering leave it unchanged.
-const identity = entries => entries.reduce((sum, { agent }) => BigInt.asUintN(256, sum + BigInt(`0x${createHash("sha256")
-  .update(JSON.stringify([agent.id, agent.provider, agent.persistence, agent.archivedAt, agent.metadata,
-    agent.labels, agent.background, agent.cwd, agent.lastUserMessageAt, agent.activeTurn?.turnId]))
-  .digest("hex")}`)), 0n);
+// Order-independent: Paseo sorts by recency, so routine activity reorders rows.
+const identity = entries => entries.reduce((sum, row) => BigInt.asUintN(256, sum + BigInt(`0x${facts(row)}`)), 0n);
 
 const changed = () => new Error("Paseo history changed. Try again.");
 const pending = new WeakMap();
@@ -36,7 +40,7 @@ export function pageSearch() {
     const saved = paused.get(key);
     paused.delete(key);
     const resumed = saved?.paseo === paseo && saved.until > Date.now();
-    const scan = resumed ? saved : { paseo, state: initial, recent: [], count: 0, sum: 0n, interval: 1 };
+    const scan = resumed ? saved : { paseo, state: initial, recent: [], count: 0, sum: 0n, seen: new Set(), interval: 1 };
     const fetch = async cursor => {
       const page = await read(() => list(paseo, { limit, ...(cursor ? { cursor } : {}) }));
       const info = page?.pageInfo;
@@ -47,9 +51,6 @@ export function pageSearch() {
         throw new Error("incomplete Paseo agent page");
       }
       return page;
-    };
-    const verify = async (cursor, expected) => {
-      if (fingerprint(await fetch(cursor)) !== expected) throw changed();
     };
     const pause = (message = `Searched ${scan.count} Paseo sessions. Retry to continue.`) => {
       if (paused.size >= 32) paused.delete(paused.keys().next().value);
@@ -66,10 +67,11 @@ export function pageSearch() {
       }
       const { hasMore, nextCursor, snapshotId, totalCount, total = totalCount } = page.pageInfo;
       if (page.pageInfo.prevCursor && page.pageInfo.prevCursor !== scan.cursor) throw changed();
-      const stamp = JSON.stringify([snapshotId, total, page.sync?.generation, page.sync?.headSeq]);
-      const signature = fingerprint(page);
-      if (scan.partial && scan.partial !== signature) throw changed();
-      if (!scan.count) Object.assign(scan, { head: signature, stamp });
+      // Not sync.headSeq: it advances with activity.
+      const stamp = JSON.stringify([snapshotId, total, page.sync?.generation]);
+      const signature = identity(page.entries);
+      if (scan.partial !== undefined && scan.partial !== signature) throw changed();
+      if (!scan.count) scan.stamp = stamp;
       const end = scan.count + page.entries.length;
       if (stamp !== scan.stamp || (total != null && (!Number.isSafeInteger(total) ||
           (hasMore ? total <= end : total !== end)))) throw changed();
@@ -78,11 +80,15 @@ export function pageSearch() {
           scan.recent.includes(nextCursor) || nextCursor === scan.anchor)) {
         throw new Error("the Paseo agent list did not advance");
       }
-      const sum = BigInt.asUintN(256, scan.sum + identity(page.entries));
-      // One uninterrupted search only needs its first page checked again.
+      const sum = BigInt.asUintN(256, scan.sum + signature);
+      const rows = page.entries.map(facts);
+      // One uninterrupted search only needs the head read again: anything new
+      // or rebound sorts there. A searched row that moved up is not a change.
       const confirm = async () => {
         if (!resumed) {
-          if (scan.count) await verify(undefined, scan.head);
+          if (!scan.count) return;
+          const current = rows.reduce((seen, row) => seen.add(row), new Set(scan.seen));
+          if (!(await fetch()).entries.every(row => current.has(facts(row)))) throw changed();
           return;
         }
         let cursor, seen = 0, total = 0n;
@@ -116,6 +122,7 @@ export function pageSearch() {
       if (!hasMore) return;
       scan.count = end;
       scan.sum = sum;
+      for (const row of rows) scan.seen.add(row);
       scan.cursor = nextCursor;
       scan.recent.push(nextCursor);
       if (scan.recent.length > 64) scan.recent.shift();

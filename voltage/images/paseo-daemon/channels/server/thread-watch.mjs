@@ -173,7 +173,8 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
             if (id) {
               const handle = `${provider}\0${id}`;
               if ((provider === PROVIDER && (id === root || id === alias)) || claims.pending(handle)) sessions.add(handle);
-              if (managedBackground && (id === root || id === alias)) sessions.add(`${PROVIDER}\0${id}`);
+              const rooted = `${PROVIDER}\0${id}`;
+              if (managedBackground && (id === root || id === alias || claims.pending(rooted))) sessions.add(rooted);
             }
             if (!managedBackground && provider === PROVIDER && id === alias && HEX64.test(alias)) {
               if (candidate && candidate !== agent) throw new Error("ambiguous thread alias");
@@ -218,17 +219,23 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
         stop.signal.throwIfAborted();
         const collisions = current.moved ? [root] : sessions;
         if (entry.work[root] !== item || collisions.some(id => current.sessions.has(`${PROVIDER}\0${id}`))) {
-          budget = null;
-          throw new Error("thread changed during recount");
+          throw Object.assign(new Error("thread changed during recount"), { name: "Deferred" });
         }
-        const reserved = claims.reconcile(current.sessions);
-        if (reserved >= current.free || sessions.some(id => claims.pending(`${PROVIDER}\0${id}`)) || current.live >= maxLive) {
-          budget = null;
+        claims.reconcile(current.sessions);
+        const full = current.free === 0 || current.live >= maxLive;
+        // Reservations can fill the free slots while an earlier uncertain
+        // import may still be retried in its own. Skip only this root then.
+        if (full || claims.others(`${PROVIDER}\0${root}`) >= current.free) {
+          if (full) budget = null;
           if (now() >= nextWarning) {
             log("thread watch paused: check bridge slots and pending imports; retrying next tick");
             nextWarning = now() + 15 * 60_000;
           }
-          throw new Error("automatic import capacity exhausted");
+          throw Object.assign(new Error("automatic import capacity exhausted"), { name: "Deferred" });
+        }
+        // An uncertain import of this thread's other handle must settle first.
+        if (sessions.some(id => id !== root && claims.pending(`${PROVIDER}\0${id}`))) {
+          throw new Error("an earlier import of this thread is unconfirmed");
         }
         return claims.dispatch(PROVIDER, root, dispatch, {
           json: true,
@@ -241,7 +248,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       // Record each import at once, so a crash cannot import it twice.
       if (result.imported) await save();
     } catch (error) {
-      if (error?.name === "SearchPaused") return;
+      if (error?.name === "SearchPaused" || error?.name === "Deferred") return;
       if (closed || entry.work[root] !== item || !budget || error?.errcode === 5) return;
       // A concurrent reopen may have won the last slot. Even if it has
       // already exited, the denial must not spend this root's failure budget.

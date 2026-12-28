@@ -365,7 +365,9 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
           break;
         }
         // No awaits between this snapshot and launching the next parallel group.
-        if (i && budget > 0) {
+        // An uncertain earlier attempt already holds its slot.
+        const held = ({ provider, sessionId }) => Boolean(claims?.pending(`${provider.id}\0${sessionId}`));
+        if (i && (budget > 0 || queue.slice(i, i + limits.concurrency).some(held))) {
           try { records = await scan(claims); }
           catch (error) {
             if (error.name !== "TimeoutError") throw error;
@@ -375,13 +377,15 @@ async function restoreSessions({ admission = managedAdmission, list = readdir, r
         }
         const reserved = claims?.reconcile(records.sessions) ?? 0;
         if (claims) budget = Math.min(budget, free - reserved);
-        await pool(queue.slice(i, i + limits.concurrency), limits.concurrency, async ({ provider, sessionId, target, result }) => {
+        await pool(queue.slice(i, i + limits.concurrency), limits.concurrency, async item => {
+          const { provider, sessionId, target, result } = item;
+          const retry = held(item);
           if (restoreIds.has(provider.id) && records.providers.has(provider.id)) result.state = "not_fresh";
           else if (records.sessions.has(`${provider.id}\0${sessionId}`)) result.state = "known";
-          else if (budget <= 0 || claims?.pending(`${provider.id}\0${sessionId}`)) result.state = admission ? "capacity" : "over_limit";
+          else if (retry ? claims.others(`${provider.id}\0${sessionId}`) >= free : budget <= 0) result.state = admission ? "capacity" : "over_limit";
           else if (Date.now() >= deadline) result.state = "deadline";
           else {
-            budget--;
+            if (!retry) budget--;
             result.cwd = target;
             const restoreId = restoreIds.get(provider.id);
             const label = restoreId ? ["--label", `buzz.restore=${restoreId}`] : [];

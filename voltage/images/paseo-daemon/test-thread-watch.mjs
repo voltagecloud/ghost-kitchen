@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createThreads } from "./channels/server/threads.mjs";
-import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE as DEFAULT_MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
+import { FIRST_LIMIT, FIRST_SECS, RETRY_MS, MAX_LIVE as DEFAULT_MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
 import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
 import { PROVIDER } from "./channels/shared/threads.mjs";
 
@@ -658,7 +658,7 @@ test("a reopen wins slot 40 and exits before recheck: the root survives contenti
   assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root]);
 });
 
-test("another launch's contention never releases a lost import response, even across restart", async () => {
+test("another launch's contention never releases a lost import response's reservation, even across restart", async () => {
   const f = await fixture();
   const capacity = { free: 2 };
   const root = f.root(owned, NOW - 1);
@@ -679,12 +679,16 @@ test("another launch's contention never releases a lost import response, even ac
     }
     await watch.close();
   }
-  assert.equal(launches, 1);
+  // Retried on the schedule, always the same session, in the one slot it holds.
+  assert.ok(launches > 1 && launches <= RETRY_MS.length + 2, `${launches} launches`);
+  const { withImportLock } = await import("./channels/server/bridge-capacity.mjs");
+  await withImportLock(f.dir, claims => assert.ok(claims.pending(`${PROVIDER}\0${root}`)));
+  const before = launches;
   await commit();
   const watch = managed(f, capacity);
   await settle(watch);
   await watch.close();
-  assert.equal(launches, 1);
+  assert.equal(launches, before);
   assert.deepEqual(f.imports.map(entry => entry.sessionId), [root]);
 });
 
@@ -1545,7 +1549,7 @@ test("managed recount resumes beyond one slice with free capacity and never impo
   assert.deepEqual(f.imports.map(i => i.sessionId), [root]);
 });
 
-test("pending root survives restart even with other slots free", async () => {
+test("an unconfirmed root survives restart and is dispatched again when its retry is due", async () => {
   const f = await fixture();
   const root = f.root(owned, NOW - 1);
   let attempts = 0;
@@ -1561,6 +1565,125 @@ test("pending root survives restart even with other slots free", async () => {
   const restarted = managed(f, { free: 40 });
   await settle(restarted);
   await restarted.close();
-  assert.equal(attempts, 1);
+  assert.equal(attempts, 2);
   assert.ok(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[root]);
+});
+
+for (const free of [1, 40]) test(`one failed import neither stalls other roots and channels nor bans its retry (${free} free)`, async () => {
+  const f = await fixture({ listing: () => ({
+    workspaces: [{ slug: "pay", directory: "pay", channel: owned }],
+    shared: [{ channel: shared, name: "Team", directory: `@${shared}`, can_post: false }],
+  }) });
+  const failing = f.root(owned, NOW - 1), older = f.root(owned, NOW - 2), elsewhere = f.root(shared, NOW - 3);
+  let ready = false;
+  const attempts = [];
+  f.threads = createThreads({ owner, home, exec: async (command, args) => {
+    if (command !== "paseo") return f.exec(command, args);
+    if (args.at(-1).includes(failing)) {
+      attempts.push(f.clock);
+      if (!ready) return { code: 1, stdout: "", stderr: "provider not ready" };
+    }
+    return f.exec(command, args);
+  } });
+  const watch = managed(f, { free });
+  await settle(watch);
+  // With one slot the uncertain reservation holds it; with more, others proceed.
+  assert.deepEqual(f.imports.map(entry => entry.sessionId), free === 1 ? [] : [older, elsewhere]);
+  assert.equal(attempts.length, 1);
+  ready = true;
+  f.clock += RETRY_MS[0];
+  await settle(watch);
+  await settle(watch);
+  await watch.close();
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(f.imports.map(entry => entry.sessionId).sort(), [failing, older, elsewhere].sort());
+  const { withImportLock } = await import("./channels/server/bridge-capacity.mjs");
+  await withImportLock(f.dir, claims => assert.equal(claims.reconcile([]), 0));
+});
+
+test("an unconfirmed inbox or restore import is dispatched again once the daemon recovers", async () => {
+  const { createInboxPush } = await import("./channels/server/inbox.mjs");
+  const { withImportLock } = await import("./channels/server/bridge-capacity.mjs");
+  for (const free of [1, 40]) {
+    const f = await fixture();
+    let launches = 0;
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const push = createInboxPush({ admission: true, paseoHome: f.dir, home: f.dir, delays: [1], exec: async (command, args) => {
+      if (command === "buzz") return ok({ free, limit: 40, contention: owned });
+      if (args[1] === "ls") return ok([]);
+      if (args[1] === "send") return ok({});
+      return ++launches === 1 ? { code: 1, stdout: "", stderr: "daemon not ready" } : ok({ agentId });
+    } });
+    await push({ mentioning_author: owner, mentioned_key: owner, channel: owned, preview: "hello" });
+    assert.equal(launches, 2);
+    await withImportLock(f.dir, claims => assert.equal(claims.reconcile([]), 0));
+
+    const restored = await fixture();
+    let dispatched = 0;
+    const run = () => restoreSessions(restored, ["lost"], () => ++dispatched === 1 ? { code: 1 } : ok({}));
+    assert.equal((await run())[0].state, "import_failed");
+    assert.equal((await run())[0].state, "imported");
+    assert.equal(dispatched, 2);
+  }
+});
+
+test("a background worker found later releases another root's lost reservation", async () => {
+  const f = await fixture();
+  const { withImportLock } = await import("./channels/server/bridge-capacity.mjs");
+  const lost = hex(777);
+  await withImportLock(f.dir, claims => claims.dispatch(PROVIDER, lost, async () => ({ code: -1 })));
+  f.agents.push({ id: "worker", cwd: "/x", archivedAt: null, background: true, metadata: {},
+    persistence: { provider: "claude", sessionId: lost } });
+  f.root(owned, NOW - 1);
+  const watch = managed(f, { free: 2 });
+  await settle(watch);
+  await watch.close();
+  await withImportLock(f.dir, claims => assert.equal(claims.reconcile([]), 0));
+});
+
+test("rewriting a record during the census is not a change; adding one is", async () => {
+  const { agentRecords } = await import("./restore.mjs");
+  const { readdir, mkdir, writeFile, rename, stat } = await import("node:fs/promises");
+  const f = await fixture();
+  for (const [change, ok_] of [["rewrite", true], ["add", false]]) {
+    const dir = `${f.dir}/${change}`;
+    await mkdir(`${dir}/project`, { recursive: true });
+    const text = JSON.stringify({ provider: "native" });
+    for (let i = 0; i < 40; i++) await writeFile(`${dir}/project/${i}.json`, text);
+    let done = false;
+    const scan = agentRecords(dir, readdir, undefined, undefined, undefined, {
+      stat: file => stat(file, { bigint: true }),
+      source: async file => {
+        if (!done) {
+          done = true;
+          await writeFile(`${dir}/project/tmp`, text);
+          await rename(`${dir}/project/tmp`, `${dir}/project/${change === "add" ? "new" : "0"}.json`);
+        }
+        return text;
+      },
+    });
+    if (ok_) assert.equal((await scan).total, 40);
+    else await assert.rejects(scan, /history changed/);
+  }
+});
+
+test("a running agent does not invalidate an uninterrupted multi-page recount", async () => {
+  const f = await fixture();
+  f.live(2085, "claude");
+  const root = f.root(owned, NOW - 1);
+  const list = f.paseo.agents.list;
+  let calls = 0;
+  f.paseo.agents.list = async query => {
+    const running = f.agents[0];
+    Object.assign(running, { updatedAt: String(++calls), status: "running", lastUserMessageAt: String(calls),
+      activeTurn: { turnId: String(calls) } });
+    // Recency order: the head reshuffles, and an already searched session moves up.
+    [f.agents[0], f.agents[1]] = [f.agents[1], f.agents[0]];
+    if (query.page.cursor === "200") f.agents.unshift(...f.agents.splice(150, 1));
+    return list(query);
+  };
+  const watch = managed(f, { free: 40 });
+  await settle(watch);
+  await watch.close();
+  assert.deepEqual(f.imports.map(entry => entry.sessionId), [root]);
 });

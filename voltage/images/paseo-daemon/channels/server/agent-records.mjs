@@ -3,33 +3,40 @@ import { MAX_READ_BYTES, listRecordDirectory, recordSource } from "./record-sour
 import path from "node:path";
 import { sessionIdOf } from "../shared/threads.mjs";
 
+const isRecordEntry = entry => entry.isDirectory() || entry.name.endsWith(".json");
+
 // Stream stock flat and one-level layouts. A concurrent add/remove can
-// invalidate a negative answer, even when every individual file parsed.
+// invalidate a negative answer, even when every individual file parsed. Only
+// names are compared: a record atomically rewritten in place is not a change.
 async function* files(dir, list, signal, nested = false) {
-  let entries, before;
+  let entries, names;
   try {
     if (list === readdir) {
-      before = await stat(dir);
       entries = await opendir(dir);
+      names = new Set();
     } else entries = await listRecordDirectory(list, dir, signal);
   } catch (error) {
     signal?.throwIfAborted();
-    if (!nested && !before && error.code === "ENOENT") return;
+    if (!nested && !names && error.code === "ENOENT") return;
     throw new Error(nested ? "cannot enumerate nested Paseo agent records" : "cannot enumerate Paseo agent records");
   }
   for await (const entry of entries) {
     signal?.throwIfAborted();
     const full = path.join(dir, entry.name);
     if (entry.isSymbolicLink()) throw new Error("unexpected Paseo agent record link");
+    if (names && isRecordEntry(entry)) names.add(entry.name);
     if (entry.isFile() && entry.name.endsWith(".json")) yield full;
     if (entry.isDirectory()) {
       if (nested) throw new Error("unknown Paseo agent record layout");
       yield* files(full, list, signal, true);
     }
   }
-  if (before) {
-    const after = await stat(dir);
-    if (before.ino !== after.ino || before.ctimeMs !== after.ctimeMs) throw new Error("Paseo history changed. Try again.");
+  if (names) {
+    const after = (await readdir(dir, { withFileTypes: true })).filter(isRecordEntry);
+    signal?.throwIfAborted();
+    if (after.length !== names.size || !after.every(entry => names.has(entry.name))) {
+      throw new Error("Paseo history changed. Try again.");
+    }
   }
 }
 

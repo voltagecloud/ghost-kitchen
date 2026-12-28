@@ -70,7 +70,8 @@ export function createInboxPush({ admission = managedAdmission, paseoHome = proc
                 providers: new Set([PROVIDER]), sessions: new Set([key]), pending: claims.pending,
               }), 10_000, signal);
               signal?.throwIfAborted();
-              if (!isCurrent(item) || claims.reconcile(records.sessions) >= capacity.free || claims.pending(key)) {
+              claims.reconcile(records.sessions);
+              if (!isCurrent(item) || claims.others(key) >= capacity.free) {
                 throw new InboxDeferred("inbox import deferred");
               }
               return claims.dispatch(PROVIDER, "buzz-inbox", dispatch, {

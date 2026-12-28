@@ -253,11 +253,14 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       }
       const priority = ({ agent }) => storedThread(agent) === thread || sessions.includes(sessionIdOf(agent?.persistence));
       if (worker) entries.sort((a, b) => Number(priority(b)) - Number(priority(a)));
-      for (let index = state.offset ?? 0; index < entries.length; index++) {
+      // By id, not position: routine activity reorders the page before a retry.
+      const visited = index => new Set([...(state.done ?? []), ...entries.slice(0, index).map(row => row.agent.id)]);
+      for (let index = 0; index < entries.length; index++) {
         const { agent } = entries[index];
         check();
+        if (state.done?.has(agent.id)) continue;
         if (Date.now() >= deadline) {
-          Object.assign(state, { moved, unresolved, archived, offset: index });
+          Object.assign(state, { moved, unresolved, archived, done: visited(index) });
           suspend("Session search incomplete. Retry to continue.");
         }
         const handle = agent?.persistence;
@@ -304,7 +307,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
             // A failed switch cannot own an unrelated relay root. Only a
             // matching route, native handle or trusted alias can collide.
             if (remaining < 0) {
-              Object.assign(state, { moved, unresolved, archived, offset: index });
+              Object.assign(state, { moved, unresolved, archived, done: visited(index) });
               suspend("Worker search incomplete. Retry to continue.");
             }
             // A later unconfirmed switch can obscure the original marker.
@@ -350,7 +353,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       if (last) {
         if (!recovering) {
           // If confirming waits for a retry, this page is examined again in full.
-          Object.assign(state, { moved, unresolved, archived, offset: 0 });
+          Object.assign(state, { moved, unresolved, archived, done: undefined });
           await confirm();
         }
         if (state.alias) aliasFound?.(state.alias);
@@ -358,7 +361,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
         if (moved && !archived) throw new Error("This session has moved to another thread. Refresh the handoff.");
         return archived;
       }
-      Object.assign(state, { moved, unresolved, archived, offset: 0 });
+      Object.assign(state, { moved, unresolved, archived, done: undefined });
     }
   };
 

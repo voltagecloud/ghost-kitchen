@@ -65,6 +65,10 @@ export async function withImportLock(paseoHome, work) {
     return await work({
       version: digest([...pending].join("")),
       pending: key => pending.size > 0 && pending.has(digest(key)),
+      // Reservations other than `key`'s own. Paseo serializes imports of one
+      // provider/session and refuses a second live one, so an uncertain import
+      // may be dispatched again in the slot it already holds.
+      others: key => pending.size - (pending.has(digest(key)) ? 1 : 0),
       reconcile(sessions) {
         for (const session of sessions) {
           if (!pending.size) break;

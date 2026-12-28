@@ -1360,3 +1360,45 @@ test("invalidated continuation, changed generation and truncated totals cannot a
   await assert.rejects(open(), /history changed/);
   assert.equal(f.imports.length, 0);
 });
+
+for (const archived of [true, false]) test(`a running agent cannot block a multi-page Open (archived=${archived})`, async () => {
+  const f = largeHome(2085);
+  if (archived) f.agents[500] = { id: "archive", provider: PROVIDER, cwd: home, archivedAt: "old",
+    metadata: {}, persistence: { provider: PROVIDER, sessionId: root } };
+  const list = f.paseo.agents.list;
+  let calls = 0;
+  f.paseo.agents.list = query => {
+    Object.assign(f.agents[0], { updatedAt: String(++calls), status: "running", lastUserMessageAt: String(calls),
+      activeTurn: { turnId: String(calls) } });
+    return list(query);
+  };
+  assert.equal((await f.threads.open({ channel, root }, f.paseo)).agentId, archived ? "archive" : "agent-1");
+  assert.equal(f.imports.length, 1);
+});
+
+test("a search paused inside a page skips no session when activity reorders it", async t => {
+  const f = largeHome(3);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  f.agents[2] = { id: "live", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+    persistence: { provider: PROVIDER, sessionId: root } };
+  const list = f.paseo.agents.list;
+  let stall = true;
+  f.paseo.agents.list = async query => {
+    const page = await list(query);
+    // The deadline passes while the second row is examined.
+    const second = page.entries[1].agent, persistence = second.persistence;
+    if (stall) Object.defineProperty(second, "persistence", { enumerable: true, get: () => {
+      if (stall) clock += 9_500;
+      stall = false;
+      return persistence;
+    } });
+    return page;
+  };
+  const open = () => f.threads.open({ channel, root }, f.paseo);
+  await assert.rejects(open(), /Retry to continue/);
+  // The unexamined match moves ahead of the rows already examined.
+  f.agents.unshift(f.agents.pop());
+  assert.equal((await open()).agentId, "live");
+  assert.equal(f.imports.length, 0);
+});
