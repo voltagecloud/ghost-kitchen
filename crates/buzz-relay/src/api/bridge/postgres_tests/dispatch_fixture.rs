@@ -89,7 +89,11 @@ async fn exercise(paired: bool) {
     cfg.dispatch_scopes.clear();
     cfg.require_relay_membership = true;
     let db = &app.db;
-    buzz_db::migration::run_migrations(db.pool()).await.unwrap();
+    // The paired run brings an empty database. CI's PostgreSQL lane clones one
+    // that already has the schema, where migrating again fails.
+    if paired {
+        buzz_db::migration::run_migrations(db.pool()).await.unwrap();
+    }
     let community = db.ensure_configured_community(&host).await.unwrap().id;
     let mut pairs = Vec::new();
     for n in 0..2 {
