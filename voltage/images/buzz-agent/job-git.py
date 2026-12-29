@@ -934,6 +934,21 @@ def install_tooling(path, info, stream, home=None):
         raise
 
 
+def route_provider_client():
+    # Native provider shells (including agy) cannot see CLIENT. Only the tools
+    # UID can connect. Forward argv before opening any files or running Git.
+    if os.getuid() != 10001 or not Path(SERVER).parent.is_dir():
+        return
+    check(Path(SERVER).is_socket(), 'job Git service unavailable')
+    shell = '/usr/local/bin/buzz-tools-shell'
+    # The bridge falls back to the workspace root for unshared directories.
+    # Never publish from a different checkout. Keep all user input out of Bash source.
+    script = ('if [[ "$PWD" != "$1" ]]; then echo "run buzz-job-git in the shared workspace" >&2; '
+              'exit 1; fi; shift; exec /usr/local/bin/buzz-job-git "$@"')
+    os.execve(shell, [shell, '-c', script, 'buzz-job-git', os.getcwd(), *sys.argv[1:]],
+              {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'})
+
+
 def client():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -992,6 +1007,7 @@ if __name__ == '__main__':
         if sys.argv[1:] == ['serve']:
             serve()
         else:
+            route_provider_client()
             client()
     except Refused as error:
         sys.exit(str(error))

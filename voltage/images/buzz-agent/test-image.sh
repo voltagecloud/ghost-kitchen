@@ -13,6 +13,7 @@ python3 -I "$HERE/test-claude-signin.py"
 python3 -I "$HERE/test-tool-isolation.py"
 python3 -I "$HERE/test-fast-compile.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git.py"
+docker run --rm -i --network none --user 0:0 --tmpfs /run --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-bridge.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-source.py"
 # The image deliberately lacks the installer. Mount the two checked-in files read-only at a test
 # location, run by path as the nonroot user, and require the packaged buzz-job-git.
