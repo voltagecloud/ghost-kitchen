@@ -2,7 +2,8 @@
 ## Working in the Sandbox
 
 For isolated Order Up jobs, use the tools shell for the entire Git workflow.
-Run `buzz-tools-shell -c 'buzz-job-git status'` from a native provider shell, or run `buzz-job-git status` directly inside tools.
+Run `buzz-job-git status` directly in either shell. Native provider calls automatically run in tools.
+For other commands from a native provider shell, use `BUZZ_TOOLS_SOCKET=/run/buzz-tools/tools.sock buzz-tools-shell -c 'your command'`.
 Keep checkout, edits, tests, staging and PR body files in the same tools workspace under `/home/agent`.
 The containers have separate `/tmp` directories. Use the assigned `--pr NUMBER` on status, checkout and publish when revising an existing PR.
 
