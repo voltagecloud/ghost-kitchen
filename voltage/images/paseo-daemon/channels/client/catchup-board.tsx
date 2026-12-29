@@ -1168,7 +1168,7 @@ export function contributeCatchupBoard(
             ) : (
               <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
                 {model.buckets.map((id) =>
-                  `${model.counts[id]} ${id === "in_progress" ? "active" : BUCKET_META[id].label.toLowerCase()}`
+                  `${model.counts[id]} ${id === "in_progress" ? "working" : BUCKET_META[id].label.toLowerCase()}`
                 ).join(" · ")}
               </Text>
             )}

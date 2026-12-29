@@ -862,10 +862,10 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).click();
     const reopenAda = page.getByRole("button", { name: "Move Q3 vendor renewal checklist back to Ready to check" });
     await reopenAda.waitFor();
-    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("1 PR to check"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("1 ready"));
     await reopenAda.click();
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).waitFor();
-    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("2 PRs to check"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("2 ready"));
     await session.mount(false);
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).waitFor();
 
