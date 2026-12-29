@@ -10,6 +10,9 @@ import {
   MAX_WATERMARK_LEN,
   observeThreadWatermark,
   sanitizeExternalUrl,
+  acknowledgementKey,
+  keepsSeenResult,
+  resultKey,
   scopedThreadCheckKey,
 } from "../shared/catchup-board.mjs";
 import { freshness } from "../shared/thread-status.mjs";
@@ -34,7 +37,7 @@ function emptyState(nowMs = Date.now()) {
 
 export function pruneChecked(checked, nowMs = Date.now(), watermarks = null) {
   const cutoff = nowMs - RETENTION_MS;
-  const entries = Object.entries(checked)
+  const valid = Object.entries(checked)
     .filter(
       ([key, ts]) =>
         typeof key === "string" &&
@@ -42,10 +45,18 @@ export function pruneChecked(checked, nowMs = Date.now(), watermarks = null) {
         key.length <= MAX_KEY_LEN &&
         typeof ts === "number" &&
         Number.isFinite(ts) &&
-        ts >= cutoff,
+        ts >= 0,
     )
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_STORE_ENTRIES);
+    .sort((a, b) => b[1] - a[1]);
+  // A review revision has no activity TTL. Bound it independently of rolling history.
+  const reviews = [];
+  const recent = [];
+  for (const entry of valid) {
+    const [key, ts] = entry;
+    if (/^review:[a-f0-9]{32}$/.test(watermarks?.[key] ?? "")) reviews.push(entry);
+    else if (ts >= cutoff) recent.push(entry);
+  }
+  const entries = [...reviews.slice(0, MAX_STORE_ENTRIES), ...recent.slice(0, MAX_STORE_ENTRIES)];
   const prunedChecked = Object.fromEntries(entries);
   if (!watermarks) return prunedChecked;
   const prunedWatermarks = {};
@@ -289,7 +300,7 @@ function isAuthorizedLiveSnapshot(snapshot, viewer, nowSecs) {
 /**
  * Creates a viewer-scoped catch-up check store bound strictly to the daemon's verified `owner` key
  * and a required live `currentActivity()` provider.
- * - All persisted keys are prefixed `v1:<owner>:<channel>:<root>`.
+ * - Checks use `v1:<owner>:<channel>:<root>`. Seen results use the same scope with `s1:`.
  * - Reads fail closed on absent/stale/mismatched live feed and return ONLY entries for authorized channels.
  * - Writes verify live viewer + visible thread membership inside the serialized critical section, clamp
  *   `checkedAtMs` to `min(requested, observedActivityMs, nowMs)`, and preserve event `watermarkId` so
@@ -340,18 +351,19 @@ export function createCatchupStore({
       const scopedWatermarks = {};
       if (viewerPrefix && viewer) {
         const activity = currentActivity();
-        if (isAuthorizedLiveSnapshot(activity, viewer, nowSecs)) {
-          const authorizedChannels = new Set(
-            activity.channels.map((c) => String(c.channel || "").toLowerCase()),
-          );
-          for (const [k, v] of Object.entries(persisted.checked)) {
-            if (!k.startsWith(viewerPrefix)) continue;
-            const parts = k.split(":");
-            if (parts.length !== 4 || !authorizedChannels.has(parts[2])) continue;
-            scopedChecked[k] = v;
-            if (typeof persisted.watermarks[k] === "string") {
-              scopedWatermarks[k] = persisted.watermarks[k];
-            }
+        if (!isAuthorizedLiveSnapshot(activity, viewer, nowSecs)) {
+          throw new Error("Catch-up activity unavailable.");
+        }
+        const authorizedChannels = new Set(
+          activity.channels.map((c) => String(c.channel || "").toLowerCase()),
+        );
+        for (const [k, v] of Object.entries(persisted.checked)) {
+          if (!k.startsWith(viewerPrefix) && !k.startsWith(resultKey(viewerPrefix))) continue;
+          const parts = k.split(":");
+          if (parts.length !== 4 || !authorizedChannels.has(parts[2])) continue;
+          scopedChecked[k] = v;
+          if (typeof persisted.watermarks[k] === "string") {
+            scopedWatermarks[k] = persisted.watermarks[k];
           }
         }
       }
@@ -363,7 +375,7 @@ export function createCatchupStore({
       };
     },
     async check({ channel, root, checkedAtMs, watermarkId = null }) {
-      const key = resolveKey(channel, root);
+      const key = acknowledgementKey(resolveKey(channel, root), watermarkId);
       const result = await serializeWrite(stateFile, async () => {
         const nowMs = now();
         const nowSecs = Math.floor(nowMs / 1000);
@@ -394,7 +406,7 @@ export function createCatchupStore({
         const prevTs = state.checked[key] ?? 0;
         const nextTs = Math.max(prevTs, target);
         state.checked[key] = nextTs;
-        if (nextTs > prevTs || target === nextTs) {
+        if (!keepsSeenResult(key, prevTs, state.watermarks[key], target, effectiveWm) && target === nextTs) {
           if (effectiveWm) state.watermarks[key] = effectiveWm;
           else delete state.watermarks[key];
         }

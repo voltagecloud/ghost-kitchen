@@ -36,6 +36,35 @@ const MAX_PUBLICITY = 1024;
 /** How long an event the relay did not return for a speaker check waits before it is asked again. */
 const MISSING_RETRY_MS = 5 * 60_000;
 const ROSTER_PREVIEW = 16;
+
+/**
+ * What the Board needs to know about a thread's whole agent roster, computed
+ * before the preview clips it. `rows` are `threadAgents` rows, so a private or
+ * unverified one carries no name or summary and is never picked below. The
+ * picked rows are the only clipped summaries a snapshot adds: one stands for
+ * the Board's In progress card, one for the viewer's blocked agent, and one is
+ * the newest result, only once every agent stopped. `complete` is false while
+ * an agent is unchecked or the thread may hold events the read did not reach.
+ */
+function rosterFacts(rows, { viewer, complete }) {
+  const mine = (row) => viewer !== null && row.owner === viewer;
+  const newest = (list) => list.reduce((best, row) => !best || (row.at ?? 0) > (best.at ?? 0)
+    || (row.at === best.at && (row.summaryId ?? "") > (best.summaryId ?? "")) ? row : best, null);
+  const allStopped = rows.every((row) => row.source === "summary" && row.state === "stopped");
+  const preview = rows.slice(0, ROSTER_PREVIEW);
+  const viewerBlocked = (row) => mine(row) && row.state === "blocked";
+  const active = (row) => row.state === "working" || row.state === "waiting";
+  // A waiting summary does not expire, so it outlasts a working one.
+  const waiting = rows.filter((row) => row.state === "waiting");
+  return {
+    complete,
+    viewerOwnsAgent: rows.some(mine),
+    allStopped,
+    latest: allStopped ? newest(rows) : null,
+    viewerBlocked: preview.some(viewerBlocked) ? null : newest(rows.filter(viewerBlocked)),
+    active: preview.some(active) ? null : newest(waiting.length ? waiting : rows.filter(active)),
+  };
+}
 const MAX_NAMES = 256;
 const MAX_PEOPLE = 8;
 const MAX_RECENT_REPLIES = 3;
@@ -223,6 +252,12 @@ export function summarize(events, nameOf, trusted = new Set()) {
   return { threads: list, people: [...people].slice(0, MAX_PEOPLE).map(nameOf) };
 }
 
+// The retained message cap may split the oldest second even on an exhausted page.
+function messageCoverage(messages, completeFrom) {
+  return messages.length < MESSAGE_LIMIT ? completeFrom
+    : Math.max(completeFrom, Math.min(...messages.map(event => Number(event.created_at))) + 1);
+}
+
 /**
  * Split one channel read, newest messages first, into `threads`, the
  * summary of the messages in the window exactly as a read of the window
@@ -231,9 +266,26 @@ export function summarize(events, nameOf, trusted = new Set()) {
  * [`HISTORY_SECS`] with the same message limit, and a relay returns the
  * newest messages first, so the window loses nothing to the longer reach.
  */
-export function splitWindow(events, since, nameOf, trusted) {
+export function splitWindow(events, since, nameOf, trusted, viewer, completeFrom) {
   const recent = summarize(events.filter((event) => (Number(event?.created_at) || 0) >= since), nameOf, trusted);
   const older = summarize(events, nameOf, trusted).threads.filter((thread) => thread.lastAt < since).slice(0, MAX_OLDER);
+  // The inbox drops old mentions and caps rows. Only certify absence
+  // when the channel read covers every message since the root.
+  if (viewer) {
+    const mentioned = new Set();
+    const messages = events.filter(event => !isTagged(event));
+    for (const event of messages) {
+      if (Array.isArray(event.tags) && event.tags.some(tag =>
+        Array.isArray(tag) && tag[0] === "p" && typeof tag[1] === "string" && tag[1].toLowerCase() === viewer)) {
+        mentioned.add(threadRoot(event));
+      }
+    }
+    const covered = messageCoverage(messages, completeFrom);
+    for (const thread of [...recent.threads, ...older]) {
+      if (mentioned.has(thread.root)) thread.viewerMentioned = true;
+      else if (thread.startedAt != null && thread.startedAt >= covered) thread.viewerMentioned = false;
+    }
+  }
   return { ...recent, older };
 }
 
@@ -444,6 +496,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
    * many agents are not checked yet: they show once the CLI answers.
    */
   const addAgents = async (channel, events, threads, completeFrom) => {
+    const covered = messageCoverage(events.filter(event => !isTagged(event)), completeFrom);
     const evidence = agentEvidence(events, channel, threadRoot);
     const wanted = threads.flatMap((thread) => [...(evidence.get(thread.root)?.values() ?? [])].map(evidenceEvent)).filter(Boolean);
     await check(channel, wanted);
@@ -468,11 +521,24 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
     let pending = 0;
     for (const thread of threads) {
       const agents = evidence.get(thread.root);
-      for (const found of agents?.values() ?? []) if (evidenceEvent(found) && !answerOf(evidenceEvent(found))) pending += 1;
-      thread.agents = threadAgents(agents, { checked: answerOf, isPublic, now: nowSecs })
+      let unchecked = 0;
+      for (const found of agents?.values() ?? []) if (evidenceEvent(found) && !answerOf(evidenceEvent(found))) unchecked += 1;
+      pending += unchecked;
+      const rows = threadAgents(agents, { checked: answerOf, isPublic, now: nowSecs });
+      const shown = (row) => ({ ...row, name: nameOf(row.pubkey), owner: row.owner === null ? null : person(row.owner) });
+      const facts = rosterFacts(rows, {
+        viewer, complete: unchecked === 0 && thread.startedAt != null && thread.startedAt >= covered,
+      });
+      thread.agentFacts = {
+        ...facts,
+        latest: facts.latest && shown(facts.latest),
+        viewerBlocked: facts.viewerBlocked && shown(facts.viewerBlocked),
+        active: facts.active && shown(facts.active),
+      };
+      thread.agents = rows
         // Keep all verified questions in the bounded event window, even beyond the roster preview.
         .filter((row, index) => index < ROSTER_PREVIEW || row.state === "needs-you")
-        .map((row) => ({ ...row, name: nameOf(row.pubkey), owner: row.owner === null ? null : person(row.owner) }));
+        .map(shown);
       thread.meeting = isMeeting(thread.agents);
       // A recent reply does not establish how far back controls were read.
       const commands = controls.get(thread.root) ?? [];
@@ -605,7 +671,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
       }
       const { events, truncated, completeFrom } = await readChannel(exec, ws.channel, history, since, ws.directory);
       await resolveNames(new Set(events.map((event) => event?.pubkey).filter((key) => typeof key === "string")));
-      const summary = splitWindow(events, since, nameOf, trusted);
+      const summary = splitWindow(events, since, nameOf, trusted, viewer, completeFrom);
       // Threads in the window first: they take the root read budget before quiet ones.
       await nameOldRoots(ws.channel, [...summary.threads, ...summary.older], trusted);
       const agentsPending = await addAgents(ws.channel, events, [...summary.threads, ...summary.older], completeFrom);
@@ -620,7 +686,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
     for (const entry of shared) {
       const { events, truncated, completeFrom } = await readChannel(exec, entry.channel, history, since, entry.directory);
       await resolveNames(new Set(events.map((event) => event?.pubkey).filter((key) => typeof key === "string")));
-      const summary = splitWindow(events, since, nameOf, trusted);
+      const summary = splitWindow(events, since, nameOf, trusted, viewer, completeFrom);
       await nameOldRoots(entry.channel, [...summary.threads, ...summary.older], trusted);
       const agentsPending = await addAgents(entry.channel, events, [...summary.threads, ...summary.older], completeFrom);
       // The CLI's answer for the shared channel; the roster read only fills a missing one.

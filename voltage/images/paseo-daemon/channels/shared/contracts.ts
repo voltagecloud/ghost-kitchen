@@ -22,6 +22,7 @@ export const threadAgent = z.object({
   reason: z.string(),
   /** `summary` when the state comes from a progress summary. */
   source: z.enum(["summary"]).nullable(),
+  summaryId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   /** When the summary was posted, in seconds. */
   at: z.number().int().nullable(),
   /** The summary text: at most 280 characters, which is up to 560 UTF-16 units. */
@@ -37,6 +38,7 @@ export const threadSummary = z.object({
   people: z.array(z.string()),
   /** The root's author, or null when the root is older than the window. */
   starter: person.nullable(),
+  viewerMentioned: z.boolean().optional(),
   participants: z.array(person),
   /** Whether the thread-mode bridge can load the thread: a kind 9 chat thread. */
   openable: z.boolean(),
@@ -57,6 +59,17 @@ export const threadSummary = z.object({
   recentReplies: z.array(z.object({ id: z.string(), at: z.number().int(), author: person, preview: z.string() })).max(3).optional(),
   /** Roster preview plus any remaining askers in the 10 × 200 event window. */
   agents: z.array(threadAgent).max(2000).optional(),
+  /** The whole roster, for the Board; absent on an older daemon. */
+  agentFacts: z.object({
+    /** False while an agent is unchecked or part of the thread was not read. */
+    complete: z.boolean(),
+    viewerOwnsAgent: z.boolean(),
+    allStopped: z.boolean(),
+    /** The newest stopped summary, only when every agent stopped. */
+    latest: threadAgent.nullable(),
+    viewerBlocked: threadAgent.nullable(),
+    active: threadAgent.nullable(),
+  }).optional(),
   /** Agents of two or more owners participate. */
   meeting: z.boolean().optional(),
   /** Who paused the thread's agents: the newest human control is a stop. */

@@ -229,7 +229,7 @@ export function threadAgents(agents, { checked, isPublic, now }) {
       rows.push({ pubkey, owner, state: "unknown", reason: REASONS.stale, source: null, at: null, text: "" });
     } else {
       const { state, reason } = summaryStatus(found.summary, now);
-      rows.push({ pubkey, owner, state, reason, source: "summary", at: found.summary.at, text: found.summary.text });
+      rows.push({ pubkey, owner, state, reason, source: "summary", at: found.summary.at, summaryId: found.summary.id, text: found.summary.text });
     }
   }
   return rows.sort((a, b) => (a.owner ?? "~").localeCompare(b.owner ?? "~") || a.pubkey.localeCompare(b.pubkey));

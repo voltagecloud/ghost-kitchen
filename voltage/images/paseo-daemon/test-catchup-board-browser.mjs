@@ -475,7 +475,20 @@ const client = {
   },
 };
 
-const stop = contributeCatchupBoard(client, useActivity, useInbox);
+function useReviews() {
+  const activity = useActivity();
+  const linkedBindings = (activity?.channels ?? []).flatMap(({ channel, threads }) =>
+    threads.filter(t => [1, 5].includes(parseInt(t.root, 16))).map(({ root, lastAt }) => ({
+      channel, root, viewer: activity.viewer, epoch: activity.marker.epoch,
+      runId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa" + root.slice(-1),
+      state: "succeeded", prUrl: "https://github.com/example/app/pull/" + root.slice(-1),
+      // Each fixture update for Ada and Forge includes a distinct head.
+      review: { state: "open", merged: false, assignee: activity.viewer, action: "review",
+        head: String(lastAt), requestId: "1" },
+    })));
+  return { linkedBindings, runOpeners: new Map(), runOpenError: null };
+}
+const stop = contributeCatchupBoard(client, useActivity, useInbox, window.__noFeed ? undefined : useReviews);
 const Screen = screens.get(BOARD_SCREEN).Component;
 const Sidebar = sidebarItems.get(BOARD_SCREEN).Component;
 
@@ -500,6 +513,7 @@ window.__mountBoard = ({ compact }) => {
           layout={{ compact }}
           navigation={{
             openAgent(dest) {
+              if (window.__failOpen) throw new Error("Navigation failed");
               window.__openedAgents.push(dest);
             },
           }}
@@ -582,7 +596,7 @@ after(async () => {
   }
 });
 
-async function createSession({ bundlePath, viewport, hasTouch = false, initialActivity, initialInbox, initialOrderUpMode = "unavailable" }) {
+async function createSession({ bundlePath, noFeed = false, viewport, hasTouch = false, initialActivity, initialInbox, initialOrderUpMode = "unavailable" }) {
   const stateDir = await mkdtemp(join(root, "state-"));
   const stateFile = join(stateDir, "buzz-catchup-state.json");
 
@@ -641,6 +655,7 @@ async function createSession({ bundlePath, viewport, hasTouch = false, initialAc
       button:focus-visible { outline: 2px solid #4c8dff; outline-offset: 2px; }
     </style></head><body><div id="app"></div></body></html>`,
   );
+  await page.evaluate(value => { window.__noFeed = value; }, noFeed);
   await page.addScriptTag({ path: bundlePath });
   await page.evaluate(
     ({ activity, inbox }) => {
@@ -735,7 +750,7 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
 
     // 2. Verify 4 columns sit side-by-side in the first channel lane.
     const colRects = await page.evaluate(() => {
-      const wanted = ["NEEDS YOU", "READY TO CHECK", "IN PROGRESS", "DONE TODAY"];
+      const wanted = ["NEEDS YOU", "IN PROGRESS", "READY TO CHECK", "DONE TODAY"];
       const headings = [...document.querySelectorAll("h2")];
       return wanted.map((name) => {
         const el = headings.find((h) => h.textContent?.trim() === name);
@@ -847,10 +862,10 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).click();
     const reopenAda = page.getByRole("button", { name: "Move Q3 vendor renewal checklist back to Ready to check" });
     await reopenAda.waitFor();
-    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("2 check"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("1 PR to check"));
     await reopenAda.click();
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).waitFor();
-    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("3 check"));
+    await page.waitForFunction(() => document.querySelector('[data-testid="gk-board-sidebar"]')?.textContent?.includes("2 PRs to check"));
     await session.mount(false);
     await page.getByRole("button", { name: "Mark Q3 vendor renewal checklist checked" }).waitFor();
 
@@ -1010,3 +1025,63 @@ test("phone (390x844, touch): >=44px tap targets, zero overflow, persona groupin
     await session.close();
   }
 });
+
+for (const compact of [false, true]) {
+  test(`default Board without linked runs (${compact ? "phone" : "desktop"})`, { skip }, async () => {
+    const activity = makeBaseActivity();
+    const channel = activity.channels[0];
+    activity.channels = [channel];
+    channel.threads.push({
+      root: hex(10), openable: true, lastAt: NOW_SECS - 10, messages: 2,
+      starter: { pubkey: ALICE_PUBKEY, name: "Alice" }, agents: [],
+      viewerMentioned: false, rootPreview: "Team progress", lastPreview: "Finished",
+    });
+    // The roster facts the activity projection sends with these short previews.
+    for (const thread of channel.threads) {
+      const allStopped = thread.agents.every((agent) => agent.source === "summary" && agent.state === "stopped");
+      thread.agentFacts = {
+        complete: true, viewerOwnsAgent: thread.agents.some((agent) => agent.owner?.pubkey === OWNER), allStopped,
+        latest: allStopped ? [...thread.agents].sort((a, b) => b.at - a.at)[0] ?? null : null,
+        viewerBlocked: null, active: null,
+      };
+    }
+    const session = await createSession({
+      bundlePath: await bundlePromise, noFeed: true, hasTouch: compact,
+      viewport: compact ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+      initialActivity: activity, initialInbox: { status: "live", items: [] },
+    });
+    const { page } = session;
+    try {
+      await session.mount(compact);
+      if (compact) await page.getByRole("tab", { name: "Done, 2" }).tap();
+      const marker = page.getByText(/New result/);
+      await marker.waitFor();
+      assert.doesNotMatch(await page.locator("body").innerText(), /ready to check|checked|Team progress/i);
+      assert.equal(await page.getByRole("tab", { name: /^Check,/ }).count(), 0);
+      const team = page.getByRole("button", { name: "Team activity, 1 thread" });
+      assert.equal(await team.getAttribute("aria-expanded"), "false");
+      if (evidenceDir) {
+        await mkdir(evidenceDir, { recursive: true });
+        await page.screenshot({ path: join(evidenceDir, compact ? "phone-default.png" : "desktop-default.png") });
+      }
+      if (compact) await team.tap();
+      else await team.press("Space");
+      await page.getByText("Team progress").waitFor();
+      assert.equal(await team.getAttribute("aria-expanded"), "true");
+      await team.press("Enter");
+      await page.getByText("Team progress").waitFor({ state: "hidden" });
+      const open = page.getByRole("button", { name: "Open thread for Q3 vendor renewal checklist" });
+      await page.evaluate(() => { window.__failOpen = true; });
+      await open.click();
+      await page.getByText("Navigation failed").waitFor();
+      assert.ok(await marker.isVisible());
+      await page.evaluate(() => { window.__failOpen = false; });
+      await open.click();
+      await marker.waitFor({ state: "hidden" });
+      assert.equal(await page.getByText(/Checked/).count(), 0);
+      assert.deepEqual(session.pageErrors, []);
+    } finally {
+      await session.close();
+    }
+  });
+}

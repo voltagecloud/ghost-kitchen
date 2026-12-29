@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { HISTORY_SECS, MAX_PAGES, WINDOW_SECS, createActivity, readChannel } from "./channels/server/activity.mjs";
+import { createCatchupStore } from "./channels/server/catchup.mjs";
+import { buildGhostKitchenCatchupBoard } from "./channels/shared/catchup-board.mjs";
 
 const hex = (n) => n.toString(16).padStart(64, "0");
 const channel = "6f1c1b2e-3d4a-4b5c-8d9e-0f1a2b3c4d5e";
@@ -541,5 +543,165 @@ for (const late of [false, true]) test(`an incomplete sharing read supersedes ov
   for (const thread of [state.thread, feed.current().channels[0].threads[0]]) {
     assert.equal(thread.agents[0].state, "unknown");
     assert.equal(thread.agents[0].text, "");
+  }
+});
+
+// The Board over a roster longer than the 16-row preview. Rows sort by owner
+// then key, so the other person's owner key sorts first and the last agent of
+// each roster below is the clipped one.
+const other = hex(0);
+const crowd = Array.from({ length: 16 }, (_, n) => hex(100 + n));
+const last = hex(200);
+
+/** One thread through the real projection; `agents` are `{ pubkey, owner, state, text, at }`. */
+async function boardOver(agents, { starter = sam, addReplies, shared = () => true, unchecked = [] } = {}) {
+  const root = message(starter, nowSecs - 3600, "Release checklist");
+  const events = [root], speakers = new Map();
+  const post = ({ pubkey, owner: by, state = "stopped", text = `Summary ${pubkey.slice(-3)}`, at = nowSecs - 600 }) => {
+    const event = summary(pubkey, at, root.id, state, text);
+    events.push(event);
+    if (!unchecked.includes(pubkey)) speakers.set(event.id, { agent: true, owner: by });
+    return event;
+  };
+  for (const agent of agents) post(agent);
+  addReplies?.(root, events, speakers);
+  const fake = relay(events, { speakers,
+    activity: (list) => ({ channel, owners: list.map((key) => ({ owner: key, public: shared(key) })) }) });
+  // The Board acts only where the viewer's role can post.
+  const exec = async (command, args) => args.join(" ") === `--format json channels members --channel ${channel}`
+    ? { code: 0, stdout: JSON.stringify([{ pubkey: owner, role: "member" }]) } : fake.exec(command, args);
+  const feed = createActivity({ owner, exec, now: () => nowSecs * 1000, home });
+  const stateFile = path.join(await mkdtemp(path.join(home, "board-")), "state.json");
+  const store = createCatchupStore({ owner, currentActivity: () => feed.current(), stateFile, env: {}, now: () => nowSecs * 1000 });
+  const read = async () => {
+    await feed.refresh();
+    const thread = feed.current().channels[0].threads.find((entry) => entry.root === root.id);
+    return { thread, card: await board(feed.current()) };
+  };
+  const board = async (activity) => buildGhostKitchenCatchupBoard({
+    activity, inbox: { status: "live", items: [] }, catchupState: await store.state(),
+    nowMs: nowSecs * 1000, localDayStartMs: (nowSecs - 7200) * 1000,
+  }).cards.find((card) => card.root === root.id);
+  return { ...await read(), read, board, post, store, feed };
+}
+
+const stoppedCrowd = () => crowd.map((pubkey) => ({ pubkey, owner: other }));
+
+test("Board: the viewer's agent past the preview keeps another person's thread visible", async () => {
+  const without = await boardOver(stoppedCrowd());
+  assert.equal(without.card.teamActivity, true, "exactly 16 agents: collapses as before");
+  assert.equal(without.thread.agents.length, 16);
+  assert.equal(without.thread.agentFacts.viewerOwnsAgent, false);
+  const { thread, card } = await boardOver([...stoppedCrowd(), { pubkey: last, owner }]);
+  assert.equal(thread.agents.length, 16);
+  assert.ok(!thread.agents.some((agent) => agent.pubkey === last), "the preview limit is unchanged");
+  assert.equal(thread.agentFacts.viewerOwnsAgent, true);
+  assert.equal(card.teamActivity, false);
+});
+
+test("Board: a working agent past the preview holds New result, then supplies it", async () => {
+  const agents = [...crowd.map((pubkey) => ({ pubkey, owner: other })), { pubkey: last, owner, state: "working", text: "Still testing" }];
+  const run = await boardOver(agents, { starter: owner });
+  assert.ok(!run.thread.agents.some((agent) => agent.pubkey === last));
+  assert.equal(run.card.newResult, null);
+  assert.equal(run.card.bucket, "in_progress");
+  assert.equal(run.card.receipt, "Still testing");
+
+  const done = run.post({ pubkey: last, owner, text: "All tests pass", at: nowSecs - 60 });
+  const { thread, card } = await run.read();
+  assert.ok(!thread.agents.some((agent) => agent.pubkey === last));
+  assert.deepEqual(card.newResult, { activityMs: (nowSecs - 60) * 1000, watermarkId: `result:summary:${done.id}` });
+  assert.equal(card.receipt, "All tests pass");
+  // Opening it is recorded at the clipped summary's time, so it does not come back.
+  await run.store.check({ channel, root: thread.root, checkedAtMs: card.newResult.activityMs, watermarkId: card.newResult.watermarkId });
+  assert.equal((await run.read()).card.newResult, null);
+});
+
+test("Board: a retained root can lose an attested reply in the same second", async () => {
+  const { thread, card } = await boardOver(stoppedCrowd(), {
+    starter: owner,
+    addReplies(root, events, speakers) {
+      const reply = message(last, root.created_at, "Starting", root.id, [auth]);
+      speakers.set(reply.id, { agent: true, owner });
+      events.push(reply);
+      for (let n = 1; n <= 199; n++) events.push(message(sam, root.created_at + n, "Update", root.id));
+    },
+  });
+  assert.equal(thread.agents.length, 16);
+  assert.equal(card.newResult, null);
+  assert.equal(thread.agentFacts.complete, false);
+  assert.equal(card.teamActivity, false);
+});
+
+test("Board: same-second receipt, actor and watermark follow the greatest summary ID", async () => {
+  const { thread, card } = await boardOver([...stoppedCrowd(), { pubkey: last, owner, text: "Final report" }], { starter: owner });
+  assert.ok(!thread.agents.some((agent) => agent.pubkey === last));
+  assert.equal(thread.agentFacts.latest.pubkey, last);
+  assert.equal(card.receipt, "Final report");
+  assert.equal(card.actor.pubkey, last);
+  assert.deepEqual(card.newResult, {
+    activityMs: (nowSecs - 600) * 1000,
+    watermarkId: `result:summary:${thread.agentFacts.latest.summaryId}`,
+  });
+});
+
+test("Board: exactly 16 agents still report a New result", async () => {
+  const { card } = await boardOver(stoppedCrowd(), { starter: owner });
+  assert.ok(card.newResult);
+});
+
+test("Board: the viewer's blocked agent past the preview needs them", async () => {
+  const { card } = await boardOver([...stoppedCrowd(), { pubkey: last, owner, state: "blocked", text: "No access" }]);
+  assert.equal(card.bucket, "needs_you");
+  assert.match(card.statusLine, /Blocked$/);
+  assert.equal(card.receipt, "No access");
+});
+
+test("Board: preview coverage keeps redundant active and blocked rows out of the snapshot", async () => {
+  for (const state of ["working", "waiting", "blocked"]) {
+    const agents = crowd.map((pubkey) => ({ pubkey, owner }));
+    const { thread, card } = await boardOver([
+      { ...agents[0], state, text: "Visible update" }, ...agents.slice(1),
+      { pubkey: last, owner, state, at: nowSecs - 60, text: "Redundant update" },
+    ], { starter: owner });
+    assert.equal(card.bucket, state === "blocked" ? "needs_you" : "in_progress");
+    assert.equal(card.receipt, "Visible update");
+    assert.equal(thread.agentFacts.active, null);
+    assert.equal(thread.agentFacts.viewerBlocked, null);
+    assert.ok(!JSON.stringify(thread).includes("Redundant update"));
+  }
+});
+
+test("Board: a private agent past the preview blocks New result and adds nothing about itself", async () => {
+  const { thread, card } = await boardOver([...stoppedCrowd(), { pubkey: last, owner: avery, state: "working", text: "Secret plan" }],
+    { starter: owner, shared: (key) => key !== avery });
+  assert.equal(card.newResult, null);
+  assert.equal(thread.agentFacts.active, null);
+  assert.equal(thread.agentFacts.latest, null);
+  const sent = JSON.stringify(thread);
+  assert.ok(!sent.includes(last) && !sent.includes("Secret plan"));
+});
+
+test("Board: a missing or incomplete roster shows no New result and collapses nothing", async () => {
+  const mine = await boardOver(stoppedCrowd(), { starter: owner });
+  const team = await boardOver(stoppedCrowd());
+  for (const run of [mine, team]) {
+    // An older daemon's snapshot has the preview alone.
+    const old = structuredClone(run.feed.current());
+    for (const thread of old.channels[0].threads) delete thread.agentFacts;
+    const card = await run.board(old);
+    assert.equal(card.newResult, null);
+    assert.equal(card.teamActivity, false);
+  }
+  const pending = await boardOver([...stoppedCrowd(), { pubkey: last, owner: other }], { starter: owner, unchecked: [last] });
+  assert.equal(pending.thread.agentFacts.complete, false);
+  assert.equal(pending.card.newResult, null);
+  // Incomplete on its own holds both, whatever the channel's pending count says.
+  for (const run of [mine, team]) {
+    const partial = structuredClone(run.feed.current());
+    partial.channels[0].threads[0].agentFacts.complete = false;
+    const card = await run.board(partial);
+    assert.equal(card.newResult, null);
+    assert.equal(card.teamActivity, false);
   }
 });

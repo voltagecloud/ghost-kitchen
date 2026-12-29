@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createActivity } from "./channels/server/activity.mjs";
 import { createCatchupStore } from "./channels/server/catchup.mjs";
-import { scopedThreadCheckKey } from "./channels/shared/catchup-board.mjs";
+import { buildGhostKitchenCatchupBoard, scopedThreadCheckKey } from "./channels/shared/catchup-board.mjs";
 
 const prefix = process.env.PASEO_TEST_PREFIX;
 assert.ok(prefix, "Set PASEO_TEST_PREFIX to a directory with esbuild, react, react-test-renderer, and zod");
@@ -41,6 +42,7 @@ await build({
   stdin: {
     contents: [
       'export { contributeCatchupBoard, BOARD_SCREEN } from "./catchup-board.tsx";',
+      'export { createBoardClientStore } from "./catchup-board-store.ts";',
       'export { buildEngineeringDestinations, createBoardLinkedRunsHook, projectVerifiedBoardLinks, sanitizeLinkForDisplay, selectUniqueThreadParents, threadParentGroupKey, useNoLinkedRuns } from "./catchup-board-linked.ts";',
       'export { goalHistory, goalReads } from "./linked-goals.tsx";',
       'export * as contracts from "../shared/contracts";',
@@ -83,6 +85,8 @@ const {
   threadParentGroupKey,
   goalHistory,
   goalReads,
+  contracts,
+  createBoardClientStore,
 } = load(output);
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.__openedUrls = [];
@@ -183,6 +187,23 @@ function makeActivity() {
   };
 }
 
+function reviewFixture(activity, head = "a") {
+  return {
+    linkedBindings: activity.channels[0].threads.map(({ root }, index) => ({
+      viewer, root, channel: opsChannel, epoch: activity.marker.epoch, state: "succeeded",
+      runId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa" + index,
+      prUrl: "https://github.com/example/app/pull/" + (index + 1),
+      review: { state: "open", merged: false, assignee: viewer, action: "review", head, requestId: "1" },
+    })),
+    runOpeners: new Map(), runOpenError: null,
+  };
+}
+
+function reviewTokens(activity) {
+  const model = buildGhostKitchenCatchupBoard({ activity, nowMs, ...reviewFixture(activity) });
+  return Object.fromEntries(model.cards.map(card => [card.key, card.watermarkId]));
+}
+
 function textContent(node) {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (!node || typeof node !== "object") return "";
@@ -207,7 +228,7 @@ function setupPlugin({ rpcHandler }) {
   };
   const actSnap = makeActivity();
   const inboxSnap = { status: "live", error: null, supported: true, items: [] };
-  const stop = contributeCatchupBoard(client, () => actSnap, () => inboxSnap);
+  const stop = contributeCatchupBoard(client, () => actSnap, () => inboxSnap, () => reviewFixture(actSnap));
   return { screens, sidebarItems, stop };
 }
 
@@ -246,7 +267,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
       sideTree = create(React.createElement(Sidebar, { openScreen: () => {}, currentScreen: null, theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" } }));
       tree = create(React.createElement(Screen, { theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" }, navigation: { openAgent: () => {} }, params: {} }));
     });
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 check");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 PR to check");
 
     const fullText = textContent(tree.toJSON());
     assert.match(fullText, /Forger/);
@@ -281,7 +302,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
     const reopenBtn = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Move Board deck memo back to Ready to check");
     assert.ok(reopenBtn);
     await act(async () => { await reopenBtn.props.onPress(); });
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 check");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 PR to check");
 
     // Switch to Catch up + By persona cleanly.
     const catchupTab = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel?.startsWith("Catch up,"));
@@ -298,7 +319,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
     const afterFail = textContent(tree.toJSON());
     assert.match(afterFail, /Disk read-only/);
     assert.match(afterFail, /Check 1/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 check");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 PR to check");
   } finally {
     if (sideTree) await act(async () => { sideTree.unmount(); });
     if (tree) await act(async () => { tree.unmount(); });
@@ -361,7 +382,8 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
     },
   };
   const inboxSnap = { status: "live", error: null, supported: true, items: [] };
-  const stop = contributeCatchupBoard(client, useLiveActivity, () => inboxSnap);
+  let head = "a";
+  const stop = contributeCatchupBoard(client, useLiveActivity, () => inboxSnap, () => reviewFixture(clientActivity, head));
 
   let tree = null;
   try {
@@ -402,7 +424,7 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
     const afterCheck = await store.state();
     assert.equal(afterCheck.checked[key], displayedWatermarkMs);
 
-    // 2. Client receives the newer activity snapshot -> unseen reply immediately re-surfaces in Ready to check
+    head = "b"; // The second snapshot includes a new PR head
     //    AND displays the actual newer reply text (not the older agent summary)!
     await act(async () => {
       publishClient(structuredClone(serverActivity));
@@ -419,6 +441,13 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
       checkedAtMs: clockNowMs + 86_400_000,
     });
     assert.equal(skewed.checkedAtMs, newerEventSecs * 1000);
+
+    // A clamped thread timestamp alone cannot acknowledge the new head.
+    assert.match(textContent(tree.toJSON()), /Check 1/);
+    await act(async () => {
+      tree.root.findAllByType("Pressable").find(p => p.props.accessibilityLabel === "Mark Board deck memo checked").props.onPress();
+      await pendingCheck;
+    });
 
     // 4. Readback on fresh remount confirms the persisted watermark keeps the checked thread in Done!
     await act(async () => { tree.unmount(); tree = null; });
@@ -439,8 +468,7 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
     assert.match(readbackText, /Check 0/);
     assert.match(readbackText, /Done 1/);
 
-    // 4b. Distinct reply arriving in the EXACT same second (`newerEventSecs`) with a new reply id/message count
-    //     resurfaces back into Ready to check even across a fresh remount!
+    // 4b. Same-second chatter leaves the acknowledged head alone.
     serverActivity = structuredClone(serverActivity);
     serverActivity.channels[0].threads[1].messages = 4;
     serverActivity.channels[0].threads[1].lastAt = newerEventSecs;
@@ -466,8 +494,8 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
       await pendingStateRead;
     });
     const sameSecText = textContent(tree.toJSON());
-    assert.match(sameSecText, /Check 1/);
-    assert.match(sameSecText, /Second same-second correction on slide 4/);
+    assert.match(sameSecText, /Check 0/);
+    assert.match(sameSecText, /Done 1/);
 
     // 5. Channel revocation invalidates state readback and rejects further checks/unchecks!
     serverActivity = {
@@ -490,7 +518,7 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
       ...clientActivity,
       viewer: hex(0xf),
     };
-    assert.deepEqual((await store.state()).checked, {});
+    await assert.rejects(store.state(), /activity unavailable/);
     await assert.rejects(
       () => store.check({ channel: opsChannel, root: hex(2), checkedAtMs: newerEventSecs * 1000 }),
       /stale, mismatched, or unavailable/,
@@ -500,7 +528,7 @@ test("real RPC/store integration: stale render -> new event -> check uses displa
       ...clientActivity,
       status: "stale",
     };
-    assert.deepEqual((await store.state()).checked, {});
+    await assert.rejects(store.state(), /activity unavailable/);
     await assert.rejects(
       () => store.check({ channel: opsChannel, root: hex(2), checkedAtMs: newerEventSecs * 1000 }),
       /stale, mismatched, or unavailable/,
@@ -611,7 +639,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
     },
   };
   const inboxLive = { status: "live", error: null, supported: true, items: [] };
-  const stop = contributeCatchupBoard(client, () => twoReadyActivity, () => inboxLive);
+  const stop = contributeCatchupBoard(client, () => twoReadyActivity, () => inboxLive, () => reviewFixture(twoReadyActivity));
 
   let sideTree = null;
   let tree = null;
@@ -660,7 +688,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
     await act(async () => {
       retryPoll.resolve({
         checked: { [keyA]: (nowSecs - 90) * 1000, [keyB]: (nowSecs - 180) * 1000 },
-        watermarks: {},
+        watermarks: reviewTokens(twoReadyActivity),
         updatedAt: nowMs,
         orderUp: null,
       });
@@ -691,7 +719,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
       throw new Error(`Unexpected ${contract.name}`);
     },
   };
-  const stopOpen = contributeCatchupBoard(clientOpen, () => twoReadyActivity, () => inboxLive);
+  const stopOpen = contributeCatchupBoard(clientOpen, () => twoReadyActivity, () => inboxLive, () => reviewFixture(twoReadyActivity));
   let treeOpen = null;
   try {
     const ScreenOpen = screensOpen.get(BOARD_SCREEN).Component;
@@ -743,7 +771,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
 
   const store = createCatchupStore({
     owner: viewer,
-    currentActivity: () => currentAct,
+    currentActivity: () => currentAct ?? { status: "live", viewer, refreshedAt: nowMs, channels: [] },
     stateFile,
     env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741" },
     fetchImpl: async () =>
@@ -770,7 +798,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
   let tree2 = null;
   try {
     const Screen2 = screens2.get(BOARD_SCREEN).Component;
-    // Startup (activity: null, inbox: null) + malformed `{}` summary probe:
+    // Client subscription still loading while the daemon has a live empty snapshot:
     await act(async () => {
       tree2 = create(React.createElement(Screen2, { theme, host: { id: "h1", label: "host" }, layout: { compact: false, platform: "web" }, params: {} }));
     });
@@ -896,7 +924,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
       throw new Error(`Unexpected RPC ${contract.name}`);
     },
   };
-  const stopA = contributeCatchupBoard(clientA, () => twoReadyActivity, () => inboxLive);
+  const stopA = contributeCatchupBoard(clientA, () => twoReadyActivity, () => inboxLive, () => reviewFixture(twoReadyActivity));
   let treeA = null;
   try {
     const ScreenA = screensA.get(BOARD_SCREEN).Component;
@@ -925,7 +953,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
 
     // check#1 resolves -> MUST NOT flip Card A back to Done, and now uncheck#1 fires!
     await act(async () => {
-      check1.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: null });
+      check1.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: reviewTokens(twoReadyActivity)[keyA] });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -947,7 +975,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
     const reopenBtnA2 = treeA.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Move Card A back to Ready to check");
     await act(async () => { reopenBtnA2.props.onPress(); });
     await act(async () => {
-      check2.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: null });
+      check2.resolve({ key: keyA, checkedAtMs: (nowSecs - 90) * 1000, watermarkId: reviewTokens(twoReadyActivity)[keyA] });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -992,7 +1020,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
       throw new Error(`Unexpected RPC ${contract.name}`);
     },
   };
-  const stopB = contributeCatchupBoard(clientB, () => twoReadyActivity, () => inboxLive);
+  const stopB = contributeCatchupBoard(clientB, () => twoReadyActivity, () => inboxLive, () => reviewFixture(twoReadyActivity));
   let treeB = null;
   try {
     const ScreenB = screensB.get(BOARD_SCREEN).Component;
@@ -1204,6 +1232,22 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     currentGeneration: () => 0,
   });
   assert.equal(crossResult.linkedBindings.length, 0, "cross-viewer GoalRead must be dropped");
+
+  const finished = makeGoalRead({
+    parentId: parentA, root: hex(1), runId: runA, handoffId: handoffA, childId: "child-a", state: "succeeded",
+  });
+  const grant = { state: "open", merged: false, assignee: viewer, action: "review", head: "a", requestId: "1" };
+  finished.bindings[0].prUrl = "https://github.com/example/app/pull/123";
+  finished.bindings[0].review = grant;
+  const projectFinished = () => projectVerifiedBoardLinks({
+    activity: liveActivity,
+    reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: finished }],
+    nowSecs, getActivity: () => liveActivity, isStillMounted: () => true, currentGeneration: () => 0,
+  }).linkedBindings[0];
+  assert.deepEqual(projectFinished()?.review, grant);
+  assert.equal(projectFinished()?.prUrl, finished.bindings[0].prUrl);
+  finished.bindings[0].review = { ...grant, assignee: otherViewer };
+  assert.equal(projectFinished()?.review, null);
 
   const guestActivity = structuredClone(liveActivity);
   guestActivity.channels[0].canPost = false;
@@ -1493,7 +1537,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     const rendered = textContent(tree.toJSON());
     // Card A (viewer's decision) folds into Needs you with its verified question; Card B (otherViewer's decision)
     // stays in In progress and NEVER leaks SECRET_OTHER_VIEWER_QUESTION!
-    assert.match(rendered, /1 needs you · 0 ready to check · 1 active · 0 done today/);
+    assert.match(rendered, /1 needs you · 1 active · 0 done today/);
     assert.match(rendered, /Approve staging DB migration\?/);
     assert.doesNotMatch(rendered, /SECRET_OTHER_VIEWER_QUESTION/);
     assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you");
@@ -1690,16 +1734,16 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
 
   // 4. Blocker #1 & #3 regression: real createCatchupStore with 6 same-second stopped agents +
   //    32-char lastAtRevision + completed linked run NEWER than thread (10:05 vs 10:00):
-  //    - Watermark does NOT truncate off `u:` (<= 160 chars)
+  //    - Review watermark fits the persisted limit
   //    - Check persists cleanly across remount readback
   //    - Temporary linked-read outage (`linkedBindings: null`) keeps thread in Done today!
   //    - Restoring the SAME linked run keeps thread in Done today!
-  //    - Subsequent newer linked-run update (same runId & state, 10:09) resurfaces in Ready to check!
+  //    - Only a new review revision resurfaces in Ready to check.
   const realDir = await mkdtemp(join(tmpdir(), "buzz-catchup-linked-check-"));
   const realStateFile = join(realDir, "state.json");
   const threadLastSecs = nowSecs - 600; // 10:00
   let linkedCompletedIso = new Date((nowSecs - 300) * 1000).toISOString(); // 10:05 (newer than thread!)
-  let linkedOutcomeText = "PR #88 merged cleanly";
+  let linkedOutcomeText = "PR #42 awaits review";
   let linkedOutage = false;
   const sixSameSecondAgents = Array.from({ length: 6 }, (_, idx) => ({
     pubkey: hex(0x500 + idx),
@@ -1774,6 +1818,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
       throw new Error(`Unexpected RPC ${contract.name}`);
     },
   };
+  let reviewHead = "a";
   const makeLinkedHook = () => () => ({
     linkedBindings: linkedOutage
       ? null
@@ -1789,7 +1834,8 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
             blocker: null,
             outcome: linkedOutcomeText,
             updatedAt: linkedCompletedIso,
-            prUrl: null,
+            prUrl: "https://github.com/example/app/pull/42",
+            review: { state: "open", merged: false, assignee: viewer, action: "review", head: reviewHead, requestId: "1" },
           },
         ],
     runOpeners: new Map(),
@@ -1814,7 +1860,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
 
     await remount();
     assert.match(textContent(realTree.toJSON()), /1 ready to check/);
-    assert.match(textContent(realTree.toJSON()), /PR #88 merged cleanly/);
+    assert.match(textContent(realTree.toJSON()), /PR #42 awaits review/);
 
     // Check the completed linked run -> persists cleanly through real store WITHOUT bouncing back!
     const chkBtn = realTree.root
@@ -1827,7 +1873,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     });
     const persistedAfterCheck = await realStore.state();
     const persistedWm = persistedAfterCheck.watermarks[scopedThreadCheckKey(viewer, opsChannel, hex(1))];
-    assert.ok(persistedWm && persistedWm.length <= 160 && /\|u:[0-9a-f]{16}:\d+$/.test(persistedWm), `expected bounded watermark with u: suffix, got ${persistedWm}`);
+    assert.match(persistedWm, /^review:[0-9a-f]{32}$/);
     assert.match(textContent(realTree.toJSON()), /0 ready to check/);
     assert.match(textContent(realTree.toJSON()), /1 done today/);
 
@@ -1839,7 +1885,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     // Temporary linked-read outage (`linkedBindings: null`) -> MUST NOT resurrect checked card!
     linkedOutage = true;
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i);
     assert.match(textContent(realTree.toJSON()), /1 done today/);
 
     // Linked read recovers with the EXACT SAME linked completion -> stays in Done today!
@@ -1848,51 +1894,23 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     assert.match(textContent(realTree.toJSON()), /0 ready to check/);
     assert.match(textContent(realTree.toJSON()), /1 done today/);
 
-    // Subsequent newer linked-run update (same runId & state, newer timestamp 10:09) -> RESURFACES despite 6 same-second agents!
+    // Incidental updates cannot restore a checked review. A new head can.
     linkedCompletedIso = new Date((nowSecs - 60) * 1000).toISOString();
     linkedOutcomeText = "Follow-up verification succeeded";
     await remount();
+    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    reviewHead = "b";
+    await remount();
     assert.match(textContent(realTree.toJSON()), /1 ready to check/);
     assert.match(textContent(realTree.toJSON()), /Follow-up verification succeeded/);
-
-    // Check during outage (after Reopen) when linked completion is NOT newer than thread (<= threadLastSecs) ->
-    // restoring the pre-check binding must keep the thread in Done today, and a later post-check completion resurfaces!
-    linkedCompletedIso = new Date((threadLastSecs - 30) * 1000).toISOString();
     linkedOutage = true;
     await remount();
-    const reopenDuringOutage = realTree.root
-      .findAllByType("Pressable")
-      .find((p) => p.props.accessibilityLabel === "Move Migration completion check back to Ready to check");
-    assert.ok(reopenDuringOutage);
-    await act(async () => {
-      reopenDuringOutage.props.onPress();
-      await linkedCheckPromise;
-    });
-    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
-    const chkDuringOutage = realTree.root
-      .findAllByType("Pressable")
-      .find((p) => p.props.accessibilityLabel === "Mark Migration completion check checked");
-    assert.ok(chkDuringOutage);
-    await act(async () => {
-      chkDuringOutage.props.onPress();
-      await linkedCheckPromise;
-    });
-    assert.match(textContent(realTree.toJSON()), /1 done today/);
-    linkedOutage = false;
-    await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
-    assert.match(textContent(realTree.toJSON()), /1 done today/);
-    // A genuinely post-check linked completion (> checkedAtMs) still resurfaces cleanly!
-    linkedCompletedIso = new Date((nowSecs - 30) * 1000).toISOString();
-    linkedOutcomeText = "Post-outage completion";
-    await remount();
-    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
-    assert.match(textContent(realTree.toJSON()), /Post-outage completion/);
+    assert.doesNotMatch(textContent(realTree.toJSON()), /Reopen|✓ Checked/);
 
     // 5. Phase A legacy watermark compatibility regression (GK-only & linked):
     //    Seed a ~114-char Phase A raw watermark (32-char lastAtRevision + 3 same-second stopped agents)
     //    directly in realStore. Upgrading to compact hashed thread tokens MUST keep unchanged thread in
-    //    Done today, while a genuine same-second revision change MUST still resurface it!
+    //    Done today, including after an unrelated same-second reply.
     const threeSameSecondAgents = sixSameSecondAgents.slice(0, 3);
     const legacyRev = "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7";
     const legacyAgentsPart = threeSameSecondAgents
@@ -1911,12 +1929,12 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
       watermarkId: phaseALegacyWm,
     });
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/, "unchanged Phase A checked thread must stay Done today");
+    assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i, "unchanged Phase A checked thread must stay Done today");
     assert.match(textContent(realTree.toJSON()), /1 done today/, "unchanged Phase A checked thread must stay Done today");
-    // Genuine same-second event changes lastAtRevision -> MUST resurface!
+    // A same-second event cannot establish a review.
     threadAct.channels[0].threads[0].lastAtRevision = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8";
     await remount();
-    assert.match(textContent(realTree.toJSON()), /1 ready to check/, "genuine same-second event after Phase A check must resurface");
+    assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i, "a same-second event alone cannot establish a review");
   } finally {
     if (realTree) await act(async () => { realTree.unmount(); });
     stopReal();
@@ -2254,14 +2272,14 @@ test("LAB-487 client rendering: sourceOfTruth, Show/Ask/Unstick blocks, no dupli
     await act(async () => { mentionOpenButtons[0].props.onPress(); });
     assert.equal(openedScreens.length, 1);
 
-    // 6. Ready-to-check card preserves absent-block parity (no sourceOfTruth, no blocks, keeps ✓ Checked).
+    // 6. An informational card has no blocks or check action.
     const readyCardNode = tree.root.findAllByProps({ testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${readyRoot}` })[0];
     assert.ok(readyCardNode);
     assert.equal(readyCardNode.findAllByProps({ testID: "gk-catchup-source-of-truth" }).length, 0);
     assert.equal(readyCardNode.findAllByProps({ testID: "gk-catchup-blocks" }).length, 0);
     assert.equal(
       readyCardNode.findAllByType("Pressable").filter((p) => p.props.accessibilityLabel === "Mark Board deck memo checked").length,
-      1,
+      0,
     );
 
     // 7. Zero new/unexpected RPCs issued (only initial state + explicit thread.open), and sanitizeLinkForDisplay rejects loopback hosts.
@@ -2454,4 +2472,47 @@ test("LAB-487 client valid->missing viewer transition: drops matched/unmatched m
     if (tree) await act(async () => { tree.unmount(); });
     stop();
   }
+});
+
+test("an older open in flight never replaces a newer seen result on screen", async (t) => {
+  const key = "v1:viewer:channel:root";
+  const seen = "s1:viewer:channel:root";
+  const newer = `result:summary:${"b".repeat(64)}`;
+  const store = createBoardClientStore({
+    rpc: (contract) => contract === contracts.catchupState
+      ? Promise.resolve({ checked: { [seen]: 2000 }, watermarks: { [seen]: newer }, updatedAt: 2000, orderUp: null })
+      : new Promise(() => {}),
+  });
+  t.after(() => store.dispose());
+  store.subscribe(() => {});
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const activityMs of [2000, 1000]) {
+    void store.check({ key, channel: "channel", root: "root", activityMs, watermarkId: `result:summary:${"a".repeat(64)}` });
+    assert.equal(store.getSnapshot().effective.watermarks[seen], newer);
+    assert.equal(store.getSnapshot().effective.checked[seen], 2000);
+  }
+});
+
+test("the activity schema keeps the roster facts the Board needs", async () => {
+  const root = hex(1), agent = hex(2), summaryId = hex(3), at = nowSecs - 60;
+  const events = [
+    { id: root, pubkey: viewer, kind: 9, created_at: nowSecs - 600, content: "Release", tags: [["h", opsChannel]] },
+    { id: summaryId, pubkey: agent, kind: 9, created_at: at, content: "Done", tags: [["h", opsChannel],
+      ["e", root, "", "reply"], ["auth", hex(9), "", "f".repeat(128)], ["buzz-progress", "1", "stopped", ""]] },
+  ];
+  const exec = async (_command, args) => {
+    const line = args.join(" ");
+    const out = line.startsWith("paseo workspace list") ? { workspaces: [{ directory: "ops", channel: opsChannel }], shared: [] }
+      : line.startsWith("paseo workspace activity") ? { channel: opsChannel, owners: [{ owner: viewer, public: true }] }
+      : line.startsWith("--format json paseo speakers") ? [{ id: summaryId, agent: true, owner: viewer }]
+      : line.startsWith("--format json messages get") ? events : [];
+    return { code: 0, stdout: JSON.stringify(out) };
+  };
+  const feed = createActivity({ owner: viewer, exec, now: () => nowMs, home: dir });
+  await feed.refresh();
+  const snapshot = feed.current();
+  await feed.close();
+  const sent = snapshot.channels[0].threads[0].agentFacts;
+  assert.equal(sent.latest.summaryId, summaryId);
+  assert.deepEqual(contracts.activitySnapshot.parse(snapshot).channels[0].threads[0].agentFacts, sent);
 });
