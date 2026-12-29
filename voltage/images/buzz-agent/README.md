@@ -4,7 +4,7 @@ Run the Ghost Kitchen harness and developer tools inside a Kubernetes [Agent San
 Each developer supplies their own accounts at runtime.
 
 The image contains Codex and Claude ACP adapters, Rust, Node, Go, Python, Git, GitHub CLI, `via`, `kubectl`, and SQL clients.
-It also contains the Antigravity CLI (`agy` 1.5.29), whose `agy acp` server runs Gemini workers. `install-agy.sh` pins Google's release by SHA-512 for each architecture, and the paseo-daemon image installs the same release. The binary is root-owned, so its background updater cannot replace it.
+It also contains the Antigravity CLI (`agy` 1.6.5), whose `agy acp` server runs Gemini workers. `install-agy.sh` pins Google's release by SHA-512 for each architecture, and the paseo-daemon image installs the same release. The binary is root-owned, so its background updater cannot replace it.
 For the `rust-crap-score` engineering skill, it also has `cargo-llvm-cov` 0.8.5 (checksum-pinned release), `knots` 1.16.0 (built from crates.io with its published lockfile), and the toolchain's `llvm-tools-preview` component. The skill rejects other versions.
 For browser tests and the `walkthrough-video` skill, it also contains Chromium's system libraries, ffmpeg, and Piper with two voices in `/opt/walkthrough-video` (`WALKTHROUGH_CACHE`).
 Each Playwright version needs its own browser build, so the image has no browser. Install the one that matches the repository's Playwright at runtime, for example `npx playwright install chromium` in the project's `packages/e2e`.
