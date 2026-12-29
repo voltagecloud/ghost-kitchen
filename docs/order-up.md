@@ -297,6 +297,45 @@ each origin to one run and scope. Schedule resume_release with that run
 until terminal status, including after restart. Only the trusted controller
 can schedule ticks. Completed submissions return their recorded result.
 
+### Upgrade a home from schema 0037 to 0044
+
+Order Up `8d7490bb` changes the database. The new server migrates it when it
+starts, so prepare first.
+
+1. Stop other writers and traffic.
+2. Take a backup of the database and verify it.
+3. Start the new version.
+4. Check the database read-only, before you let traffic or other writers back:
+
+   ```sql
+   SELECT version, success, execution_time FROM _sqlx_migrations
+     WHERE version IN (43, 44) ORDER BY version;
+   SELECT name FROM sqlite_schema
+     WHERE type = 'trigger' AND name LIKE 'run_pr_observations_%';
+   PRAGMA integrity_check;
+   ```
+
+   Versions 43 and 44 must both be listed with `success` set to 1. The trigger
+   query must return no rows. The integrity check must return `ok`.
+
+Migration 0043 creates the triggers `run_pr_observations_insert`,
+`run_pr_observations_update` and `run_pr_observations_delete`. Migration 0044
+removes them. This is a one-time approved exception to the no-triggers rule.
+
+**If the upgrade is interrupted**, the triggers stay until 0044 completes. The
+old version still starts normally on that database, but do not start it. Do one
+of these:
+
+- Start the new version again and repeat the checks.
+- Restore the verified backup into a clean directory with a new replica prefix.
+
+After an interruption, `execution_time` for 43 can stay at -1. That is not a
+failure. Never drop the triggers or edit the migration history by hand.
+
+**Restore only into an empty directory**, then compare the result with the
+backup. A restore over leftover database, WAL or SHM files can report success
+and still show newer data.
+
 ### Controller and infrastructure requirements
 
 The [server pin](../voltage/images/paseo-daemon/order-up-source.env)
