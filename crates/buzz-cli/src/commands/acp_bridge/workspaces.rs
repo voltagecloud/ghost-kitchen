@@ -97,8 +97,8 @@ pub(crate) async fn resolve<R: BridgeRelay>(
     let Some(directory) = cwd.and_then(|cwd| directory_of_cwd(&scope.home, cwd)) else {
         return Err(no_channel(relay, scope, cache, cwd).await);
     };
-    let selection = cache.fresh(relay, scope.owner).await?;
     if directory.starts_with('@') {
+        let selection = cache.fresh(relay, scope.owner, Lookup::All).await?;
         // A shared channel routes by its directory alone, only while it is
         // currently shared; teammates' records carry no say in the route.
         let Some(shared_channel) = shared_workspaces::channel_of_directory(&directory)
@@ -115,6 +115,9 @@ pub(crate) async fn resolve<R: BridgeRelay>(
             workspace: None,
         });
     }
+    // An owned directory never routes to a teammate's channel. Keep the
+    // shared roster and project scans out of its lookup deadline.
+    let selection = cache.fresh(relay, scope.owner, Lookup::Owned).await?;
     let Some(workspace) = selection
         .workspaces
         .iter()
@@ -347,6 +350,12 @@ impl<'a, R: BridgeRelay> Live<'a, R> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Owned,
+    All,
+}
+
 /// Workspace lookups shared by session creation, `/fresh`, and listing.
 /// Session creation and `/fresh` always read the relay; listing reuses a
 /// result for [`REUSE`]. A lookup that started before the stored one never
@@ -404,22 +413,25 @@ impl Cache {
         });
     }
 
-    /// Read the owner's workspaces from the relay and remember them.
-    pub(crate) async fn fresh<R: BridgeRelay>(
+    async fn fresh<R: BridgeRelay>(
         &self,
         relay: &R,
         owner: PublicKey,
+        lookup: Lookup,
     ) -> Result<Arc<Selection>, CliError> {
         let ticket = self.started.fetch_add(1, Ordering::AcqRel) + 1;
         let at = Instant::now();
-        let selection = Arc::new(read(relay, owner, &self.gateways).await?);
+        let selection = Arc::new(read(relay, owner, &self.gateways, lookup).await?);
         for skipped in &selection.skipped {
             eprintln!(
                 "acp-bridge: skipped Paseo workspace {}: {}",
                 skipped.slug, skipped.reason
             );
         }
-        self.store_if_newer(ticket, at, &selection);
+        // A partial selection would hide shared channels in session/list.
+        if lookup == Lookup::All {
+            self.store_if_newer(ticket, at, &selection);
+        }
         Ok(selection)
     }
 
@@ -438,7 +450,7 @@ impl Cache {
         };
         match reused {
             Some(selection) => Ok(selection),
-            None => self.fresh(relay, owner).await,
+            None => self.fresh(relay, owner, Lookup::All).await,
         }
     }
 }
@@ -450,6 +462,7 @@ async fn read<R: BridgeRelay>(
     relay: &R,
     owner: PublicKey,
     gateways: &[PublicKey],
+    scope: Lookup,
 ) -> Result<Selection, CliError> {
     let lookup = async {
         // The owner's historical gateway heads count too, so a record from a
@@ -486,6 +499,9 @@ async fn read<R: BridgeRelay>(
         }
         let mut selection =
             shared::select_with_gateways_events(owner, gateways, &projects, &metadata);
+        if scope == Lookup::Owned {
+            return Ok(selection);
+        }
         let owned = selection.workspaces.iter().map(|w| w.channel).collect();
         let relay_key = relay.relay_identity().await?;
         // Shared channels fail closed on their own: a teammate who publishes

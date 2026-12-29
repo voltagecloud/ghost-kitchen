@@ -298,8 +298,7 @@ async fn new_sessions_post_in_their_workspace_channel() {
         assert!(message.contains("Nothing was posted"), "{message}");
     }
 
-    // The lookups above warmed the cache, which listing would reuse. A
-    // new session still reads the replacement that moves alpha.
+    // A new session reads the replacement that moves alpha.
     h.add([workspace(&ids.signer, "alpha", moved, 20)]);
     let (_, root) = h.post_root(210, &at("workspaces/alpha"), "moved").await;
     assert_eq!(channel_of(&root), moved);
@@ -953,6 +952,50 @@ impl Shared {
             self.channel
         )
     }
+}
+
+/// Starting an owned session must not wait on the reader's full set of
+/// shared rosters. The narrower lookup must not hide channels in later lists.
+#[tokio::test]
+async fn owned_route_checks_its_roster_without_discovering_shared_channels() {
+    use super::super::workspaces::{resolve, Cache};
+
+    let s = Shared::new();
+    let scope = s.scope(true);
+    let h = start_scope(s.scope(true), Timing::default());
+    let owned = Uuid::new_v4();
+    h.add(s.events(["member"; 3]));
+    h.add([workspace(&s.owner, "mine", owned, 20)]);
+    h.add(channel(
+        &s.ids.signer,
+        owned,
+        &[
+            scope.owner,
+            s.ids.signer.public_key(),
+            s.ids.agent.public_key(),
+        ],
+    ));
+    let cache = Cache::trusting(&scope);
+    let cwd = scope.home.join("workspaces/mine");
+    let route = resolve(&*h.relay, &scope, &cache, cwd.to_str())
+        .await
+        .unwrap();
+    assert_eq!(route.channel, owned);
+    {
+        let filters = h.relay.query_filters.lock().unwrap();
+        assert!(filters.iter().any(|q| q["kinds"] == json!([39002])
+            && q["#d"] == json!([owned.to_string()])
+            && q["consistency"] == "strong"));
+        assert!(!filters
+            .iter()
+            .any(|q| q["kinds"] == json!([39002]) && q.get("#p").is_some()));
+    }
+
+    let listing = cache.recent(&*h.relay, scope.owner).await.unwrap();
+    assert!(listing
+        .shared
+        .iter()
+        .any(|entry| entry.channel == s.channel));
 }
 
 /// A channel shared by a teammate routes new roots by its `@<uuid>`
