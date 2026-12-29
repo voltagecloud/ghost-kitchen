@@ -46,6 +46,10 @@ pub(super) async fn dispatch(args: LinkedReadArgs, client: &BuzzClient) -> Resul
         allowed: true,
     };
     let unavailable = || CliError::Auth("linked read unavailable".into());
+    // Serde also accepts positional arrays for structs.
+    if !raw.trim_start().starts_with('{') {
+        return Err(unavailable());
+    }
     let response: LinkedReadResponse = serde_json::from_str(&raw).map_err(|_| unavailable())?;
     if response != expected {
         return Err(unavailable());

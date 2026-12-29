@@ -35,6 +35,11 @@ pub(crate) async fn authorize(
             Ok(member) => member,
             Err(response) => return response,
         };
+    // Serde also accepts positional arrays for structs. Keep the original
+    // bytes for deserialization so duplicate fields remain visible.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let Ok(DelegatedChannelAccess {
         owner,
         channel,

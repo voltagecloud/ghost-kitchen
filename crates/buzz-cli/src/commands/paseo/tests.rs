@@ -236,9 +236,17 @@ async fn linked_read_accepts_only_the_exact_delegated_channel_decision() {
         ("channel", json!(Uuid::new_v4())),
         ("request", json!(Uuid::new_v4())),
         ("extra", json!(true)),
+        (
+            "array",
+            json!([owner, keys.public_key(), channel, request, true]),
+        ),
     ] {
         let mut reply = expected.clone();
-        reply[field] = value;
+        if field == "array" {
+            reply = value;
+        } else {
+            reply[field] = value;
+        }
         let allowed = reply == expected;
         let app = Router::new().route(
             "/channels/delegated-access",

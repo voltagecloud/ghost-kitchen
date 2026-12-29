@@ -293,3 +293,30 @@ test("missing and removed grant mounts stay idle until a fresh attachment", asyn
   await pass(n);
   assert.equal(reads, 2);
 });
+
+test("a grant read error preserves coverage until a successful retry confirms withdrawal", async (t) => {
+  const w = await setup(t);
+  w.grant.links = [w.link(1)];
+  let failed = false;
+  const logs = [];
+  const n = w.make({
+    granted: async () => {
+      if (failed) throw new Error("EIO");
+      return w.read.grantedDecisions();
+    },
+    read: async (...args) => failed ? null : w.read(...args),
+    log: (message) => logs.push(message),
+  });
+  t.after(() => n.close());
+  await pass(n);
+  assert.ok(n.covers("child-1"));
+  failed = true;
+  await n.tick();
+  assert.ok(n.covers("child-1"));
+  assert.match(logs.join("\n"), /EIO/);
+  failed = false;
+  w.grant.links = [];
+  await n.tick();
+  assert.equal(n.covers("child-1"), false);
+  assert.equal(w.sent.length, 1);
+});

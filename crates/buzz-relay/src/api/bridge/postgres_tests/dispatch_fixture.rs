@@ -421,11 +421,20 @@ async fn delegated_channel_access(
         assert_eq!(response_headers["cache-control"], "no-store");
         let mut extended = serde_json::from_slice::<Value>(&bytes).unwrap();
         extended["gateway"] = json!(key.public_key());
-        let extra = serde_json::to_vec(&extended).unwrap();
-        let signed = make_nip98_headers(key, &format!("http://{host}{path}"), "POST", &extra);
-        let (rejected, _, _) =
-            oneshot_request_full(state.clone(), "POST", path, host, signed, &extra).await;
-        assert_eq!(rejected.as_u16(), 400);
+        let duplicate = format!(
+            r#"{{"request":"{request}",{}"#,
+            &std::str::from_utf8(&bytes).unwrap()[1..]
+        );
+        for extra in [
+            serde_json::to_vec(&extended).unwrap(),
+            serde_json::to_vec(&json!([owner.public_key(), channel, request])).unwrap(),
+            duplicate.into_bytes(),
+        ] {
+            let signed = make_nip98_headers(key, &format!("http://{host}{path}"), "POST", &extra);
+            let (rejected, _, _) =
+                oneshot_request_full(state.clone(), "POST", path, host, signed, &extra).await;
+            assert_eq!(rejected.as_u16(), 400);
+        }
         assert_eq!(
             serde_json::from_slice::<Value>(&data).unwrap(),
             json!({

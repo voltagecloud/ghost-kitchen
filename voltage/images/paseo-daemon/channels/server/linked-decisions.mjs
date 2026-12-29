@@ -64,7 +64,7 @@ export function createLinkedDecisions({ owner, read, granted, notifications, sta
   const pass = async () => {
     if (!paseo || closed) return;
     await load();
-    const named = await granted().catch(() => []);
+    const named = await granted();
     const stillNamed = new Set(named.map((d) => d.key));
     const listed = [...new Set([...named.map((d) => d.route), ...state.open.map((e) => e.route)])].slice(0, MAX_ROUTES);
     let changed = unsaved;
