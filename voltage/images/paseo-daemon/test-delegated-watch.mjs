@@ -236,6 +236,42 @@ try {
     assert.equal(parseState(await readFile(stateFile, "utf8")).children[CHILD].alert, null);
   }
 
+  // A linked OrderUp decision already pushed for this child. No signal ties a thread question
+  // to it, so the question's owner push is held, not dropped: still open after the decision
+  // resolves, it pushes once, across a restart; answered meanwhile, it never pushes.
+  for (const answered of [false, true]) {
+    const world = fakeWorld();
+    const stateFile = fresh();
+    let covered = true;
+    const coveredBy = (childId) => covered && childId === CHILD;
+    let watch = watcher(world, stateFile, { coveredBy });
+    watch.attach(world.api);
+    world.at(T0);
+    await watch.turnStarted(hookAgent);
+    world.at(T0 + 10);
+    await watch.turnEnded(hookAgent, { kind: "completed" });
+    world.thread = [post(OWNER, T0 - 600, "brief"), post(AGENT, T0 + 120, "Which base branch should the fix target?")];
+    await tickAt(watch, world, T0 + 120 + QUIET_SECS);
+    assert.equal(world.sends.length, 1, "the parent still hears the question");
+    // Held for more passes than MAX_ATTEMPTS, and through a restart, without using up attempts.
+    for (let i = 0; i <= MAX_ATTEMPTS; i++) await tickAt(watch, world, T0 + 300 + ESCALATE_SECS + i * 60);
+    await watch.close();
+    watch = watcher(world, stateFile, { coveredBy });
+    watch.attach(world.api);
+    await tickAt(watch, world, T0 + 900 + ESCALATE_SECS);
+    assert.equal(world.pushes.length, 0, "no owner push beside the open decision notice");
+    if (answered) {
+      world.thread.push(post(OWNER, T0 + 1000 + ESCALATE_SECS, "Target main."));
+      await tickAt(watch, world, T0 + 1060 + ESCALATE_SECS);
+    }
+    covered = false; // The decision resolved.
+    await tickAt(watch, world, T0 + 1120 + ESCALATE_SECS);
+    await tickAt(watch, world, T0 + 1180 + ESCALATE_SECS);
+    assert.equal(world.pushes.length, answered ? 0 : 1, answered ? "an answered question never pushes" : "a still-open question pushes once");
+    if (!answered) assert.match(world.pushes[0].title, /Waiting on an answer/);
+    await watch.close();
+  }
+
   // A question the turn's timeline carried reached the callback; a new prompt answers an open one.
   {
     const world = fakeWorld();

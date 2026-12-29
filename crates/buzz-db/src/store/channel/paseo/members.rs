@@ -102,7 +102,7 @@ fn parse_role(role: Option<String>) -> Result<Option<MemberRole>> {
     .transpose()
 }
 
-pub(super) async fn active_role(
+pub(in super::super) async fn active_role(
     tx: &mut AdmittedTx,
     channel: Uuid,
     key: &PublicKey,
