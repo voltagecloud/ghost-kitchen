@@ -181,6 +181,16 @@ class Forge:
         allow_open = settings.get('allow_open_revision', False)
         check(type(allow_open) is bool, 'invalid allow_open_revision setting')
         self.allow_open_revision = allow_open
+        self.revision = settings.get('revision')
+        if 'revision' in settings:
+            pin = self.revision
+            check(allow_open and self.repair is None and self.policy_base is not None
+                  and isinstance(pin, dict) and set(pin) == {'number', 'branch', 'head'}
+                  and type(pin['number']) is int and 0 < pin['number'] < 10**10
+                  and isinstance(pin['branch'], str) and re.fullmatch(BRANCH, pin['branch'])
+                  and isinstance(pin['head'], str) and re.fullmatch(OID, pin['head']),
+                  'invalid PR revision scope')
+            self.branch = pin['branch']
         mirror_dir = settings.get('mirror_dir')
         if mirror_dir is not None:
             check(isinstance(mirror_dir, str) and bool(mirror_dir) and '\0' not in mirror_dir,
@@ -241,7 +251,7 @@ class Forge:
         draft = pr['draft']
         draft_ok = draft is True or (self.allow_open_revision and draft is False)
         branch_ok = (re.fullmatch(BRANCH, pr['head']['ref'])
-                     and (draft is True or pr['head']['ref'] == self.branch))
+                     and ((draft is True and self.revision is None) or pr['head']['ref'] == self.branch))
         check(pr['state'] == 'open' and draft_ok and pr['number'] == number
               and pr['base']['ref'] == self.base and pr['head']['repo']['full_name'] == self.repo
               and branch_ok and re.fullmatch(OID, pr['head']['sha'])
@@ -554,7 +564,12 @@ class Forge:
             return self.tooling_deliver(req, pack)
         check('id' not in req, 'request refused')
         number = req.get('pr')
+        if self.revision is not None and (number is not None or action != 'status'):
+            check(number == self.revision['number'], 'expected the assigned revision PR')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
+        if self.revision is not None and number is not None:
+            # Pin the start of the update. confirm_push must see the new signed head.
+            check(parent == self.revision['head'], 'revision head changed; request a fresh revision')
         if action == 'publish' and self.repair is not None:
             check(number == self.repair['number'] and branch == self.repair['branch']
                   and parent == self.repair['head'], 'expected the original rejected draft and head')
@@ -575,13 +590,17 @@ class Forge:
             return dict(info, head=head, source=source, size=pack.tell())
         check(req['parent'] == head, 'source moved, check out again and reapply changes')
         signed = self.commit(head, req, patch)
-        # Re-check eligibility after preparing the commit. No force updates, even on retries.
+        # Re-check eligibility after preparing the commit. Never rewrite history, even on retries.
         if number is not None:
             check(self.pull(number) == (branch, head), 'draft branch moved')
         else:
             check(not self.git('ls-remote', '--heads', self.url, 'refs/heads/' + branch, remote=True),
                   'run branch already exists')
-        self.git('push', '--quiet', self.url, signed + ':refs/heads/' + branch, remote=True)
+        ref = 'refs/heads/' + branch
+        # A revision is a direct child of the pinned head. Require that exact
+        # old value at the remote too, including if a merge deleted the ref.
+        lease = ['--force-with-lease=' + ref + ':' + head] if self.revision is not None else []
+        self.git('push', '--quiet', *lease, self.url, signed + ':' + ref, remote=True)
         if number is None:
             try:
                 created = self.api(f'repos/{self.repo}/pulls', dict(head=branch, base=self.base,
@@ -935,7 +954,7 @@ def client():
     actions = parser.add_subparsers(dest='action', required=True)
     for name in ('status', 'checkout', 'publish'):
         cmd = actions.add_parser(name)
-        cmd.add_argument('--pr', type=int, help='existing personal Order Up draft number')
+        cmd.add_argument('--pr', type=int, help='existing personal Order Up PR number')
         if name == 'checkout':
             cmd.add_argument('directory', type=Path)
         if name == 'publish':

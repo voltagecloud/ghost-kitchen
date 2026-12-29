@@ -455,10 +455,18 @@ each container. The provider keeps the signing key and the Git service.
 Run these commands from the tools shell. For an existing pull request, pass
 `--pr NUMBER` to both commands. By default, the PR must be an open,
 same-repository Order Up draft by the enrolled user against the configured base.
-When the controller sets `BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION=1`, `job-git.py`
-enables `allow_open_revision` so updates can target an existing open non-draft
-PR that strictly matches `state == "open"`, `head.ref == self.branch`,
-`base.ref == self.base`, the assigned repository, and the enrolled bot user ID.
+An open non-draft PR requires open-revision authorization and the exact assigned
+branch. By default this is the branch derived from the run ID.
+
+To continue a PR created by another run, use an explicit Order Up `pr-revise`
+job. The authenticated direct launch must set `job_events.allow_open_revision`
+to true and supply `job_events.revision` with the verified `number`, `branch`
+and `head`. The manager reserves `BUZZ_JOB_EVENT_REVISION` for this assignment.
+The worker checks the assigned repository, configured base, author, open state
+and branch, then requires the pinned head before checkout and publication.
+A moved head requires a fresh revision. A pinned job cannot create another PR.
+Deploy the manager and worker before the controller sends revision assignments.
+
 New pull requests always remain drafts (`draft=True`).
 
 ```sh

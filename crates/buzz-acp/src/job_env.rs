@@ -18,6 +18,7 @@ pub(super) fn remove_private_settings(command: &mut Command) {
         .env_remove(SCOPE)
         .env_remove(GRANT)
         .env_remove(ALLOW_OPEN_REVISION)
+        .env_remove("BUZZ_JOB_EVENT_REVISION")
         .env_remove(INGEST_URL)
         .env_remove(INGEST_TOKEN_FILE)
         .env_remove(INGEST_TOKEN)
