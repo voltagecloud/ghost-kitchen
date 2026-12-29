@@ -7,7 +7,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-source = Path('/usr/local/bin/buzz-job-git')
+source = Path(os.environ.get('JOB_GIT_UNDER_TEST') or '/usr/local/bin/buzz-job-git')
 if not source.exists():
     source = Path(__file__).with_name('job-git.py')
 lib = runpy.run_path(str(source))
@@ -208,6 +208,36 @@ with tempfile.TemporaryDirectory() as tmp:
                 dict(open_pr, head=dict(open_pr['head'], ref='main'))]:
         with patch.object(open_forge, 'api', side_effect=[bad, {'id': 23}]):
             refused(open_forge.pull, 31)
+
+    # A new revision run must use the exact previous PR selected by the manager.
+    pin = dict(number=31, branch=open_forge.branch, head=open_update['head'])
+    revision = dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                    branch='order-up/pa-9999-9999', token='disposable-fixture', allow_open_revision=True,
+                    publish_policy=dict(base=original, protected_paths=['AGENTS.md']), revision=pin,
+                    identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text()))
+    pinned_dir = root / 'pinned'
+    pinned_dir.mkdir()
+    for invalid in (None, {}, dict(pin, number=True), dict(pin, branch='main'), dict(pin, head='bad')):
+        refused(OpenPrLocal, pinned_dir, dict(revision, revision=invalid))
+    refused(OpenPrLocal, pinned_dir, dict(revision, allow_open_revision=False))
+    refused(OpenPrLocal, pinned_dir, dict(revision, publish_policy=dict(revision['publish_policy'], repair=pin)))
+    pinned = OpenPrLocal(pinned_dir, revision)
+    pinned.remote, pinned.url = remote, remote.as_uri()
+    assert pinned.branch == open_forge.branch != revision['branch']
+    for action in ('status', 'checkout', 'publish'):
+        refused(dispatch, pinned, dict(action=action, pr=32, revision=dict(pin, number=32)))
+        if action != 'status':
+            refused(dispatch, pinned, dict(action=action))
+        for bad in (dict(open_pr, head=dict(open_pr['head'], sha='f' * 40)),
+                    dict(open_pr, draft=True, head=dict(open_pr['head'], ref=revision['branch']))):
+            with patch.object(pinned, 'api', side_effect=[bad, {'id': 23}]):
+                refused(dispatch, pinned, dict(action=action, pr=31))
+    verified, _ = dispatch(pinned, dict(action='status', pr=31))
+    assert verified['head'] == pin['head']
+    start = checkout(pinned, root / 'continued', 31)
+    published = publish(pinned, root / 'continued', start, 31)
+    assert published['branch'] == pin['branch'] and published['head'] != start
+    refused(dispatch, pinned, dict(action='checkout', pr=31))
 
     # Simulate a draft created with the previous helper. Staging a different
     # file must not hide the protected edit. Restoring it must be possible.

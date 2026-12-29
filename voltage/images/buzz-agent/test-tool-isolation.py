@@ -123,6 +123,15 @@ class ToolIsolation(unittest.TestCase):
             profile.start_job_git(record, dict(events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'), policy)
             rev_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
             self.assertIs(rev_launch['allow_open_revision'], True)
+            pin = dict(number=31, branch='order-up/previous', head='b' * 40)
+            pinned = dict(events, BUZZ_JOB_EVENT_REPOSITORY='org/project', BUZZ_JOB_EVENT_REVISION=json.dumps(pin))
+            with self.assertRaises(profile.Refused):
+                profile.start_job_git(record, pinned, policy)
+            pinned['BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION'] = '1'
+            with self.assertRaises(profile.Refused):
+                profile.start_job_git(record, dict(pinned, BUZZ_JOB_EVENT_REPOSITORY='org/other'), policy)
+            profile.start_job_git(record, pinned, policy)
+            self.assertEqual(json.loads(spawn.return_value.stdin.write.call_args.args[0])['revision'], pin)
             self.assertNotIn('mirror_dir', rev_launch)
             self.assertNotIn('sources', launch)
             sources = {'tf': dict(repository='org/other', commit='b' * 40)}
