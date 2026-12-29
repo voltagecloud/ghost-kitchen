@@ -571,7 +571,7 @@ docker exec -e PATH=/usr/local/bin:/usr/bin:/bin "$NAME" claude --version | grep
 docker exec "$NAME" codex --version | grep -qx 'codex-cli 0.177.4' || fail "Codex version"
 # Exercise the pinned binary directly. Hosted provider discovery stays disabled.
 docker exec "$NAME" stat -c %U:%a /usr/local/bin/agy | grep -qx root:755 || fail "agy is not root-owned"
-docker exec -i -w /home/paseo -e PATH=/usr/local/bin:/usr/bin:/bin "$NAME" python3 -B - 1.5.29 \
+docker exec -i -w /home/paseo -e PATH=/usr/local/bin:/usr/bin:/bin "$NAME" python3 -B - 1.6.5 \
   <"$(dirname "$0")/../buzz-agent/test-agy-acp.py" || fail "agy ACP contract from /home/paseo"
 docker exec "$NAME" sh -c 'mkdir -p /etc/paseo-buzz/credentials/lific && printf %s synthetic-mount-denied > /etc/paseo-buzz/credentials/op-token && cp /etc/paseo-buzz/credentials/op-token /etc/paseo-buzz/credentials/lific/key'
 docker exec -i "$NAME" python3 - <"$(dirname "$0")/test-codex.py" || fail "native Codex sandbox contract"
