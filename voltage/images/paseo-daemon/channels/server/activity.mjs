@@ -51,14 +51,13 @@ function rosterFacts(rows, { viewer, complete }) {
   const newest = (list) => list.reduce((best, row) => !best || (row.at ?? 0) > (best.at ?? 0)
     || (row.at === best.at && (row.summaryId ?? "") > (best.summaryId ?? "")) ? row : best, null);
   const allStopped = rows.every((row) => row.source === "summary" && row.state === "stopped");
-  const preview = rows.slice(0, ROSTER_PREVIEW);
-  const viewerBlocked = (row) => mine(row) && row.state === "blocked";
-  const active = (row) => row.state === "working" || row.state === "waiting";
   // Only a row the viewer may read is a summary: private and unverified rows add no time.
   const lastSummaryAt = rows.reduce((at, row) => row.source === "summary" ? Math.max(at ?? 0, row.at) : at, null);
-  // A waiting summary does not expire, so it outlasts a working one. A preview
-  // with only working rows therefore still needs a clipped waiting row.
-  const waiting = rows.filter((row) => row.state === "waiting");
+  const preview = rows.slice(0, ROSTER_PREVIEW);
+  const viewerBlocked = (row) => mine(row) && row.state === "blocked";
+  // Visible work can expire or pause, so only visible waiting covers clipped waiting.
+  const activeState = rows.some((row) => row.state === "waiting") ? "waiting" : "working";
+  const active = (row) => row.state === activeState;
   return {
     complete,
     viewerOwnsAgent: rows.some(mine),
@@ -66,8 +65,7 @@ function rosterFacts(rows, { viewer, complete }) {
     allStopped,
     latest: allStopped ? newest(rows) : null,
     viewerBlocked: preview.some(viewerBlocked) ? null : newest(rows.filter(viewerBlocked)),
-    active: preview.some((row) => row.state === "waiting") ? null
-      : waiting.length ? newest(waiting) : preview.some(active) ? null : newest(rows.filter(active)),
+    active: preview.some(active) ? null : newest(rows.filter(active)),
   };
 }
 const MAX_NAMES = 256;

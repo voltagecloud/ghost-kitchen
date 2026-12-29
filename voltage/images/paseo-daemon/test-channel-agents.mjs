@@ -582,9 +582,9 @@ async function boardOver(agents, { starter = sam, addReplies, shared = () => tru
     const thread = feed.current().channels[0].threads.find((entry) => entry.root === root.id);
     return { thread, card: await board(feed.current()) };
   };
-  const board = async (activity, at = nowSecs) => buildGhostKitchenCatchupBoard({
+  const board = async (activity, atSecs = nowSecs) => buildGhostKitchenCatchupBoard({
     activity, inbox: { status: "live", items: [] }, catchupState: await store.state(),
-    nowMs: at * 1000, localDayStartMs: (nowSecs - 7200) * 1000,
+    nowMs: atSecs * 1000, localDayStartMs: (nowSecs - 7200) * 1000,
   }).cards.find((card) => card.root === root.id);
   return { ...await read(), read, board, post, store, feed };
 }
