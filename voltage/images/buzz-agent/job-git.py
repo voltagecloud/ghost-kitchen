@@ -590,13 +590,17 @@ class Forge:
             return dict(info, head=head, source=source, size=pack.tell())
         check(req['parent'] == head, 'source moved, check out again and reapply changes')
         signed = self.commit(head, req, patch)
-        # Re-check eligibility after preparing the commit. No force updates, even on retries.
+        # Re-check eligibility after preparing the commit. Never rewrite history, even on retries.
         if number is not None:
             check(self.pull(number) == (branch, head), 'draft branch moved')
         else:
             check(not self.git('ls-remote', '--heads', self.url, 'refs/heads/' + branch, remote=True),
                   'run branch already exists')
-        self.git('push', '--quiet', self.url, signed + ':refs/heads/' + branch, remote=True)
+        ref = 'refs/heads/' + branch
+        # A revision is a direct child of the pinned head. Require that exact
+        # old value at the remote too, including if a merge deleted the ref.
+        lease = ['--force-with-lease=' + ref + ':' + head] if self.revision is not None else []
+        self.git('push', '--quiet', *lease, self.url, signed + ':' + ref, remote=True)
         if number is None:
             try:
                 created = self.api(f'repos/{self.repo}/pulls', dict(head=branch, base=self.base,

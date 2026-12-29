@@ -235,6 +235,25 @@ with tempfile.TemporaryDirectory() as tmp:
     verified, _ = dispatch(pinned, dict(action='status', pr=31))
     assert verified['head'] == pin['head']
     start = checkout(pinned, root / 'continued', 31)
+    # Simulate auto-deletion or a ref rewind between the last PR read and push.
+    push_ref = 'refs/heads/' + pin['branch']
+    # Keep the prior head reachable, as it would be after merging the PR.
+    git(remote, 'update-ref', 'refs/heads/main', start, original)
+    original_git = pinned.git
+    for replacement in (None, original):
+        def race(*args, **kwargs):
+            if args[0] == 'push':
+                if replacement is None:
+                    git(remote, 'update-ref', '-d', push_ref, start)
+                else:
+                    git(remote, 'update-ref', push_ref, replacement, start)
+            return original_git(*args, **kwargs)
+
+        with patch.object(pinned, 'git', side_effect=race):
+            refused(publish, pinned, root / 'continued', start, 31)
+        assert git(remote, 'for-each-ref', '--format=%(objectname)', push_ref).decode().strip() == (replacement or '')
+        git(remote, 'update-ref', push_ref, start)
+    git(remote, 'update-ref', 'refs/heads/main', original, start)
     published = publish(pinned, root / 'continued', start, 31)
     assert published['branch'] == pin['branch'] and published['head'] != start
     refused(dispatch, pinned, dict(action='checkout', pr=31))
