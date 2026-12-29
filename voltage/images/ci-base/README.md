@@ -18,3 +18,24 @@ pin in [`voltage/images/paseo-daemon/order-up-source.env`](../paseo-daemon/order
 
 See [`rust/README.md`](rust/README.md) for `ci-rust` tool versions and build
 examples.
+
+## Backend shadow checks
+
+The optional `ci-backend` target shares the verifier, nextest, sccache and
+build dependencies with ci-rust. Build from the repository root on amd64
+using the same verifier source settings as ci-rust.
+
+```sh
+docker buildx build --platform linux/amd64 --target ci-backend --load \
+  -f voltage/images/ci-base/rust/Dockerfile -t ci-backend:local .
+voltage/images/ci-base/backend/test-image.sh ci-backend:local
+```
+
+Rust 1.97.1 and the chart tools are on PATH. The PyYAML hash selects the
+Debian trixie CPython 3.13 x86_64 wheel. The smoke test disables networking.
+Workspace dependencies still need a populated offline Cargo cache.
+
+Publishing is a separate manual operation. After approval, dispatch
+`publish-ci-backend.yml` on main with `publish` enabled and the staging
+publish variable set. It repeats the offline smoke test before AWS login
+and records the immutable image digest in the job summary.

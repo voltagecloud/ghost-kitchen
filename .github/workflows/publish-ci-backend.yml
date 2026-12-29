@@ -1,0 +1,62 @@
+name: Publish staging backend runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish ci-backend to staging ECR after the offline test
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-ci-backend-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'voltagecloud/ghost-kitchen' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish &&
+      vars.GHOST_KITCHEN_STAGING_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - name: Build and test native amd64 image before AWS login
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          docker buildx build --platform linux/amd64 --target ci-backend --load \
+            -f voltage/images/ci-base/rust/Dockerfile -t ci-backend:local .
+          bash voltage/images/ci-base/backend/test-image.sh ci-backend:local
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.GHOST_KITCHEN_PUBLISH_ROLE }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+        id: ecr
+      - name: Push tested image and record immutable digest
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          tag="gk-$GITHUB_SHA"
+          target="$REGISTRY/voltage-ci-backend:$tag"
+          docker tag ci-backend:local "$target"
+          docker push "$target"
+          digest=$(aws ecr describe-images --repository-name voltage-ci-backend \
+            --image-ids imageTag="$tag" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "voltage-ci-backend $tag $digest" >> "$GITHUB_STEP_SUMMARY"

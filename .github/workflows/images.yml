@@ -87,6 +87,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      backend: ${{ steps.filter.outputs.workflow == 'true' || steps.filter.outputs.ci_rust == 'true' || steps.filter.outputs.ci_backend == 'true' }}
       any: ${{ steps.select.outputs.any }}
       build: ${{ steps.select.outputs.build }}
       agent: ${{ steps.select.outputs.agent }}
@@ -108,6 +109,8 @@ jobs:
             echo 'fleet:'
             echo "  - 'voltage/images/order-up-fleet/**'"
             echo "  - 'voltage/images/paseo-daemon/order-up-source.env'"
+            echo 'ci_backend:'
+            echo "  - 'voltage/images/ci-base/backend/**'"
             echo 'ci_rust:'
             echo "  - 'voltage/images/ci-base/rust/**'"
             echo "  - 'voltage/images/ci-base/build-order-up-verifier.sh'"
@@ -255,6 +258,29 @@ jobs:
               --build-context engineering-skills="$RUNNER_TEMP/engineering-skills" \
               -f "$file" .
           done
+
+  # Keep the private runner out of the dispatch and publication matrices.
+  backend:
+    name: Build ci-backend
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Verify native amd64 runner
+        run: test "$(uname -m)" = x86_64
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - name: Build local image
+        run: |
+          docker buildx build --platform linux/amd64 --target ci-backend --load \
+            -f voltage/images/ci-base/rust/Dockerfile -t ci-backend:local .
+      - name: Offline backend contract test
+        run: bash voltage/images/ci-base/backend/test-image.sh ci-backend:local
 
   # Pull requests and non-publishing dispatches: native ARM64 build + contract tests only.
   build:

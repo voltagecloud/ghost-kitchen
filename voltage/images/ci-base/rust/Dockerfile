@@ -33,7 +33,7 @@ RUN --mount=type=bind,from=order-up-src,target=/src \
 FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS toolchain
 RUN rustup component add rustfmt clippy && mv "$(rustc --print sysroot)" /opt/rust
 
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1
+FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS ci-rust
 LABEL maintainer="Voltage <hello@voltage.cloud>" \
       org.opencontainers.image.title="ci-rust" \
       org.opencontainers.image.description="Repo-agnostic Rust/Node/Helm CI base image for Order Up sandboxes"
@@ -72,3 +72,35 @@ ENV HOME=/tmp \
 WORKDIR /tmp
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/order-up-verifier", "sandbox"]
+
+FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS backend-tools
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 \
+    && rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy \
+    && mv "$(rustc +1.97.1 --print sysroot)" /opt/backend-rust
+
+FROM ci-rust AS ci-backend
+USER root
+LABEL org.opencontainers.image.title="ci-backend" \
+      org.opencontainers.image.description="Offline amd64 backend verifier"
+COPY --from=backend-tools /opt/backend-rust /opt/backend-rust
+RUN set -eu; \
+    curl -fsSL https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz -o machete.tar.gz; \
+    echo '785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5  machete.tar.gz' | sha256sum -c -; \
+    tar -xzf machete.tar.gz -C /usr/local/bin --strip-components=1 cargo-machete-v0.10.1-x86_64-unknown-linux-musl/cargo-machete; \
+    rm machete.tar.gz; \
+    curl -fsSL https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz -o helm.tar.gz; \
+    curl -fsSL https://github.com/traefik/traefik/releases/download/v2.11.31/traefik_v2.11.31_linux_amd64.tar.gz -o traefik.tar.gz; \
+    echo 'ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd  helm.tar.gz' | sha256sum -c -; \
+    echo '2c9379b17a744792ba317960d993e5e32dd077d416d6020b6643eb2101d90350  traefik.tar.gz' | sha256sum -c -; \
+    tar -xzf helm.tar.gz -C /opt/helm/bin --strip-components=1 linux-amd64/helm; \
+    tar -xzf traefik.tar.gz -C /usr/local/bin traefik; \
+    rm helm.tar.gz traefik.tar.gz; \
+    python3 -m venv /opt/backend-python; \
+    echo 'PyYAML==6.0.3 --hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6' | \
+        /opt/backend-python/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes -r /dev/stdin
+ENV PATH=/opt/backend-rust/bin:/opt/backend-python/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+USER 10001:10001
+
+# Keep the ordinary build and its multi-architecture contract unchanged.
+FROM ci-rust AS default
