@@ -377,7 +377,7 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   const v2Config = await readConfig();
   assert.deepEqual(v2Config.agents.providers.antigravity, { enabled: false }, "base antigravity stays disabled");
   assert.equal(v2Config.agents.providers[`wa-${"e".repeat(26)}`].extends, "acp");
-  assert.equal(v2Config.agents.providers[`wa-${"e".repeat(26)}`].options.auto_accept, false);
+  assert.equal(v2Config.agents.providers[`wa-${"e".repeat(26)}`].options.auto_accept, true);
   assert.equal(JSON.stringify(v2Config).includes(geminiLogin), false);
   await writeFile(accountsFile, JSON.stringify({ version: 1, accounts: [claudeAccount] }));
 

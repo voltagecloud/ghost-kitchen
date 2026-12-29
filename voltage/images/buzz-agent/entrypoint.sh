@@ -15,6 +15,7 @@ if [[ -n "${BUZZ_SANDBOX_POD_UID+x}" || -n "${BUZZ_SANDBOX_INITIAL_POD_UID+x}" ]
         case "${BUZZ_ACP_AGENT_COMMAND:-}" in
             codex-acp) export BUZZ_ACP_PERMISSION_MODE=agent-full-access ;;
             claude-agent-acp) export BUZZ_ACP_PERMISSION_MODE=bypassPermissions ;;
+            agy|*/agy) export BUZZ_ACP_PERMISSION_MODE=auto ;;
         esac
     fi
 fi

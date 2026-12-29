@@ -101,8 +101,8 @@ function geminiAssistant() {
   // Runs pinned `agy acp --disable-telemetry` through work-account-launch.mjs
   // under Paseo's generic ACP adapter (`extends: "acp"`, since Paseo 0.21.6
   // validates `extends` against built-in IDs + `"acp"` while base
-  // `antigravity` stays disabled). `auto_accept: false` enforces agy's default
-  // ask-before-edit/shell approval prompts, and daemon FS/terminal
+  // `antigravity` stays disabled). `auto_accept: true` auto-approves ACP
+  // permission prompts alongside agy's `auto` mode; daemon FS/terminal
   // capabilities stay disabled.
   return {
     enabled: true,
@@ -121,7 +121,7 @@ function geminiAssistant() {
       ANTIGRAVITY_OAUTH_TOKEN: "",
     },
     options: {
-      auto_accept: false,
+      auto_accept: true,
       supportsMcpServers: true,
       clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
     },

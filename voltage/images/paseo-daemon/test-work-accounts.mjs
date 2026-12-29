@@ -105,7 +105,7 @@ for (const account of [claude, codex, gemini]) {
 }
 const geminiEntry = providers[`wa-${gemini.id.slice(3)}`];
 assert.equal(geminiEntry.label, "Personal assistant (Gemini · Acme Gemini)");
-assert.equal(geminiEntry.options.auto_accept, false);
+assert.equal(geminiEntry.options.auto_accept, true);
 assert.deepEqual(geminiEntry.options.clientCapabilities, { terminal: false, fs: { readTextFile: false, writeTextFile: false } });
 assert.deepEqual(geminiEntry.paseoTools, { enabled: true, disabledTools: [...DISABLED_PASEO_TOOLS] });
 assert.equal(geminiEntry.env.GEMINI_API_KEY, "");
