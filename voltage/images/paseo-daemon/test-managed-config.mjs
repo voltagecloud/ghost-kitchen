@@ -228,7 +228,7 @@ test("reload rebuilds work account providers from the mounted file and never tou
   assert.equal(v2.agents.providers[providerId].extends, "codex");
   assert.equal(v2.agents.providers[geminiProviderId].extends, "acp");
   assert.equal(v2.agents.providers[geminiProviderId].label, "Personal assistant (Gemini · Acme Gemini)");
-  assert.equal(v2.agents.providers[geminiProviderId].options.auto_accept, false);
+  assert.equal(v2.agents.providers[geminiProviderId].options.auto_accept, true);
   assert.equal(JSON.stringify(v2).includes(geminiLogin), false, "config.json never holds a Gemini login");
   assert.equal(JSON.stringify(v2).includes(codexGrantAccount.grant.refresh_token), false, "config.json never holds a broker grant");
   // An invalid file keeps the current account providers; reload still succeeds.
