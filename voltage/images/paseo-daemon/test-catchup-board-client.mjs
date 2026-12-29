@@ -865,7 +865,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
     assert.match(textContent(tree2.toJSON()), /All caught up/);
     const engBtn2 = tree2.root.findAllByType("Pressable").find((p) => /Engineering/.test(textContent(p)));
     await act(async () => { engBtn2.props.onPress(); });
-    assert.match(textContent(tree2.toJSON()), /0 engineering items reported at the pass/);
+    assert.match(textContent(tree2.toJSON()), /0 engineering items need attention/);
   } finally {
     if (tree2) await act(async () => { tree2.unmount(); });
     stop2();

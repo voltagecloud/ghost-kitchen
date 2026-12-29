@@ -1060,8 +1060,8 @@ export function contributeCatchupBoard(
                 {model.orderUpSummary === null
                   ? "Engineering summary unavailable. Open order up directly for Builder, Health, Evals, and Providers."
                   : model.orderUpSummary.needsYouCount > 0
-                    ? `${model.orderUpSummary.needsYouCount} engineering item(s) waiting at the pass.`
-                    : "0 engineering items reported at the pass. Open order up for Builder, Health, Evals, and Providers."}
+                    ? `${model.orderUpSummary.needsYouCount} engineering ${model.orderUpSummary.needsYouCount === 1 ? "item needs" : "items need"} attention.`
+                    : "0 engineering items need attention. Open order up for Builder, Health, Evals, and Providers."}
               </Text>
               {engineeringDestinations.length > 0 ? (
                 <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
