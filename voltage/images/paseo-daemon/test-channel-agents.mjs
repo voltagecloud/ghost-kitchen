@@ -578,9 +578,9 @@ async function boardOver(agents, { starter = sam, addReplies, shared = () => tru
     const thread = feed.current().channels[0].threads.find((entry) => entry.root === root.id);
     return { thread, card: await board(feed.current()) };
   };
-  const board = async (activity) => buildGhostKitchenCatchupBoard({
+  const board = async (activity, atSecs = nowSecs) => buildGhostKitchenCatchupBoard({
     activity, inbox: { status: "live", items: [] }, catchupState: await store.state(),
-    nowMs: nowSecs * 1000, localDayStartMs: (nowSecs - 7200) * 1000,
+    nowMs: atSecs * 1000, localDayStartMs: (nowSecs - 7200) * 1000,
   }).cards.find((card) => card.root === root.id);
   return { ...await read(), read, board, post, store, feed };
 }
@@ -670,6 +670,61 @@ test("Board: preview coverage keeps redundant active and blocked rows out of the
     assert.equal(thread.agentFacts.viewerBlocked, null);
     assert.ok(!JSON.stringify(thread).includes("Redundant update"));
   }
+});
+
+// Only the first preview row and the seventeenth agent have active summaries.
+const mixedRoster = (visible, clipped, by = owner) => [
+  { pubkey: crowd[0], owner, state: visible, at: nowSecs - 600, text: "Visible update" },
+  ...crowd.slice(1).map((pubkey) => ({ pubkey, owner })),
+  { pubkey: last, owner: by, state: clipped, at: nowSecs - 60, text: "Clipped update" },
+];
+
+test("Board: clipped waiting survives visible work expiring on the same snapshot", async () => {
+  const run = await boardOver(mixedRoster("working", "waiting"), { starter: owner });
+  const snapshot = run.feed.current();
+  assert.equal(run.thread.agents.length, 16);
+  assert.ok(!run.thread.agents.some((agent) => agent.pubkey === last));
+  // boardOver rendered this snapshot at 600s. Advance only the Board clock.
+  assert.equal(run.card.bucket, "in_progress");
+  assert.equal(run.card.receipt, "Visible update");
+  const later = await run.board(snapshot, nowSecs + 1);
+  assert.equal(later.bucket, "in_progress");
+  assert.equal(later.receipt, "Clipped update");
+  assert.equal(later.newResult, null);
+});
+
+test("Board: clipped waiting survives a human pause of visible work", async () => {
+  const { thread, card } = await boardOver(mixedRoster("working", "waiting"), {
+    starter: owner,
+    addReplies(root, events) { events.push(control(sam, nowSecs - 30, root.id, "stop")); },
+  });
+  assert.equal(thread.paused?.pubkey, sam);
+  assert.ok(!thread.agents.some((agent) => agent.pubkey === last));
+  assert.equal(card.bucket, "in_progress");
+  assert.equal(card.receipt, "Clipped update");
+});
+
+test("Board: visible waiting already covers clipped work", async () => {
+  const { thread, card } = await boardOver(mixedRoster("waiting", "working"), { starter: owner });
+  assert.equal(thread.agentFacts.active, null);
+  assert.ok(!JSON.stringify(thread).includes("Clipped update"));
+  assert.equal(card.bucket, "in_progress");
+  assert.equal(card.receipt, "Visible update");
+});
+
+for (const kind of ["private", "unchecked"]) test(`Board: ${kind} clipped waiting cannot take over expired work`, async () => {
+  const run = await boardOver(mixedRoster("working", "waiting", avery), {
+    starter: owner,
+    shared: (key) => kind !== "private" || key !== avery,
+    unchecked: kind === "unchecked" ? [last] : [],
+  });
+  assert.equal(run.thread.agentFacts.active, null);
+  if (kind === "unchecked") assert.equal(run.thread.agentFacts.complete, false);
+  const later = await run.board(run.feed.current(), nowSecs + 1);
+  assert.notEqual(later.bucket, "in_progress");
+  assert.equal(later.newResult, null);
+  const sent = JSON.stringify([run.thread, run.card, later]);
+  assert.ok(!sent.includes(last) && !sent.includes("Clipped update"));
 });
 
 test("Board: a private agent past the preview blocks New result and adds nothing about itself", async () => {

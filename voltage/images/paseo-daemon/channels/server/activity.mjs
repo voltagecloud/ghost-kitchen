@@ -53,16 +53,16 @@ function rosterFacts(rows, { viewer, complete }) {
   const allStopped = rows.every((row) => row.source === "summary" && row.state === "stopped");
   const preview = rows.slice(0, ROSTER_PREVIEW);
   const viewerBlocked = (row) => mine(row) && row.state === "blocked";
-  const active = (row) => row.state === "working" || row.state === "waiting";
-  // A waiting summary does not expire, so it outlasts a working one.
-  const waiting = rows.filter((row) => row.state === "waiting");
+  // Visible work can expire or pause, so only visible waiting covers clipped waiting.
+  const activeState = rows.some((row) => row.state === "waiting") ? "waiting" : "working";
+  const active = (row) => row.state === activeState;
   return {
     complete,
     viewerOwnsAgent: rows.some(mine),
     allStopped,
     latest: allStopped ? newest(rows) : null,
     viewerBlocked: preview.some(viewerBlocked) ? null : newest(rows.filter(viewerBlocked)),
-    active: preview.some(active) ? null : newest(waiting.length ? waiting : rows.filter(active)),
+    active: preview.some(active) ? null : newest(rows.filter(active)),
   };
 }
 const MAX_NAMES = 256;
