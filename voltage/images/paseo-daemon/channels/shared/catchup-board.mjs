@@ -1930,7 +1930,7 @@ export function groupCatchupCards(cards, groupBy) {
 export function boardSidebarLabel(counts, { readyKnown = true } = {}) {
   const details = [];
   if (counts.needs_you > 0) details.push(`${counts.needs_you} needs you`);
-  if (readyKnown && counts.ready_to_check > 0) details.push(`${counts.ready_to_check} PR${counts.ready_to_check === 1 ? "" : "s"} to check`);
-  if (details.length === 0 && counts.in_progress > 0) details.push(`${counts.in_progress} active`);
+  if (counts.in_progress > 0) details.push(`${counts.in_progress} working`);
+  if (readyKnown && counts.ready_to_check > 0) details.push(`${counts.ready_to_check} ready`);
   return details.length > 0 ? `Board · ${details.join(" · ")}` : "Board";
 }

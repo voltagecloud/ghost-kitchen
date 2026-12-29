@@ -238,7 +238,7 @@ test("buildGhostKitchenCatchupBoard handles non-software channels, personas, pre
   assert.equal(model.counts.in_progress, 1);
   assert.equal(model.counts.ready_to_check, 0);
   assert.equal(model.counts.done_today, 2);
-  assert.equal(boardSidebarLabel(model.counts), "Board · 2 needs you");
+  assert.equal(boardSidebarLabel(model.counts), "Board · 2 needs you · 1 working");
 
   // Persona swim-lane grouping exposes Forger and Pointman lanes cleanly.
   const byPersona = groupCatchupCards(model.cards, "actor");
@@ -2043,7 +2043,19 @@ test("only a verified pending PR review adds attention and a check action", () =
   assert.equal(card.statusLine, "Review PR #123");
   assert.equal(card.canCheck, true);
   assert.equal(board.attentionCount, 1);
-  assert.equal(boardSidebarLabel(board.counts), "Board · 1 PR to check");
+  assert.equal(boardSidebarLabel(board.counts), "Board · 1 ready");
+  assert.equal(
+    boardSidebarLabel({ needs_you: 1, in_progress: 2, ready_to_check: 3, done_today: 4 }),
+    "Board · 1 needs you · 2 working · 3 ready",
+  );
+  assert.equal(
+    boardSidebarLabel({ needs_you: 1, in_progress: 2, ready_to_check: 3, done_today: 4 }, { readyKnown: false }),
+    "Board · 1 needs you · 2 working",
+  );
+  assert.equal(
+    boardSidebarLabel({ needs_you: 0, in_progress: 2, ready_to_check: 0, done_today: 1 }),
+    "Board · 2 working",
+  );
   const legacy = build(null).cards[0];
   const previous = { checked: { [card.key]: legacy.activityMs }, watermarks: { [card.key]: legacy.watermarkId } };
   assert.equal(build(binding, previous).cards[0].bucket, "ready_to_check");
