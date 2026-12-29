@@ -77,11 +77,18 @@ test("verification cancellation and deadline never launch a child", async t => {
   try { await assert.rejects(runBuzz([], "", 50, new AbortController().signal, target), error => error.code === "cli_timeout" && !error.message.includes("PRIVATE_PATH_SENTINEL")); }
   finally { delete globalThis.__failMkdtemp; }
   await assert.rejects(access(marker));
+  // Let the simulated clock expire before launch without racing real staging I/O.
+  // Only replace the verification deadline. Cleanup still uses a real timer.
+  const deadline = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal, { times: 1 });
   globalThis.__completeRead = true;
   let ticks = 0;
   globalThis.__testNow = () => ticks++ === 0 ? 0 : 100;
   try { await assert.rejects(runBuzz([], "", 50, new AbortController().signal, target), /timed out before launch/); }
-  finally { delete globalThis.__completeRead; delete globalThis.__testNow; }
+  finally {
+    deadline.mock.restore();
+    delete globalThis.__completeRead;
+    delete globalThis.__testNow;
+  }
   await assert.rejects(access(marker));
 });
 
