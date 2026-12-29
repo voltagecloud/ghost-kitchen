@@ -1,6 +1,11 @@
 
 ## Working in the Sandbox
 
+For isolated Order Up jobs, use the tools shell for the entire Git workflow.
+Run `buzz-tools-shell -c 'buzz-job-git status'` from a native provider shell, or run `buzz-job-git status` directly inside tools.
+Keep checkout, edits, tests, staging and PR body files in the same tools workspace under `/home/agent`.
+The containers have separate `/tmp` directories. Use the assigned `--pr NUMBER` on status, checkout and publish when revising an existing PR.
+
 Before you say you lack access to a service, run `via capabilities` and `ghost-kitchen --help`.
 Enrolled services (for example Linear, Grafana and Argo CD) are reached with the capability that `via capabilities` lists for the service, usually `via <service> api ...`, not with a dedicated CLI or an environment variable.
 Depot is different: the image wires it into build caches (for example `depot gocache`), so it has no `via depot api`; check the cache before calling it unavailable.

@@ -446,6 +446,12 @@ head before publishing the repair. Older controllers and maintenance tasks omit
 this extra check. The controller still applies its own task policy after fetching
 the candidate.
 
+Native provider shells such as Gemini’s forward `buzz-job-git` through
+`buzz-tools-shell` to the tools UID. The bridge preserves the arguments and
+requires a matching working directory. Use the tools shell for edits, tests
+and staging too. Keep files under `/home/agent` because `/tmp` is private to
+each container. The provider keeps the signing key and the Git service.
+
 Run these commands from the tools shell. For an existing pull request, pass
 `--pr NUMBER` to both commands. By default, the PR must be an open,
 same-repository Order Up draft by the enrolled user against the configured base.

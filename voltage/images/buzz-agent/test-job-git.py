@@ -7,7 +7,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-source = Path('/usr/local/bin/buzz-job-git')
+source = Path(os.environ.get('JOB_GIT_UNDER_TEST') or '/usr/local/bin/buzz-job-git')
 if not source.exists():
     source = Path(__file__).with_name('job-git.py')
 lib = runpy.run_path(str(source))
