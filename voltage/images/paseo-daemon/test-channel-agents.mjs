@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { HISTORY_SECS, MAX_PAGES, WINDOW_SECS, createActivity, readChannel } from "./channels/server/activity.mjs";
+import { createLinkedRuns } from "./channels/server/linked-runs.mjs";
 import { createCatchupStore } from "./channels/server/catchup.mjs";
 import { buildGhostKitchenCatchupBoard } from "./channels/shared/catchup-board.mjs";
 
@@ -554,13 +555,16 @@ const crowd = Array.from({ length: 16 }, (_, n) => hex(100 + n));
 const last = hex(200);
 
 /** One thread through the real projection; `agents` are `{ pubkey, owner, state, text, at }`. */
-async function boardOver(agents, { starter = sam, addReplies, shared = () => true, unchecked = [] } = {}) {
-  const root = message(starter, nowSecs - 3600, "Release checklist");
+async function boardOver(agents, { starter = sam, addReplies, shared = () => true, unchecked = [], unverified = [],
+  rootAt = nowSecs - 3600 } = {}) {
+  const root = message(starter, rootAt, "Release checklist");
   const events = [root], speakers = new Map();
   const post = ({ pubkey, owner: by, state = "stopped", text = `Summary ${pubkey.slice(-3)}`, at = nowSecs - 600 }) => {
     const event = summary(pubkey, at, root.id, state, text);
     events.push(event);
-    if (!unchecked.includes(pubkey)) speakers.set(event.id, { agent: true, owner: by });
+    if (!unchecked.includes(pubkey)) {
+      speakers.set(event.id, unverified.includes(pubkey) ? { agent: false } : { agent: true, owner: by });
+    }
     return event;
   };
   for (const agent of agents) post(agent);
@@ -578,9 +582,9 @@ async function boardOver(agents, { starter = sam, addReplies, shared = () => tru
     const thread = feed.current().channels[0].threads.find((entry) => entry.root === root.id);
     return { thread, card: await board(feed.current()) };
   };
-  const board = async (activity) => buildGhostKitchenCatchupBoard({
+  const board = async (activity, at = nowSecs) => buildGhostKitchenCatchupBoard({
     activity, inbox: { status: "live", items: [] }, catchupState: await store.state(),
-    nowMs: nowSecs * 1000, localDayStartMs: (nowSecs - 7200) * 1000,
+    nowMs: at * 1000, localDayStartMs: (nowSecs - 7200) * 1000,
   }).cards.find((card) => card.root === root.id);
   return { ...await read(), read, board, post, store, feed };
 }
@@ -703,5 +707,123 @@ test("Board: a missing or incomplete roster shows no New result and collapses no
     const card = await run.board(partial);
     assert.equal(card.newResult, null);
     assert.equal(card.teamActivity, false);
+  }
+});
+
+// The local day starts two hours ago; these times are yesterday, inside the 24-hour window.
+const yesterday = nowSecs - 20_000;
+/** Sixteen preview agents of another owner that last posted yesterday, so not every agent stopped. */
+const quietPreview = (first = "working") => crowd.map((pubkey, n) =>
+  ({ pubkey, owner: other, state: n === 0 ? first : "working", at: yesterday }));
+
+for (const [name, first] of [["expired summaries", "working"], ["another owner's blocked agent", "blocked"]]) {
+  test(`Board: only agent 17 posted today, over ${name}`, async () => {
+    const { thread, card } = await boardOver([...quietPreview(first), { pubkey: last, owner, at: nowSecs - 600 }],
+      { rootAt: yesterday });
+    assert.ok(!thread.agents.some((agent) => agent.pubkey === last));
+    assert.equal(thread.agentFacts.allStopped, false);
+    assert.equal(thread.agentFacts.lastSummaryAt, nowSecs - 600);
+    assert.equal(card?.bucket, "done_today");
+    assert.equal(card.activityMs, (nowSecs - 600) * 1000);
+  });
+}
+
+test("Board: agent 17 adds no card or time when private, unverified or old", async () => {
+  for (const [agent, options] of [
+    [{ owner: avery, at: nowSecs - 600 }, { shared: (key) => key !== avery }],
+    [{ owner, at: nowSecs - 600 }, { unverified: [last] }],
+    [{ owner, at: yesterday }, {}],
+  ]) {
+    const { thread, card } = await boardOver([...quietPreview(), { pubkey: last, text: "Secret plan", ...agent }],
+      { rootAt: yesterday, ...options });
+    assert.equal(card, undefined);
+    assert.equal(thread.agentFacts.lastSummaryAt, yesterday);
+    const sent = JSON.stringify(thread);
+    assert.ok(!sent.includes("Secret plan"));
+    // An unverified row sorts into the preview, with no time or text; the others stay past it.
+    if (options.unverified) {
+      assert.deepEqual(thread.agents.filter((row) => row.pubkey === last).map(({ state, at, text }) => ({ state, at, text })),
+        [{ state: "unknown", at: null, text: "" }]);
+    } else {
+      assert.ok(!sent.includes(last));
+    }
+  }
+});
+
+test("Board: a waiting agent 17 holds In progress after the preview's working summary expires", async () => {
+  const [first, ...rest] = stoppedCrowd();
+  const run = await boardOver([
+    { ...first, state: "working", at: nowSecs - 598, text: "Visible update" }, ...rest,
+    { pubkey: last, owner, state: "waiting", at: nowSecs - 900, text: "Waiting for CI" },
+  ]);
+  assert.equal(run.card.bucket, "in_progress");
+  assert.equal(run.card.receipt, "Visible update");
+  const later = await run.board(run.feed.current(), nowSecs + 5);
+  assert.equal(later.bucket, "in_progress");
+  assert.equal(later.receipt, "Waiting for CI");
+});
+
+test("Board and linked feed: only the viewer's PR decisions reach Ready to check, and a failed feed hides it", async () => {
+  // The linked read checks freshness against the wall clock, so this fixture does too.
+  const now = Math.floor(Date.now() / 1000);
+  const review = (action, assignee = owner) => ({ state: "open", merged: false, assignee, action,
+    head: "f".repeat(40), requestId: "request-1" });
+  const pull = (n) => `https://github.com/example/demo/pull/${n}`;
+  const items = {
+    review: { stage: "pr_open", prUrl: pull(1), review: review("review") },
+    merge: { stage: "pr_open", prUrl: pull(2), review: review("merge") },
+    theirReview: { stage: "pr_open", prUrl: pull(3), review: review("review", other) },
+    decision: { stage: "needs_you", decision: { id: "mine-1", assignee: owner, question: "Ship it?" } },
+  };
+  const names = Object.keys(items);
+  const roots = names.map((name) => message(sam, now - 600, `Thread ${name}`));
+  const links = names.map((name, n) => ({ parentId: name, childId: `child-${n}`, channel, root: roots[n].id,
+    handoffId: hex(700 + n), runId: `22222222-2222-4222-8222-22222222222${n}`, attempt: 1, revision: 1,
+    updated: new Date((now - 300) * 1000).toISOString(), goal: `Goal ${name}`, open: false, ...items[name] }));
+  const fake = relay(roots);
+  const exec = async (command, args) => args.join(" ") === `--format json channels members --channel ${channel}`
+    ? { code: 0, stdout: JSON.stringify([{ pubkey: owner, role: "member" }]) } : fake.exec(command, args);
+  const feed = createActivity({ owner, exec, now: () => now * 1000, home });
+  await feed.refresh();
+  const grant = { version: 1, viewer: owner, expiresAt: Date.now() + 60_000, links };
+
+  const board = async (source) => {
+    const linked = createLinkedRuns({
+      owner, feed, read: source, env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741" },
+      cli: async (args) => ({ code: 0, stdout: JSON.stringify({ allowed: true, owner, channel,
+        request: args.at(-1).slice("--request=".length) }) }),
+      speakers: { freshScope: async (parentId) => ({ channel, root: roots[names.indexOf(parentId)].id }) },
+      request: async (url) => {
+        const link = links.find((row) => url.endsWith(row.runId));
+        return Response.json({ run: { id: link.runId, stage: link.stage, attempt: 1, updated: link.updated } });
+      },
+    });
+    const reads = await Promise.all(links.map(({ parentId, root }) => linked({ parentId, channel, root, generation: 0 })));
+    // One binding per route with its snapshot, as the app joins them. The app's
+    // own isolation of another viewer's wait is in test-catchup-board-client.mjs.
+    const linkedBindings = reads.flatMap((read) => read ? read.bindings.map((binding, n) =>
+      ({ ...read.snapshots[n], ...binding, viewer: read.viewer, epoch: read.epoch })) : []);
+    const model = buildGhostKitchenCatchupBoard({ activity: feed.current(), inbox: { status: "live", items: [] },
+      linkedBindings, catchupState: { checked: {} }, nowMs: now * 1000, localDayStartMs: (now - 7200) * 1000 });
+    const titled = (cards) => cards.map((card) => names[roots.findIndex((root) => root.id === card.root)]).sort();
+    return { reads, model, titled };
+  };
+
+  const { model, titled } = await board(async () => JSON.stringify(grant));
+  assert.equal(model.buckets.indexOf("ready_to_check") + 1, model.buckets.indexOf("done_today"));
+  assert.deepEqual(titled(model.byBucket.ready_to_check), ["merge", "review"]);
+  assert.deepEqual(titled(model.byBucket.needs_you), ["decision"]);
+  assert.deepEqual(titled(model.byBucket.done_today), ["theirReview"]);
+
+  for (const [name, source] of [
+    ["missing", async () => { throw Object.assign(new Error("no grant file"), { code: "ENOENT" }); }],
+    ["expired", async () => JSON.stringify({ ...grant, expiresAt: Date.now() - 1 })],
+    ["unreadable", async () => "{"],
+    ["another viewer's", async () => JSON.stringify({ ...grant, viewer: other })],
+  ]) {
+    const failed = await board(source);
+    assert.ok(failed.reads.every((read) => read === null), name);
+    assert.ok(!failed.model.buckets.includes("ready_to_check"), name);
+    assert.deepEqual(failed.titled(failed.model.cards), [...names].sort(), name);
   }
 });

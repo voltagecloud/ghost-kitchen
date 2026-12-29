@@ -64,6 +64,8 @@ export const threadSummary = z.object({
     /** False while an agent is unchecked or part of the thread was not read. */
     complete: z.boolean(),
     viewerOwnsAgent: z.boolean(),
+    /** The newest summary the viewer may see, past the preview too; absent on an older daemon. */
+    lastSummaryAt: z.number().int().nullable().optional(),
     allStopped: z.boolean(),
     /** The newest stopped summary, only when every agent stopped. */
     latest: threadAgent.nullable(),
@@ -108,6 +110,11 @@ export const activitySnapshot = z.object({
    */
   viewer: z.string().nullable().optional(),
   channels: z.array(channelSummary),
+  /**
+   * Whether the daemon has a linked-run grant source now. False means the app
+   * makes no `thread.linked-runs` call and drops what it holds.
+   */
+  linkedRunSource: z.boolean().optional(),
 });
 
 export type ActivitySnapshot = z.infer<typeof activitySnapshot>;
@@ -546,4 +553,40 @@ export const catchupUncheck = defineRpc({
   output: z.object({
     key: z.string(),
   }),
+});
+
+const eventKey = z.string().regex(/^[0-9a-f]{64}$/);
+const runRoute = z.object({
+  parentId: z.string().min(1).max(128), channel: uuid, root: eventKey,
+  generation: z.number().int().nonnegative().safe(),
+});
+const runIdentity = z.object({
+  handoffId: eventKey, runId: uuid, revision: z.number().int().positive().safe(),
+});
+
+/** Replace the complete read on refresh. Null revokes every prior binding. */
+export const linkedRuns = defineRpc({
+  name: "thread.linked-runs",
+  input: runRoute,
+  output: runRoute.extend({
+    viewer: eventKey, epoch: z.string().min(1),
+    bindings: z.array(runIdentity.extend({
+      childId: z.string(), attempt: z.number().int().positive().safe(), openOrigin: z.string().optional(),
+      decisionId: z.string().optional(),
+      // Review evidence for the run's pull request. Null or absent never implies that a review is owed.
+      prUrl: z.string().nullable().optional(), review: z.object({
+        state: z.enum(["open", "closed"]), merged: z.boolean(), assignee: eventKey,
+        action: z.enum(["review", "merge"]), head: z.string(), requestId: z.string(),
+      }).nullable().optional(),
+    })),
+    snapshots: z.array(runIdentity.extend({
+      version: z.literal(1), channel: uuid, root: eventKey,
+      state: z.enum(["pending", "running", "waiting", "succeeded", "failed", "cancelled"]),
+      goal: z.string(), step: z.string(), updatedAt: z.string(),
+      // Viewer-specific: a decision only for its assignee, while waiting.
+      blocker: z.string().nullable(), outcome: z.string().nullable(),
+      decision: z.object({ id: z.string(), assignee: eventKey, question: z.string().optional() }).nullable(),
+      allowedActions: z.array(z.enum(["status", "open"])), runLink: z.string().nullable(),
+    })),
+  }).nullable(),
 });
