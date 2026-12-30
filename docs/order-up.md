@@ -90,7 +90,9 @@ It cannot attest to a completed review or replace a verdict.
   and bot account.
 - `job-git.py` can also serve read-only source snapshots (`buzz-job-git source ID DIR`)
   for operator-approved repository and exact commit pairs, or same-repository pull
-  requests pinned to number, head and base branch. The policy is the optional
+  requests pinned to number, head and base branch, as well as dynamic pinned
+  read-only PR imports (`buzz-job-git source-pr NUMBER DIR [--expected-sha SHA]`)
+  within the job's assigned target repository. Static sources use the optional
   `sources` map in `job-repositories.json`; absent means denied. See
   `voltage/images/buzz-agent/README.md`.
 
