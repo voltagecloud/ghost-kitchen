@@ -469,6 +469,15 @@ def _cli_config_sets_profile_debug(cli_args, profile_name):
             key = value.split('=', 1)[0].strip()
             if key == prefix:
                 return True
+            try:
+                parsed = tomllib.loads(value)
+                prof = parsed.get('profile')
+                if isinstance(prof, dict):
+                    p = prof.get(profile_name)
+                    if isinstance(p, dict) and 'debug' in p:
+                        return True
+            except (ValueError, tomllib.TOMLDecodeError):
+                pass
     return False
 
 
@@ -483,12 +492,19 @@ def _normalize_debug_value(value):
 def effective_profile_settings(workspace, env=None, cli_args=()):
     """Compute compact dev/test debug defaults while preserving explicit settings.
 
+    Cargo's `test` profile inherits from `dev` by default. When `dev` debug is
+    explicitly configured (via CLI `--config`, `CARGO_PROFILE_DEV_DEBUG`, or
+    `Cargo.toml [profile.dev] debug`) and `test` has no explicit debug
+    override, `CARGO_PROFILE_TEST_DEBUG` is NOT injected so `test` preserves
+    its inherited `dev` debug setting.
+
     Returns a dict with:
     - `recommended_env`: env vars to add only where no explicit env, CLI
       `--config`, or `Cargo.toml` profile setting exists.
-    - `effective_dev_debug`: effective dev debug setting string (or `'cli'` if
-      overridden on the command line).
-    - `effective_test_debug`: effective test debug setting string (or `'cli'`).
+    - `effective_dev_debug`: effective dev debug setting string (or
+      `'cli-override'` if overridden on the command line).
+    - `effective_test_debug`: effective test debug setting string (or
+      `'cli-override'`).
     """
     mapping = os.environ if env is None else env
     workspace = Path(workspace)
@@ -505,22 +521,48 @@ def effective_profile_settings(workspace, env=None, cli_args=()):
 
     recommended_env = {}
     effective = {}
-    for profile_name, env_key in (
-        ('dev', 'CARGO_PROFILE_DEV_DEBUG'),
-        ('test', 'CARGO_PROFILE_TEST_DEBUG'),
-    ):
-        if _cli_config_sets_profile_debug(cli_args, profile_name):
-            effective[profile_name] = 'cli-override'
-            continue
-        if env_key in mapping and mapping[env_key].strip() != '':
-            effective[profile_name] = mapping[env_key].strip()
-            continue
-        profile_table = manifest_profiles.get(profile_name)
-        if isinstance(profile_table, dict) and 'debug' in profile_table:
-            effective[profile_name] = _normalize_debug_value(profile_table['debug'])
-            continue
-        recommended_env[env_key] = COMPACT_DEBUG_LEVEL
-        effective[profile_name] = COMPACT_DEBUG_LEVEL
+
+    # Evaluate `dev` first because `test` inherits from `dev` by default.
+    dev_explicit = False
+    dev_table = manifest_profiles.get('dev')
+    if _cli_config_sets_profile_debug(cli_args, 'dev'):
+        dev_explicit = True
+        effective['dev'] = 'cli-override'
+    elif 'CARGO_PROFILE_DEV_DEBUG' in mapping and mapping['CARGO_PROFILE_DEV_DEBUG'].strip() != '':
+        dev_explicit = True
+        effective['dev'] = mapping['CARGO_PROFILE_DEV_DEBUG'].strip()
+    elif isinstance(dev_table, dict) and 'debug' in dev_table:
+        dev_explicit = True
+        effective['dev'] = _normalize_debug_value(dev_table['debug'])
+    else:
+        recommended_env['CARGO_PROFILE_DEV_DEBUG'] = COMPACT_DEBUG_LEVEL
+        effective['dev'] = COMPACT_DEBUG_LEVEL
+
+    # Evaluate `test`: preserve explicit test settings, non-dev `inherits`,
+    # or inherited explicit `dev` debug settings.
+    test_table = manifest_profiles.get('test')
+    test_inherits = (
+        test_table.get('inherits').strip()
+        if isinstance(test_table, dict) and isinstance(test_table.get('inherits'), str)
+        else 'dev'
+    )
+    test_inherits_env = mapping.get('CARGO_PROFILE_TEST_INHERITS', '').strip()
+    if test_inherits_env:
+        test_inherits = test_inherits_env
+
+    if _cli_config_sets_profile_debug(cli_args, 'test'):
+        effective['test'] = 'cli-override'
+    elif 'CARGO_PROFILE_TEST_DEBUG' in mapping and mapping['CARGO_PROFILE_TEST_DEBUG'].strip() != '':
+        effective['test'] = mapping['CARGO_PROFILE_TEST_DEBUG'].strip()
+    elif isinstance(test_table, dict) and 'debug' in test_table:
+        effective['test'] = _normalize_debug_value(test_table['debug'])
+    elif test_inherits != 'dev':
+        effective['test'] = f'inherits:{test_inherits}'
+    elif dev_explicit:
+        effective['test'] = effective['dev']
+    else:
+        recommended_env['CARGO_PROFILE_TEST_DEBUG'] = COMPACT_DEBUG_LEVEL
+        effective['test'] = COMPACT_DEBUG_LEVEL
 
     return {
         'recommended_env': recommended_env,
@@ -638,7 +680,7 @@ def verify_source_invalidation(workspace, meta_base_commit, *, head_commit=None,
             changed.add(workspace / rel)
 
     status = subprocess.run(
-        ['git', '-C', str(workspace), 'status', '--porcelain=v1', '-z'],
+        ['git', '-C', str(workspace), 'status', '--porcelain=v1', '-uall', '-z'],
         capture_output=True, check=False, env=mapping,
     )
     if status.returncode != 0:
@@ -934,6 +976,13 @@ def exec_backend_cargo(workspace, real_cargo, cargo_args, *, seed_root=DEFAULT_S
     """Prepare backend compact debug env + safe first-build seed, then exec cargo."""
     mapping = dict(os.environ if env is None else env)
     workspace = Path(workspace)
+    try:
+        detected = detect_repo(workspace, env=mapping)
+    except ValueError:
+        detected = None
+    if detected not in BACKEND_REPOS:
+        os.execvpe(real_cargo, [real_cargo, *cargo_args], mapping)
+
     profile_settings = effective_profile_settings(workspace, env=mapping, cli_args=cargo_args)
     mapping.update(profile_settings['recommended_env'])
 
@@ -949,14 +998,14 @@ def exec_backend_cargo(workspace, real_cargo, cargo_args, *, seed_root=DEFAULT_S
             result = seed_backend_workspace(
                 workspace=workspace,
                 seed_root=seed_root_path,
-                repo='voltagecloud/backend',
+                repo=detected,
                 require_reflink=True,
                 env=mapping,
                 cli_args=cargo_args,
             )
             print(format_backend_summary(result), file=sys.stderr, flush=True)
         except (ValueError, OSError, subprocess.SubprocessError):
-            print('buzz-seed-cargo: status=skip reason=seed_error repo=voltagecloud/backend',
+            print(f'buzz-seed-cargo: status=skip reason=seed_error repo={detected}',
                   file=sys.stderr, flush=True)
 
     os.execvpe(real_cargo, [real_cargo, *cargo_args], mapping)

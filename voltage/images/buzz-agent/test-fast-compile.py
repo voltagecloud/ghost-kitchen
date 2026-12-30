@@ -657,25 +657,48 @@ class BackendSafeCacheTests(unittest.TestCase):
             },
         )
 
-        # Explicit env wins.
+        # Explicit dev env wins and test inherits dev (no TEST_DEBUG injection).
         env_prof = seed_mod.effective_profile_settings(
             self.workspace,
             env={'CARGO_PROFILE_DEV_DEBUG': 'full'},
         )
-        self.assertNotIn('CARGO_PROFILE_DEV_DEBUG', env_prof['recommended_env'])
+        self.assertEqual(env_prof['recommended_env'], {})
         self.assertEqual(env_prof['effective_dev_debug'], 'full')
-        self.assertEqual(env_prof['recommended_env']['CARGO_PROFILE_TEST_DEBUG'], 'line-tables-only')
+        self.assertEqual(env_prof['effective_test_debug'], 'full')
 
-        # Explicit CLI --config wins.
+        # Explicit test env alone still allows dev compact debug.
+        test_only_prof = seed_mod.effective_profile_settings(
+            self.workspace,
+            env={'CARGO_PROFILE_TEST_DEBUG': '0'},
+        )
+        self.assertEqual(
+            test_only_prof['recommended_env'],
+            {'CARGO_PROFILE_DEV_DEBUG': 'line-tables-only'},
+        )
+        self.assertEqual(test_only_prof['effective_dev_debug'], 'line-tables-only')
+        self.assertEqual(test_only_prof['effective_test_debug'], '0')
+
+        # Explicit CLI --config wins for dev and preserves test inheritance.
         cli_prof = seed_mod.effective_profile_settings(
             self.workspace,
             env={},
             cli_args=['check', '--config', 'profile.dev.debug=0'],
         )
-        self.assertNotIn('CARGO_PROFILE_DEV_DEBUG', cli_prof['recommended_env'])
+        self.assertEqual(cli_prof['recommended_env'], {})
         self.assertEqual(cli_prof['effective_dev_debug'], 'cli-override')
+        self.assertEqual(cli_prof['effective_test_debug'], 'cli-override')
 
-        # Explicit Cargo.toml [profile.dev] debug wins.
+        # Inline TOML table syntax in --config also respected.
+        cli_table_prof = seed_mod.effective_profile_settings(
+            self.workspace,
+            env={},
+            cli_args=['test', '--config=profile.dev={debug=0}'],
+        )
+        self.assertEqual(cli_table_prof['recommended_env'], {})
+        self.assertEqual(cli_table_prof['effective_dev_debug'], 'cli-override')
+        self.assertEqual(cli_table_prof['effective_test_debug'], 'cli-override')
+
+        # Explicit Cargo.toml [profile.dev] debug wins and test inherits it.
         manifest_ws = self.root / 'explicit-profile'
         manifest_ws.mkdir()
         (manifest_ws / 'Cargo.toml').write_text(
@@ -683,9 +706,59 @@ class BackendSafeCacheTests(unittest.TestCase):
             '[profile.dev]\ndebug = 0\n'
         )
         toml_prof = seed_mod.effective_profile_settings(manifest_ws, env={})
-        self.assertNotIn('CARGO_PROFILE_DEV_DEBUG', toml_prof['recommended_env'])
+        self.assertEqual(toml_prof['recommended_env'], {})
         self.assertEqual(toml_prof['effective_dev_debug'], '0')
-        self.assertEqual(toml_prof['recommended_env']['CARGO_PROFILE_TEST_DEBUG'], 'line-tables-only')
+        self.assertEqual(toml_prof['effective_test_debug'], '0')
+
+        # Explicit [profile.test] inherits = "release" does not get TEST_DEBUG injected.
+        inherits_ws = self.root / 'inherits-profile'
+        inherits_ws.mkdir()
+        (inherits_ws / 'Cargo.toml').write_text(
+            '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[profile.test]\ninherits = "release"\n'
+        )
+        inherits_prof = seed_mod.effective_profile_settings(inherits_ws, env={})
+        self.assertEqual(
+            inherits_prof['recommended_env'],
+            {'CARGO_PROFILE_DEV_DEBUG': 'line-tables-only'},
+        )
+        self.assertEqual(inherits_prof['effective_test_debug'], 'inherits:release')
+
+    def test_verify_source_invalidation_expands_untracked_directories(self):
+        # 1. Untracked directory containing a new crate with Cargo.toml must trigger manifest_dirty.
+        new_crate = self.workspace / 'crates/foo'
+        (new_crate / 'src').mkdir(parents=True)
+        (new_crate / 'Cargo.toml').write_text(
+            '[package]\nname = "foo"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+        (new_crate / 'src/lib.rs').write_text('pub fn hi() {}\n')
+
+        ok, reason, _ = seed_mod.verify_source_invalidation(self.workspace, self.base_commit)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'manifest_dirty')
+
+        # End-to-end through seed_backend_workspace: rejects target reuse, falls back to dep_only.
+        self._write_backend_seed()
+        runner, _ = self._copy_without_reflink_runner()
+        res = seed_mod.seed_backend_workspace(
+            workspace=self.workspace,
+            seed_root=self.seed_root,
+            cargo_home=self.cargo_home,
+            env=self._base_env(),
+            rustc_info=self.FAKE_RUSTC,
+            runner=runner,
+        )
+        self.assertEqual(res['target_status'], 'miss')
+        self.assertEqual(res['target_reason'], 'manifest_dirty')
+        self.assertEqual(res['status'], 'dep_only')
+        self.assertFalse((self.workspace / 'target').exists())
+
+        # 2. Untracked directory with only .rs files reports individual files for mtime freshening.
+        (new_crate / 'Cargo.toml').unlink()
+        ok2, reason2, changed2 = seed_mod.verify_source_invalidation(self.workspace, self.base_commit)
+        self.assertTrue(ok2)
+        self.assertEqual(reason2, 'ok')
+        self.assertIn(new_crate / 'src/lib.rs', changed2)
 
     def test_cargo_wrapper_scopes_to_backend_and_preserves_cache_and_concurrency_env(self):
         fake_cargo = self.root / 'fake-cargo'
@@ -728,10 +801,14 @@ class BackendSafeCacheTests(unittest.TestCase):
         self.assertEqual(out['env']['CARGO_BUILD_JOBS'], '1')
         self.assertEqual(out['env']['CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER'], 'clang')
 
-        # Non-backend repo (ghost-kitchen) is completely unaffected.
+        # Non-backend repo (ghost-kitchen) is completely unaffected, even with
+        # a secondary remote or comment mentioning voltagecloud/backend.
         other = self.root / 'other-repo'
         other.mkdir()
         self._init_git_workspace(other, 'https://github.com/voltagecloud/ghost-kitchen.git')
+        self._git(other, 'remote', 'add', 'upstream', 'https://github.com/voltagecloud/backend.git')
+        with (other / '.git/config').open('a') as cfg:
+            cfg.write('# see https://github.com/voltagecloud/backend.git\n')
         proc_other = subprocess.run(
             [str(wrapper), 'check'],
             cwd=other,
@@ -741,6 +818,26 @@ class BackendSafeCacheTests(unittest.TestCase):
         out_other = json.loads(proc_other.stdout)
         self.assertIsNone(out_other['env']['CARGO_PROFILE_DEV_DEBUG'])
         self.assertIsNone(out_other['env']['CARGO_PROFILE_TEST_DEBUG'])
+
+        # Calling seed_cargo.py --exec-backend-cargo directly on a non-backend
+        # repo also re-checks origin and leaves env/target untouched.
+        proc_direct = subprocess.run(
+            [
+                sys.executable, str(HERE / 'seed_cargo.py'),
+                '--exec-backend-cargo',
+                '--real-cargo', str(fake_cargo),
+                '--workspace', str(other),
+                '--seed-root', str(self.seed_root),
+                '--', 'check',
+            ],
+            cwd=other,
+            env=base_env,
+            capture_output=True, text=True, check=True,
+        )
+        out_direct = json.loads(proc_direct.stdout)
+        self.assertIsNone(out_direct['env']['CARGO_PROFILE_DEV_DEBUG'])
+        self.assertIsNone(out_direct['env']['CARGO_PROFILE_TEST_DEBUG'])
+        self.assertFalse((other / 'target').exists())
 
     def test_job_git_install_triggers_unprivileged_backend_seed_only_for_backend(self):
         import runpy

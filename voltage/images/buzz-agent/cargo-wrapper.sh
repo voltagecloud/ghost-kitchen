@@ -71,8 +71,9 @@ done
 is_backend=0
 if [ -n "${BUZZ_SEED_REPO:-}" ]; then
   [ "$BUZZ_SEED_REPO" = "voltagecloud/backend" ] && is_backend=1
-elif [ -n "$repo_root" ] && [ -f "$repo_root/.git/config" ] && [ ! -L "$repo_root/.git/config" ]; then
-  if grep -Eq 'github\.com[:/]voltagecloud/backend(\.git)?([[:space:]]|$)' "$repo_root/.git/config"; then
+elif [ -n "$repo_root" ]; then
+  origin_url="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
+  if [ -n "$origin_url" ] && printf '%s\n' "$origin_url" | grep -Eq '^(https?://[^/[:space:]]+/|ssh://[^/[:space:]]+/|[^@[:space:]]+@[^:[:space:]]+:)voltagecloud/backend(\.git)?/?$'; then
     is_backend=1
   fi
 fi
