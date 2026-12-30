@@ -56,8 +56,14 @@ function rosterFacts(rows, { viewer, complete }) {
   const preview = rows.slice(0, ROSTER_PREVIEW);
   const viewerBlocked = (row) => mine(row) && row.state === "blocked";
   // Visible work can expire or pause, so only visible waiting covers clipped waiting.
-  const activeState = rows.some((row) => row.state === "waiting") ? "waiting" : "working";
-  const active = (row) => row.state === activeState;
+  // Without waiting, a newer clipped working row outlives visible work and carries the latest update.
+  const waiting = rows.filter((row) => row.state === "waiting");
+  const active = waiting.length > 0
+    ? (preview.some((row) => row.state === "waiting") ? null : newest(waiting))
+    : (() => {
+      const top = newest(rows.filter((row) => row.state === "working"));
+      return top && !preview.some((row) => row.pubkey === top.pubkey) ? top : null;
+    })();
   return {
     complete,
     viewerOwnsAgent: rows.some(mine),
@@ -65,7 +71,7 @@ function rosterFacts(rows, { viewer, complete }) {
     allStopped,
     latest: allStopped ? newest(rows) : null,
     viewerBlocked: preview.some(viewerBlocked) ? null : newest(rows.filter(viewerBlocked)),
-    active: preview.some(active) ? null : newest(rows.filter(active)),
+    active,
   };
 }
 const MAX_NAMES = 256;
