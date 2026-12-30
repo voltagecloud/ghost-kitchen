@@ -20,13 +20,16 @@ Pass the original run UUID and full SHA as the two positional arguments to
 | Operation | Controller behavior |
 | --- | --- |
 | `resume_pr` | Repeats verification and independent review once on a retained draft after a malformed review response. Keeps the same coding attempt. |
-| `publish_pr` | Queues publication for a verified run or promotes a reviewed draft. The target's review comment policy still applies. |
-| `merge_pr` | Submits the reviewed commit to the Land Queue. Report the result after checking the queue and PR. |
+| `publish_pr` | Queues publication for a verified run or promotes a reviewed draft. On person-only approval targets when explicitly requested by the owner, promotes an existing eligible draft under the same verification, review, and exclusion checks. The target's review comment policy still applies. |
+| `merge_pr` | Submits the reviewed commit to the Land Queue. Explicit owner-directed `merge_pr` bypasses `exclude_paths` (such as migrations), while unattended auto-merge stays blocked on excluded paths. On person-only approval targets when explicitly requested by the owner, never impersonates approval and instead directs the owner to **The Pass > Approve head**. Report the result after checking the queue and PR. |
+| `update_branch` | Updates a behind same-repo PR branch with GitHub's server-side merge commit ("Update branch -> Update with merge commit") from the enrolled default base. Requires the original conversation binding, preserves draft state, and invalidates prior approvals so fresh CI and review run on the new head. |
 
-All three actions require a forge target in review mode. Hosted controllers
+Review-mode forge targets accept all four actions. Person-only approval forge
+targets also accept `publish_pr` and `merge_pr` when explicitly requested by
+the owner (`auto_open_pr = true` with an enrolled approver). Hosted controllers
 also require GitHub writes and required CI checks. The read-only example
-below rejects all three actions, including recovery. To submit a live merge,
-the controller must have `land_dry_run = false`.
+below rejects all four actions, including recovery and branch updates. To
+submit a live merge, the controller must have `land_dry_run = false`.
 
 If an older controller rejects an action, report the blocker in chat and
 keep the original run. Coding workers have no merge credentials.

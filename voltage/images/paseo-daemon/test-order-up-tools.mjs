@@ -224,6 +224,10 @@ try {
       operation: "reply_question", arguments: [runId], text: JSON.stringify({ question_id: "q-1", attempt: 1, answer: "yes" }),
     } });
     assert.equal(unbound.isError, true);
+    const unboundUpdate = await client.callTool({ name: "order_up_write", arguments: {
+      operation: "update_branch", arguments: [runId, "b".repeat(40)],
+    } });
+    assert.equal(unboundUpdate.isError, true);
     assert.equal(requests.length, 0);
   });
   // Non-loopback or credentialed URLs must silently keep order_up tools disabled.
@@ -429,22 +433,35 @@ try {
     assert.match(unsupported.content[0].text, /HTTP 400.*Unknown inbox action/);
     assert.ok(!unsupported.content[0].text.includes(apiToken));
     assert.equal(requests.length, before + 1, "a refusal must not dispatch a fallback job");
-    for (const action of ["publish_pr", "merge_pr", "resume_pr"]) {
+    for (const action of ["publish_pr", "merge_pr", "resume_pr", "update_branch"]) {
       assert.ok(!(await call("order_up_write", action, [runId, head])).isError);
       const req = requests.at(-1);
       assert.equal(req.url, "/api/v1/rpc");
       assert.equal(req.method, "POST");
       assert.equal(req.tokenHeader, apiToken);
       assert.deepEqual(req.body, { action, run_id: runId, head });
-      assert.equal(req.originContextHeader, action === "resume_pr" ? originContext : undefined);
-      assert.equal(req.originProofHeader, action === "resume_pr" ? originProof : undefined);
+      const needsOrigin = action === "resume_pr" || action === "update_branch";
+      assert.equal(req.originContextHeader, needsOrigin ? originContext : undefined);
+      assert.equal(req.originProofHeader, needsOrigin ? originProof : undefined);
       const count = requests.length;
-      for (const args of [[], [runId], ["124", head], [runId, "abcd"], [runId, head, "force"]]) {
+      const badArgs = [[], [runId], ["124", head], [runId, "abcd"], [runId, "B".repeat(40)], [runId, head, "force"]];
+      if (action === "update_branch") {
+        badArgs.push(
+          ["AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", head],
+          ["00000000-0000-0000-0000-000000000000", head],
+          ["org/demo", "12", head],
+        );
+      }
+      for (const args of badArgs) {
         assert.ok((await call("order_up_write", action, args)).isError);
       }
       assert.ok((await call("order_up_write", action, [runId, head], '{"owner":"someone"}')).isError);
       assert.equal(requests.length, count);
     }
+    const writeTool = list.tools.find((t) => t.name === "order_up_write");
+    assert.ok(writeTool.description.includes("update_branch"));
+    assert.ok(writeTool.description.includes("person-only approval"));
+    assert.ok(writeTool.description.includes("exclude_paths"));
 
     const edit = { body_sha256: "e".repeat(64), old_text: "Wait for #5", new_text: "Merged in #6" };
     for (const [tool, operation, args, text, expected] of [
