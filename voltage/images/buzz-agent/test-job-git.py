@@ -1,8 +1,10 @@
 """Offline integration test with a disposable signing key, private bare origin and isolated checkout."""
+import contextlib
 import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 from unittest.mock import patch
@@ -24,6 +26,21 @@ def refused(fn, *args):
 
 def git(path, *args):
     return subprocess.check_output(['git', '-C', path, *args], stderr=subprocess.DEVNULL)
+
+
+@contextlib.contextmanager
+def capture_job_git_sleeps():
+    sleeps = []
+
+    class TimeProxy:
+        def sleep(self, seconds):
+            sleeps.append(seconds)
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    with patch.dict(Forge.confirm_push.__globals__, {'time': TimeProxy()}):
+        yield sleeps
 
 
 class Local(Forge):
@@ -139,13 +156,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert after_push[:2] == [update['head'], update['head']]
 
     expected = (31, forge.branch, second, update['head'])
-    with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=(forge.branch, second)):
+    with capture_job_git_sleeps() as sleeps, patch.object(forge, 'pull', return_value=(forge.branch, second)):
         refused(forge.confirm_push, *expected)
-        assert sleep.call_count == 3
+        assert sleeps == [0.5, 1, 2]
     for changed in [(forge.branch, original), ('order-up/other', second)]:
-        with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=changed):
+        with capture_job_git_sleeps() as sleeps, patch.object(forge, 'pull', return_value=changed):
             refused(forge.confirm_push, *expected)
-            sleep.assert_not_called()
+            assert sleeps == []
 
     assert git(remote, 'rev-parse', 'main').decode().strip() == original
     pr = forge.api('repos/org/project/pulls/31')
@@ -360,9 +377,17 @@ with tempfile.TemporaryDirectory() as tmp:
             return branch, third_start
         return branch, head
 
-    with patch.object(time, 'sleep') as sleep, patch.object(pinned, 'pull', stale_after_push):
+    real_sleep = time.sleep
+    with capture_job_git_sleeps() as sleeps, \
+            patch.object(pinned, 'git', wraps=pinned.git) as git_calls, \
+            patch.object(pinned, 'pull', stale_after_push):
+        assert time.sleep is real_sleep
+        # Unrelated subprocess.run(..., timeout=...) waits poll via stdlib time.sleep;
+        # they must not pollute job-git's confirmation backoff recording.
+        subprocess.run([sys.executable, '-I', '-c', 'import time; time.sleep(0.02)'], check=True, timeout=5)
         refused(dispatch, pinned, ambig_req, ambig_patch)
-        assert sleep.call_count == 3
+        assert sleeps == [0.5, 1, 2]
+        assert [c.args[0] for c in git_calls.call_args_list].count('push') == 1
     unconfirmed_head = git(remote, 'rev-parse', pin['branch']).decode().strip()
     assert unconfirmed_head != third_start
     assert pinned.revision_head == third_start
