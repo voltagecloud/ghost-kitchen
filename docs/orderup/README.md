@@ -265,7 +265,7 @@ revision. A reused `id` never alerts again.
 | needs_you, publication_attention | waiting |
 | pr_open, done, merged | succeeded |
 | failed, interrupted | failed |
-| cancelled | cancelled |
+| cancelled, closed | cancelled |
 
 The Board puts `waiting` under Needs you only when the decision is the viewer's.
 
@@ -279,8 +279,8 @@ must verify them against the pull request. `review` is returned only when:
 * `prUrl` is valid, `head` is a full commit SHA and `requestId` matches
   `[A-Za-z0-9._:-]{1,128}`;
 * `state: "open"`, `merged: false` and the run is at `pr_open`; or `state:
-  "closed"` and the run is at `pr_open`, `done` or `merged` (`merged` requires
-  `merged: true`).
+  "closed"` and the run is at `pr_open`, `done`, `merged` (`merged` requires
+  `merged: true`) or `closed` (`closed` requires `merged: false`).
 
 Anything else is null. Null never means that a review is needed. A new review
 request or head needs a new `requestId` or `head` and a higher `revision`.
@@ -309,7 +309,7 @@ Response:
 | `status` | `bound` or `unavailable`. Unknown, denied, revoked and unbound handoffs all answer `{version, status: "unavailable", handoffId}` |
 | `handoffId`, `root`, `channel`, `viewer` | Echo the request |
 | `run.runId` | UUID, immutable for the handoff |
-| `run.attempt` | Positive integer. Must increase whenever a run leaves `pr_open`, `done`, `merged`, `failed`, `interrupted` or `cancelled` for further work; the client drops a finished attempt that restarts |
+| `run.attempt` | Positive integer. Must increase whenever a run leaves `pr_open`, `done`, `merged`, `closed`, `failed`, `interrupted` or `cancelled` for further work; the client drops a finished attempt that restarts |
 | `run.revision` | Positive integer, durable, increasing on every change to any field, including access and review evidence. Order Up has no such counter today |
 | `run.stage`, `run.updated` | Exactly as `GET /api/v1/runs/{id}` returns them |
 | `open` | Boolean. `true` only when this viewer may open `/runs/{runId}` in the authenticated logbook, decided by Order Up on this call from its per-run permits. A `bound` answer alone does not imply it. The publisher copies it to the grant link's `open` and writes `false` for anything but `true` |

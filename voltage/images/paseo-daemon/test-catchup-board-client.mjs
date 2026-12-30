@@ -2823,3 +2823,60 @@ test("linked server reads, the app projection and the Board keep another viewer'
   assert.ok(!model.buckets.includes("ready_to_check"));
   assert.ok(!JSON.stringify(model).includes("Question for theirs?"));
 });
+
+test("closed unmerged PR projects as cancelled in Done without exposing review or merge actions", async () => {
+  const now = Date.now();
+  const secs = Math.floor(now / 1000);
+  const updated = new Date(now - 60_000).toISOString();
+  const head = "f".repeat(40);
+  const routes = [
+    {
+      parentId: "closed-review", childId: "child-closed-review", channel: opsChannel, root: hex(21),
+      handoffId: hex(31), runId: "22222222-2222-4222-8222-222222222231", attempt: 1, revision: 2, updated,
+      goal: "Closed review PR", open: true, stage: "closed", outcome: "Closed without merging",
+      prUrl: "https://github.com/example/demo/pull/41",
+      review: { state: "closed", merged: false, assignee: viewer, action: "review", head, requestId: "req-41" },
+    },
+    {
+      parentId: "closed-merge", childId: "child-closed-merge", channel: opsChannel, root: hex(22),
+      handoffId: hex(32), runId: "22222222-2222-4222-8222-222222222232", attempt: 1, revision: 2, updated,
+      goal: "Closed merge PR", open: false, stage: "closed", outcome: "Closed without merging",
+      prUrl: "https://github.com/example/demo/pull/42",
+      review: { state: "closed", merged: false, assignee: viewer, action: "merge", head, requestId: "req-42" },
+    },
+  ];
+  const activity = { status: "live", viewer, refreshedAt: now, marker: { epoch: "ep-closed", sequence: 1 },
+    channels: [{ channel: opsChannel, directory: "ops", name: "ops", canPost: true, threads: routes.map(({ root }) => ({
+      root, lastAt: secs - 60, openable: true, messages: 1, starter: { pubkey: viewer }, agents: [],
+      rootPreview: "Closed PR thread", recentReplies: [],
+    })) }] };
+  const linked = createLinkedRuns({
+    owner: viewer, feed: { current: () => activity }, env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741" },
+    read: async () => JSON.stringify({ version: 1, viewer, expiresAt: now + 60_000, links: routes }),
+    cli: async (args) => ({ code: 0, stdout: JSON.stringify({ allowed: true, owner: viewer, channel: opsChannel,
+      request: args.at(-1).slice("--request=".length) }) }),
+    speakers: { freshScope: async (parentId) => ({ channel: opsChannel,
+      root: routes.find((row) => row.parentId === parentId).root }) },
+    request: async (url) => {
+      const run = routes.find((row) => url.endsWith(row.runId));
+      return Response.json({ run: { id: run.runId, stage: run.stage, attempt: 1, updated } });
+    },
+  });
+  const reads = await Promise.all(routes.map(async ({ parentId, root }) => {
+    const input = { parentId, channel: opsChannel, root, generation: 0 };
+    return { ...input, read: await linked(input) };
+  }));
+  const { linkedBindings } = projectVerifiedBoardLinks({ activity, reads, nowSecs: secs, getActivity: () => activity,
+    isStillMounted: () => true, currentGeneration: () => 0 });
+  assert.deepEqual(linkedBindings.map((b) => [b.state, b.prOpenUnmerged]), [["cancelled", false], ["cancelled", false]]);
+  const model = buildGhostKitchenCatchupBoard({ activity, inbox: { status: "live", items: [] }, linkedBindings,
+    catchupState: { checked: {} }, nowMs: now, localDayStartMs: now - 7_200_000 });
+  assert.deepEqual(model.byBucket.done_today.map((card) => card.root).sort(), routes.map((r) => r.root).sort());
+  assert.ok(!model.buckets.includes("ready_to_check"));
+  assert.equal(model.byBucket.needs_you.length, 0);
+  assert.equal(model.byBucket.in_progress.length, 0);
+  for (const card of model.byBucket.done_today) {
+    assert.equal(card.driveState, "done");
+    assert.doesNotMatch(card.statusLine, /^(Review|Decide on merge) PR #/);
+  }
+});

@@ -20,6 +20,7 @@ const safe = (value) => typeof value === "string" && value.length <= 280 && line
 const states = new Map([
   ["queued", "pending"], ["coding", "running"], ["needs_you", "waiting"],
   ["failed", "failed"], ["interrupted", "failed"], ["cancelled", "cancelled"],
+  ["closed", "cancelled"],
   ["done", "succeeded"], ["merged", "succeeded"], ["pr_open", "succeeded"],
   ["claiming", "pending"], ["preparing", "running"], ["packaging", "running"],
   ["verification_queued", "running"], ["checking", "running"], ["review_queued", "running"],
@@ -37,7 +38,7 @@ function reviewEvidence(value, stage, owner) {
   const { state, merged, assignee, action, head, requestId } = value;
   const open = state === "open" && merged === false && stage === "pr_open";
   const closed = state === "closed" && typeof merged === "boolean" &&
-    (stage === "pr_open" || stage === "done" || (stage === "merged" && merged));
+    (stage === "pr_open" || stage === "done" || (stage === "merged" && merged) || (stage === "closed" && !merged));
   if (!(open || closed) || (action !== "review" && action !== "merge") ||
       typeof head !== "string" || !commit.test(head) ||
       typeof requestId !== "string" || !opaque.test(requestId)) return null;
