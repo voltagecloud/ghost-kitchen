@@ -28,6 +28,7 @@ let runs = [waiting(runId)];
 let detailStatus = 200;
 let replyStatus = 200;
 let snapshotStatus = 200;
+let updateBranchReply = null;
 const pendingRelease = { run: runId, approver: "tee8z", publication: "pending", deployment: "pending",
   verification: "pending", step: "workflow guard", recovery: "Require reviewed expected_sha gate",
   workflows: [], prs: [], private_log: "must not pass through" };
@@ -165,6 +166,12 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/rpc") {
+      if (body?.action === "update_branch" && updateBranchReply) {
+        const reply = updateBranchReply(body);
+        res.writeHead(reply.status, { "Content-Type": reply.contentType ?? "application/json" });
+        res.end(reply.raw ?? JSON.stringify(reply.body));
+        return;
+      }
       if (body?.head === "d".repeat(40)) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Unknown inbox action: " + body.action, token: apiToken }));
@@ -224,6 +231,19 @@ try {
       operation: "reply_question", arguments: [runId], text: JSON.stringify({ question_id: "q-1", attempt: 1, answer: "yes" }),
     } });
     assert.equal(unbound.isError, true);
+    const unboundUpdate = await client.callTool({ name: "order_up_write", arguments: {
+      operation: "update_branch", arguments: [runId, "b".repeat(40)],
+    } });
+    assert.equal(unboundUpdate.isError, true);
+    assert.match(unboundUpdate.content[0].text, /conversation binding unavailable/i);
+    assert.equal(requests.length, 0);
+  });
+  await withClient({ ORDER_UP_SERVER_API: baseUrl, ORDER_UP_ORIGIN_CONTEXT: originContext, ORDER_UP_ORIGIN_PROOF: "not-a-hex-proof" }, async client => {
+    const badProof = await client.callTool({ name: "order_up_write", arguments: {
+      operation: "update_branch", arguments: [runId, "b".repeat(40)],
+    } });
+    assert.equal(badProof.isError, true);
+    assert.match(badProof.content[0].text, /conversation binding unavailable/i);
     assert.equal(requests.length, 0);
   });
   // Non-loopback or credentialed URLs must silently keep order_up tools disabled.
@@ -445,6 +465,212 @@ try {
       assert.ok((await call("order_up_write", action, [runId, head], '{"owner":"someone"}')).isError);
       assert.equal(requests.length, count);
     }
+
+    // update_branch: signed origin required, strict [canonical lowercase non-nil UUID, 40-hex head], no text, fail closed.
+    const updatedHead = "e".repeat(40);
+    const otherRunId = "33333333-3333-4333-8333-333333333333";
+    const upperRunId = "22222222-2222-4222-8222-22222222222A";
+    const nilRunId = "00000000-0000-0000-0000-000000000000";
+    const upstreamSecret = "synthetic-upstream-secret-value";
+    const updatedBody = (overrides = {}) => ({
+      ok: true,
+      action: "update_branch",
+      run_id: runId,
+      status: "updated",
+      previous_head: head,
+      head: updatedHead,
+      new_head: updatedHead,
+      is_draft: true,
+      confirmed: true,
+      changed: true,
+      requires_fresh_ci: true,
+      requires_fresh_review: true,
+      approvals_invalidated: true,
+      ...overrides,
+    });
+    const pendingBody = (overrides = {}) => ({
+      ok: true,
+      action: "update_branch",
+      run_id: runId,
+      status: "pending",
+      previous_head: head,
+      head,
+      new_head: null,
+      is_draft: true,
+      confirmed: false,
+      changed: false,
+      requires_fresh_ci: true,
+      requires_fresh_review: true,
+      approvals_invalidated: false,
+      ...overrides,
+    });
+    const upToDateBody = (overrides = {}) => ({
+      ok: true,
+      action: "update_branch",
+      run_id: runId,
+      status: "up_to_date",
+      head,
+      new_head: head,
+      is_draft: false,
+      confirmed: true,
+      changed: false,
+      requires_fresh_ci: false,
+      requires_fresh_review: false,
+      approvals_invalidated: false,
+      ...overrides,
+    });
+    updateBranchReply = () => ({
+      status: 200,
+      body: updatedBody({ token: apiToken, leaked: upstreamSecret }),
+    });
+    const updated = await call("order_up_write", "update_branch", [runId, head]);
+    assert.ok(!updated.isError);
+    assert.ok(!updated.content[0].text.includes(apiToken));
+    assert.ok(!updated.content[0].text.includes(upstreamSecret));
+    assert.deepEqual(JSON.parse(updated.content[0].text), {
+      ok: true,
+      action: "update_branch",
+      run_id: runId,
+      status: "updated",
+      previous_head: head,
+      head: updatedHead,
+      new_head: updatedHead,
+      is_draft: true,
+      confirmed: true,
+      changed: true,
+      requires_fresh_ci: true,
+      requires_fresh_review: true,
+      approvals_invalidated: true,
+    });
+    assert.equal(requests.at(-1).url, "/api/v1/rpc");
+    assert.equal(requests.at(-1).method, "POST");
+    assert.equal(requests.at(-1).tokenHeader, apiToken);
+    assert.equal(requests.at(-1).originContextHeader, originContext);
+    assert.equal(requests.at(-1).originProofHeader, originProof);
+    assert.deepEqual(requests.at(-1).body, { action: "update_branch", run_id: runId, head });
+
+    // Pending responses (HTTP 200 and HTTP 202 with complete pending evidence) normalize with run_pr guidance.
+    for (const pendingReply of [
+      { status: 200, body: pendingBody({ leaked: upstreamSecret }) },
+      { status: 202, body: pendingBody({ is_draft: false, leaked: upstreamSecret }) },
+    ]) {
+      updateBranchReply = () => pendingReply;
+      const accepted = await call("order_up_write", "update_branch", [runId, head]);
+      assert.ok(!accepted.isError);
+      assert.ok(!accepted.content[0].text.includes(upstreamSecret));
+      assert.deepEqual(JSON.parse(accepted.content[0].text), {
+        ok: true,
+        action: "update_branch",
+        run_id: runId,
+        status: "pending",
+        previous_head: head,
+        head,
+        new_head: null,
+        is_draft: pendingReply.body.is_draft,
+        confirmed: false,
+        changed: false,
+        requires_fresh_ci: true,
+        requires_fresh_review: true,
+        approvals_invalidated: false,
+        message: "Update branch request accepted and pending; recheck run_pr to confirm the branch head.",
+      });
+    }
+
+    // No-op (already up to date with original head and previous_head omitted).
+    updateBranchReply = () => ({ status: 200, body: upToDateBody({ leaked: upstreamSecret }) });
+    const noop = await call("order_up_write", "update_branch", [runId, head]);
+    assert.ok(!noop.isError);
+    assert.ok(!noop.content[0].text.includes(upstreamSecret));
+    assert.deepEqual(JSON.parse(noop.content[0].text), {
+      ok: true,
+      action: "update_branch",
+      run_id: runId,
+      status: "up_to_date",
+      head,
+      new_head: head,
+      is_draft: false,
+      confirmed: true,
+      changed: false,
+      requires_fresh_ci: false,
+      requires_fresh_review: false,
+      approvals_invalidated: false,
+    });
+
+    // Denied (unsupported controller, policy/hold/fork/pinned-parent/queued/release, conflict),
+    // stale, 202 with explicit completion, empty/unknown 2xx JSON, contradictory confirmed/changed/
+    // head/approval fields, inconsistent aliases, non-canonical UUIDs, and malformed replies all
+    // fail closed with sanitized errors and zero retries.
+    for (const reply of [
+      { status: 400, body: { error: `Unknown inbox action: update_branch ${upstreamSecret}`, token: apiToken } },
+      { status: 403, body: { error: `Refused: fork PR or hold active ${upstreamSecret}`, token: apiToken } },
+      { status: 409, body: { error: `Stale head: PR ref changed ${upstreamSecret}`, current_head: updatedHead } },
+      { status: 422, body: { error: `Merge conflict with default base ${upstreamSecret}` } },
+      { status: 503, body: { error: `Ambiguous upstream state ${upstreamSecret}` } },
+      { status: 200, body: { ok: false, error: `Pinned parent PR cannot be updated ${upstreamSecret}` } },
+      { status: 200, body: { error: { message: "Refused", secret: upstreamSecret } } },
+      { status: 200, body: updatedBody({ confirmed: false }) },
+      { status: 200, body: updatedBody({ changed: false }) },
+      { status: 200, body: updatedBody({ previous_head: updatedHead }) },
+      { status: 200, body: updatedBody({ new_head: null }) },
+      { status: 200, body: updatedBody({ approvals_invalidated: false }) },
+      { status: 200, body: updatedBody({ requires_fresh_ci: false }) },
+      { status: 200, body: updatedBody({ requires_fresh_review: false }) },
+      { status: 200, body: updatedBody({ draft: false }) },
+      { status: 200, body: pendingBody({ confirmed: true }) },
+      { status: 200, body: pendingBody({ new_head: updatedHead }) },
+      { status: 200, body: pendingBody({ approvals_invalidated: true }) },
+      { status: 200, body: upToDateBody({ previous_head: head }) },
+      { status: 200, body: upToDateBody({ requires_fresh_ci: true }) },
+      { status: 202, body: updatedBody() },
+      { status: 202, body: upToDateBody() },
+      { status: 202, body: pendingBody({ confirmed: true }) },
+      { status: 202, body: { ok: true, action: "update_branch" } },
+      { status: 200, body: {} },
+      { status: 202, body: {} },
+      { status: 200, body: { ok: true, action: "update_branch" } },
+      { status: 200, body: { ok: true, action: "update_branch", status: "completed", head: updatedHead } },
+      { status: 200, body: updatedBody({ action: "merge_pr" }) },
+      { status: 200, body: updatedBody({ run_id: otherRunId }) },
+      { status: 200, body: updatedBody({ run_id: upperRunId }) },
+      { status: 200, body: updatedBody({ run_id: nilRunId }) },
+      { status: 200, raw: "", contentType: "text/plain" },
+      { status: 200, raw: `<html>error ${upstreamSecret}</html>`, contentType: "text/html" },
+      { status: 200, body: updatedBody({ head: "not-a-sha", new_head: "not-a-sha" }) },
+    ]) {
+      const beforeErr = requests.length;
+      updateBranchReply = () => reply;
+      const errRes = await call("order_up_write", "update_branch", [runId, head]);
+      assert.equal(errRes.isError, true);
+      assert.ok(!errRes.content[0].text.includes(apiToken));
+      assert.ok(!errRes.content[0].text.includes(upstreamSecret));
+      assert.equal(requests.length, beforeErr + 1, "update_branch must not auto-retry or dispatch fallback");
+    }
+    updateBranchReply = null;
+
+    const updateRejectedBefore = requests.length;
+    assert.equal((await call("order_up_read", "update_branch", [runId, head])).isError, true);
+    for (const badArgs of [
+      [],
+      [runId],
+      ["124", head],
+      ["not-a-uuid", head],
+      [upperRunId, head],
+      [nilRunId, head],
+      [runId, "abcd"],
+      [runId, "B".repeat(40)],
+      [runId, "main"],
+      [runId, "refs/heads/main"],
+      [runId, "https://github.com/org/demo/pull/7"],
+      [runId, head, "org/demo"],
+      [runId, head, "main"],
+      [runId, head, "force"],
+    ]) {
+      assert.equal((await call("order_up_write", "update_branch", badArgs)).isError, true);
+    }
+    for (const badText of ["", "{}", '{"branch":"main"}', '{"owner":"someone"}']) {
+      assert.equal((await call("order_up_write", "update_branch", [runId, head], badText)).isError, true);
+    }
+    assert.equal(requests.length, updateRejectedBefore);
 
     const edit = { body_sha256: "e".repeat(64), old_text: "Wait for #5", new_text: "Merged in #6" };
     for (const [tool, operation, args, text, expected] of [

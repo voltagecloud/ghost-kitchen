@@ -1,5 +1,148 @@
 import { accessSync, constants, readFileSync } from "node:fs";
 
+const CANONICAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
+
+function isCanonicalNonNilUuid(value) {
+  return typeof value === "string" && CANONICAL_UUID_PATTERN.test(value) && value !== NIL_UUID;
+}
+
+export function parseConversationOrigin(context, proof) {
+  if (typeof proof === "string" && /^[0-9a-f]{64}$/.test(proof) && typeof context === "string" && context) {
+    try {
+      const origin = JSON.parse(Buffer.from(context, "base64url").toString("utf8"));
+      if (origin?.v === 1 && [origin.owner, origin.server_id, origin.agent_id].every(
+        value => typeof value === "string" && value.trim(),
+      )) return origin;
+    } catch {}
+  }
+  throw new Error("Order Up conversation binding unavailable. Reopen the original conversation.");
+}
+
+export function updateBranchRequest(args, text) {
+  if (!Array.isArray(args) || args.length !== 2 || text !== undefined ||
+      !isCanonicalNonNilUuid(args[0]) ||
+      typeof args[1] !== "string" || !SHA_PATTERN.test(args[1])) {
+    throw new Error("update_branch requires [original run UUID, full lowercase commit SHA] without text");
+  }
+  return { action: "update_branch", run_id: args[0], head: args[1] };
+}
+
+export function updateBranchResponse(raw, status = 200, expectedHead, expectedRunId) {
+  const invalid = () => {
+    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
+  };
+  const refused = () => {
+    throw new Error("Order Up update_branch refused. Recheck run_pr before retrying.");
+  };
+  if ((status !== 200 && status !== 202) ||
+      typeof expectedHead !== "string" || !SHA_PATTERN.test(expectedHead) ||
+      !isCanonicalNonNilUuid(expectedRunId) ||
+      typeof raw !== "string") {
+    invalid();
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { invalid(); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) invalid();
+  if (parsed.ok === false ||
+      (parsed.error !== undefined && parsed.error !== null) ||
+      (parsed.errors !== undefined && parsed.errors !== null)) {
+    refused();
+  }
+  if (parsed.ok !== true || parsed.action !== "update_branch") invalid();
+  if (parsed.operation !== undefined && parsed.operation !== "update_branch") invalid();
+  if (!isCanonicalNonNilUuid(parsed.run_id) || parsed.run_id !== expectedRunId) invalid();
+  if (typeof parsed.is_draft !== "boolean") invalid();
+  if (parsed.draft !== undefined && parsed.draft !== parsed.is_draft) invalid();
+  if (typeof parsed.confirmed !== "boolean" ||
+      typeof parsed.changed !== "boolean" ||
+      typeof parsed.requires_fresh_ci !== "boolean" ||
+      typeof parsed.requires_fresh_review !== "boolean" ||
+      typeof parsed.approvals_invalidated !== "boolean") {
+    invalid();
+  }
+  if (typeof parsed.head !== "string" || !SHA_PATTERN.test(parsed.head)) invalid();
+  if (parsed.previous_head !== undefined &&
+      (typeof parsed.previous_head !== "string" || !SHA_PATTERN.test(parsed.previous_head))) {
+    invalid();
+  }
+  if (parsed.new_head !== null &&
+      (typeof parsed.new_head !== "string" || !SHA_PATTERN.test(parsed.new_head))) {
+    invalid();
+  }
+  if (typeof parsed.status !== "string" || !parsed.status.trim()) invalid();
+  if (parsed.state !== undefined && parsed.state !== parsed.status) invalid();
+
+  const base = {
+    ok: true,
+    action: "update_branch",
+    run_id: parsed.run_id,
+    status: parsed.status,
+    head: parsed.head,
+    new_head: parsed.new_head,
+    is_draft: parsed.is_draft,
+    confirmed: parsed.confirmed,
+    changed: parsed.changed,
+    requires_fresh_ci: parsed.requires_fresh_ci,
+    requires_fresh_review: parsed.requires_fresh_review,
+    approvals_invalidated: parsed.approvals_invalidated,
+  };
+
+  if (parsed.status === "pending") {
+    if (parsed.confirmed !== false ||
+        parsed.changed !== false ||
+        parsed.previous_head !== expectedHead ||
+        parsed.head !== expectedHead ||
+        parsed.new_head !== null ||
+        parsed.requires_fresh_ci !== true ||
+        parsed.requires_fresh_review !== true ||
+        parsed.approvals_invalidated !== false) {
+      invalid();
+    }
+    return JSON.stringify({
+      ...base,
+      previous_head: parsed.previous_head,
+      message: "Update branch request accepted and pending; recheck run_pr to confirm the branch head.",
+    });
+  }
+
+  if (status !== 200) invalid();
+
+  if (parsed.status === "up_to_date") {
+    if (parsed.confirmed !== true ||
+        parsed.changed !== false ||
+        parsed.previous_head !== undefined ||
+        parsed.head !== expectedHead ||
+        parsed.new_head !== expectedHead ||
+        parsed.requires_fresh_ci !== false ||
+        parsed.requires_fresh_review !== false ||
+        parsed.approvals_invalidated !== false) {
+      invalid();
+    }
+    return JSON.stringify(base);
+  }
+
+  if (parsed.status === "updated") {
+    if (parsed.confirmed !== true ||
+        parsed.changed !== true ||
+        parsed.previous_head !== expectedHead ||
+        parsed.head === expectedHead ||
+        parsed.new_head !== parsed.head ||
+        parsed.requires_fresh_ci !== true ||
+        parsed.requires_fresh_review !== true ||
+        parsed.approvals_invalidated !== true) {
+      invalid();
+    }
+    return JSON.stringify({
+      ...base,
+      previous_head: parsed.previous_head,
+    });
+  }
+
+  invalid();
+}
+
 export function orderUpPlugins(enabled, path = "/opt/paseo-buzz/order-up", binary = "/usr/local/bin/order-up-server") {
   if (!enabled) return {};
   accessSync(binary, constants.X_OK);
