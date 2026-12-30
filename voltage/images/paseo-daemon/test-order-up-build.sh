@@ -18,7 +18,8 @@ test -z "$(ls -A "$tmp/disabled/out/bin" && ls -A "$tmp/disabled/out/plugin")"
 if ORDER_UP_REQUIRED=1 build missing; then exit 1; fi
 if ORDER_UP_TARBALL_URL=https://example.invalid/archive build unpinned; then exit 1; fi
 if ORDER_UP_TARBALL_SHA256=bad build orphan; then exit 1; fi
-mkdir -p "$src/crates" "$src/plugin/client" "$src/plugin/server" "$src/plugin/shared"
+mkdir -p "$src/crates" "$src/plugin/assets" "$src/plugin/client" "$src/plugin/server" "$src/plugin/shared"
+echo '<svg/>' >"$src/plugin/assets/maple.svg"
 cat >"$src/Cargo.toml" <<'TOML'
 [package]
 name = "order-up-server"
@@ -39,6 +40,7 @@ if ORDER_UP_REQUIRED=1 build missing-app-req; then exit 1; fi
 echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0","app":">=0.19.0"}}' >"$src/plugin/paseo-plugin.json"
 ORDER_UP_REQUIRED=1 build enabled
 cmp "$src/plugin/paseo-plugin.json" "$tmp/enabled/out/plugin/paseo-plugin.json"
+cmp "$src/plugin/assets/maple.svg" "$tmp/enabled/out/plugin/assets/maple.svg"
 # Substitute only the download. Exercise the real checksum and extraction.
 mkdir "$tmp/bin"
 echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0","app":">=0.17.3"}}' >"$src/plugin/paseo-plugin.json"
@@ -59,6 +61,7 @@ build pinned
 test "$("$tmp/pinned/out/bin/order-up-server")" = fixture
 jq -e '.requirements == {"paseo": ">=0.17.3 <0.22.0", "app": ">=0.17.3"}' \
   "$tmp/pinned/out/plugin/paseo-plugin.json" >/dev/null
+test -s "$tmp/pinned/out/plugin/assets/maple.svg"
 echo corrupted >>"$ARCHIVE"
 if build corrupt; then exit 1; fi
 out=$tmp/enabled/out
