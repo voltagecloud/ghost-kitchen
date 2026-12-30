@@ -103,9 +103,18 @@ export default function contribute(server: PluginServerContext) {
   const delegated = createDelegatedWatch({ owner, notifications: server.notifications, log,
     coveredBy: (childId: string) => decisions?.covers(childId) ?? false,
     ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
-  const swarms = createSwarmWatch({ owner, notifications: server.notifications, log,
-    ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
   const threads = createThreads({ owner, startupReceiptLookup: delegated.startupReceiptLookup });
+  let chatPeople = new Map<string, string>();
+  try { chatPeople = parsePeople(process.env.BUZZ_PASEO_CHAT_PEOPLE); }
+  catch (error) { log(`${error instanceof Error ? error.message : error}; only the owner can direct a shared chat`); }
+  const chats = createSharedChats({ owner, people: chatPeople, bound: () => threads.bound(), log });
+  const swarms = createSwarmWatch({
+    owner,
+    notifications: server.notifications,
+    log,
+    beforeSend: ({ parent, text }) => chats.recordAutomatedPrompt(parent, text),
+    ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}),
+  });
   // Paseo 0.19 hands its API to handlers, not to the plugin's start: the
   // first app subscription or thread open starts the watcher.
   const watch = createThreadWatch({
@@ -116,10 +125,6 @@ export default function contribute(server: PluginServerContext) {
   const stopSwarms = swarms.register(server);
   delegated.start();
   swarms.start();
-  let chatPeople = new Map<string, string>();
-  try { chatPeople = parsePeople(process.env.BUZZ_PASEO_CHAT_PEOPLE); }
-  catch (error) { log(`${error instanceof Error ? error.message : error}; only the owner can direct a shared chat`); }
-  const chats = createSharedChats({ owner, people: chatPeople, bound: () => threads.bound(), log });
   const stopChats = chats.register(server);
   server.handle(chatShareOffer, (input, context) => chats.offer(input, context.paseo));
   server.handle(chatShareState, ({ agentId }, context) => chats.state(agentId, context.paseo));

@@ -163,6 +163,7 @@ export function createSwarmWatch({
   exec = run,
   cli = swarmPaseoCli(exec),
   notifications = null,
+  beforeSend = null,
   intervalMs = INTERVAL_MS,
   now = Date.now,
   log = () => {},
@@ -327,6 +328,14 @@ export function createSwarmWatch({
       return;
     }
     try {
+      if (typeof beforeSend === "function") {
+        await beforeSend({
+          parent: entry.parent,
+          text: entry.pendingText,
+          swarmId: entry.swarmId,
+          wave: entry.pendingWave,
+        });
+      }
       await cli.sendParent(entry.parent, entry.pendingText, signal);
       entry.lastNotifiedWave = entry.pendingWave;
       delete entry.pendingWave;

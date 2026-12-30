@@ -33,6 +33,9 @@ const MAX_CHATS = 64;
 const UNSTARTED_SECS = 24 * 60 * 60;
 const MAX_SEEN = 1024;
 const MAX_INJECTED = 256;
+const MAX_AUTOMATED = 256;
+const MAX_AUTOMATED_CHATS = 128;
+const MAX_TURN_ORIGINS = 128;
 const MAX_ATTEMPTS = 5;
 const PART_BYTES = 6000;
 const PROMPT_BYTES = 16_000;
@@ -45,9 +48,13 @@ const TIMEOUT_MS = 30_000;
 export const BORN_MS = 20_000;
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const ORDER_UP_WAKE_PREFIX = "order-up-wake:";
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const digest = (value) => createHash("sha256").update(value).digest("hex");
+const automatedKey = (agentId) => agentId.toLowerCase();
+const isOrderUpWake = (item) => [item?.messageId, item?.clientMessageId]
+  .some((id) => typeof id === "string" && id.startsWith(ORDER_UP_WAKE_PREFIX) && id.length > ORDER_UP_WAKE_PREFIX.length);
 const tagged = (event) => isTagged(event)
   || (Array.isArray(event.tags) && event.tags.some((tag) => Array.isArray(tag) && (tag[0] === "paseo" || tag[0] === "auth")));
 
@@ -85,13 +92,34 @@ export function parseState(text) {
   for (const [id, chat] of Object.entries(parsed.chats)) {
     if (!record(chat) || !UUID.test(chat.channel) || !(chat.root === null || HEX64.test(chat.root))
       || !["lastSeq", "sequence", "createdAt", "cursor"].every((key) => Number.isSafeInteger(chat[key]))) throw new Error("invalid shared chat state");
+    let turnOrigins = {};
+    if (chat.turnOrigins !== undefined) {
+      if (!record(chat.turnOrigins)) throw new Error("invalid shared chat state");
+      for (const [turnId, origin] of Object.entries(chat.turnOrigins)) {
+        if (!turnId || (origin !== "human" && origin !== "automated")) throw new Error("invalid shared chat state");
+        turnOrigins[turnId] = origin;
+      }
+      const keys = Object.keys(turnOrigins);
+      if (keys.length > MAX_TURN_ORIGINS) turnOrigins = Object.fromEntries(keys.slice(-MAX_TURN_ORIGINS).map((key) => [key, turnOrigins[key]]));
+    }
     chats[id] = {
       ...chat, shared: chat.shared === true, seen: record(chat.seen) ? chat.seen : {},
       injected: Array.isArray(chat.injected) ? chat.injected : [], turns: Array.isArray(chat.turns) ? chat.turns : [],
       outbox: Array.isArray(chat.outbox) ? chat.outbox : [], inbox: Array.isArray(chat.inbox) ? chat.inbox : [],
+      turnOrigins,
     };
   }
-  return { chats };
+  const automated = {};
+  if (parsed.automated !== undefined) {
+    if (!record(parsed.automated)) throw new Error("invalid shared chat state");
+    for (const [id, hashes] of Object.entries(parsed.automated)) {
+      if (!id || !Array.isArray(hashes) || !hashes.every((hash) => typeof hash === "string" && HEX64.test(hash))) {
+        throw new Error("invalid shared chat state");
+      }
+      automated[automatedKey(id)] = [...new Set(hashes)].slice(-MAX_AUTOMATED);
+    }
+  }
+  return { chats, automated };
 }
 
 export function createSharedChats({
@@ -112,14 +140,14 @@ export function createSharedChats({
   const ensure = async () => {
     if (state) return state;
     loading ??= readFile(stateFile, "utf8").then(parseState, (error) => {
-      if (error?.code === "ENOENT") return { chats: {} };
+      if (error?.code === "ENOENT") return { chats: {}, automated: {} };
       throw error;
     }).then((loaded) => (state = loaded)).finally(() => { loading = null; });
     return loading;
   };
   const save = async () => {
     const file = await open(`${stateFile}.tmp`, "w", 0o600);
-    try { await file.writeFile(`${JSON.stringify({ version: VERSION, chats: state.chats })}\n`); await file.sync(); } finally { await file.close(); }
+    try { await file.writeFile(`${JSON.stringify({ version: VERSION, chats: state.chats, automated: state.automated })}\n`); await file.sync(); } finally { await file.close(); }
     await rename(`${stateFile}.tmp`, stateFile);
   };
   const cli = async (command, args, input) => {
@@ -145,7 +173,7 @@ export function createSharedChats({
       const reached = same && data.entries.some((entry) => entry.seqEnd <= after);
       if (!data.hasOlder || !same || after === Infinity || reached || page === MAX_PAGES - 1) {
         return { epoch: seen, last: Math.max(0, ...entries.map((entry) => entry.seqEnd)), whole: same && (reached || !data.hasOlder),
-          entries: same ? entries.filter((entry) => entry.seqEnd > after) : entries };
+          allEntries: entries, entries: same ? entries.filter((entry) => entry.seqEnd > after) : entries };
       }
       cursor = data.startCursor;
       if (!cursor) throw new Error("chat history unavailable");
@@ -210,7 +238,7 @@ export function createSharedChats({
       // Nothing is in the chat yet, so all of it is shared: there is no epoch to skip.
       state.chats[agentId] = {
         channel: choice.channel, root: null, sequence: 0, createdAt: 0, shared: true, lastSeq: 0, cursor: secs(), since: secs(),
-        seen: {}, injected: [], turns: [], outbox: [], inbox: [], born: workspaceId,
+        seen: {}, injected: [], turns: [], outbox: [], inbox: [], turnOrigins: {}, born: workspaceId,
       };
       try { await save(); } catch (error) { delete state.chats[agentId]; throw error; }
       // The deadline passed while saving: this chat is not created.
@@ -247,24 +275,52 @@ export function createSharedChats({
     }
   };
 
+  const setTurnOrigin = (chat, id, origin) => {
+    if (typeof id !== "string" || !id) return;
+    chat.turnOrigins ??= {};
+    if (chat.turnOrigins[id] === "automated") return;
+    if (origin === "automated" || !(id in chat.turnOrigins)) chat.turnOrigins[id] = origin;
+    const keys = Object.keys(chat.turnOrigins);
+    if (keys.length > MAX_TURN_ORIGINS) {
+      chat.turnOrigins = Object.fromEntries(keys.slice(-MAX_TURN_ORIGINS).map((key) => [key, chat.turnOrigins[key]]));
+    }
+  };
+
   /** Queue the finished turn's messages and post them. */
   const publish = async (agentId, turnId) => {
     const chat = state.chats[agentId];
     if (!chat?.shared) return;
     const read = await timeline(agentId, chat.lastSeq, chat.epoch);
     const ceiling = Math.max(0, ...read.entries.filter((entry) => entry.turnId === turnId).map((entry) => entry.seqEnd));
+    const automatedHashes = state.automated[automatedKey(agentId)] ?? [];
+    const isAutomated = (item) => isOrderUpWake(item)
+      || (typeof item?.text === "string" && automatedHashes.includes(digest(item.text)));
+    for (const entry of read.allEntries) {
+      if (entry.item?.type !== "user_message" || typeof entry.turnId !== "string" || !entry.turnId) continue;
+      if (isAutomated(entry.item)) setTurnOrigin(chat, entry.turnId, "automated");
+    }
+    for (const entry of read.entries) {
+      if (!read.whole && entry.turnId !== turnId) continue;
+      if (entry.seqEnd > ceiling || entry.item?.type !== "user_message") continue;
+      if (chat.privateTurn && entry.turnId === chat.privateTurn) continue;
+      if (typeof entry.turnId !== "string" || !entry.turnId) continue;
+      setTurnOrigin(chat, entry.turnId, isAutomated(entry.item) ? "automated" : "human");
+    }
     for (const entry of read.entries) {
       const { type, text } = entry.item ?? {};
       // Without a trusted position, only the turn that just ended is known to
       // be newer than the moment the owner shared the chat.
       if (!read.whole && entry.turnId !== turnId) continue;
       if (entry.seqEnd > ceiling || !["user_message", "assistant_message"].includes(type) || typeof text !== "string" || !text.trim()) continue;
+      if (typeof entry.turnId !== "string" || !entry.turnId) continue;
       // The turn that ran when the owner shared the chat answers a private prompt.
       if (chat.privateTurn && entry.turnId === chat.privateTurn) continue;
       if (type === "user_message") {
-        if (chat.injected.includes(digest(text))) continue;
+        if (isAutomated(entry.item) || chat.injected.includes(digest(text))) continue;
         chat.turns = [];
         chat.held = false;
+      } else if (chat.turnOrigins?.[entry.turnId] !== "human") {
+        continue;
       }
       const role = type === "user_message" ? "developer" : "assistant";
       let rest = role === "assistant" ? `Assistant: ${scrub(text)}` : scrub(text);
@@ -461,12 +517,40 @@ export function createSharedChats({
       state.chats[agentId] = {
         channel, root: same?.root ?? null, sequence: same?.sequence ?? 0, createdAt: same?.createdAt ?? 0,
         shared: true, epoch, lastSeq: last, cursor: secs(), since: secs(), seen: {}, injected: same?.injected ?? [],
-        turns: [], outbox: [], inbox: [], ...(agent.activeTurn?.turnId ? { privateTurn: agent.activeTurn.turnId } : {}),
+        turns: [], outbox: [], inbox: [], turnOrigins: {}, ...(agent.activeTurn?.turnId ? { privateTurn: agent.activeTurn.turnId } : {}),
       };
       await save();
       follow();
       return describe(agentId);
     }); },
+    /** Durably record the digest of an automated prompt (e.g. swarm summary) before delivery. */
+    recordAutomatedPrompt: (agentId, text) => serialize(async () => {
+      if (typeof agentId !== "string" || !agentId.trim() || typeof text !== "string" || !text.length) {
+        throw new Error("invalid automated prompt provenance");
+      }
+      await ensure();
+      const key = automatedKey(agentId), hash = digest(text);
+      const existing = state.automated[key] ?? [];
+      if (existing.includes(hash)) return;
+      let evictedKey = null, evictedValue;
+      if (!(key in state.automated) && Object.keys(state.automated).length >= MAX_AUTOMATED_CHATS) {
+        const sharedKeys = new Set(Object.entries(state.chats).filter(([, chat]) => chat.shared).map(([id]) => automatedKey(id)));
+        const keys = Object.keys(state.automated);
+        evictedKey = keys.find((candidate) => !sharedKeys.has(candidate)) ?? keys[0];
+        evictedValue = state.automated[evictedKey];
+        delete state.automated[evictedKey];
+      }
+      const previous = state.automated[key];
+      state.automated[key] = [...existing, hash].slice(-MAX_AUTOMATED);
+      try {
+        await save();
+      } catch (error) {
+        if (previous === undefined) delete state.automated[key];
+        else state.automated[key] = previous;
+        if (evictedKey !== null) state.automated[evictedKey] = evictedValue;
+        throw error;
+      }
+    }),
     /** Whether a chat of `provider` in this project can start out shared, and with whom. */
     offer: ({ projectId, provider }, api) => { attach(api); return serialize(async () => {
       let workspace = null;
@@ -488,7 +572,13 @@ export function createSharedChats({
         }),
         server.addHook("agent.archive.after", ({ agent }) => serialize(async () => {
           await ensure();
-          if (state.chats[agent.id]) { delete state.chats[agent.id]; await save(); follow(); }
+          const key = automatedKey(agent.id);
+          if (state.chats[agent.id] || key in state.automated) {
+            delete state.chats[agent.id];
+            delete state.automated[key];
+            await save();
+            follow();
+          }
         }).catch(() => log("shared chat archive not saved"))),
         // A restarted daemon has no API until a session opens.
         server.addHook("agent.open.before", async ({ request }, context) => {

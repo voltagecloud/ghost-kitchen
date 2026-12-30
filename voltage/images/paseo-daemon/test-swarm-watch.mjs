@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createSharedChats } from "./channels/server/shared-chats.mjs";
 import {
   createSwarmWatch,
   extractSwarmsFromTimeline,
@@ -251,6 +252,93 @@ test("swarm watch retries transient send failures and drops archived parents", a
     const saved = parseState(await readFile(stateFile, "utf8"));
     assert.deepEqual(saved.swarms, {});
     await watch.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("swarm watch persists provenance via beforeSend before delivery and retries safely on failure", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "swarm-watch-provenance-"));
+  try {
+    const stateFile = path.join(dir, "buzz-swarm-watch.json");
+    const queueFile = path.join(dir, "buzz-swarm-watch-queue.jsonl");
+    const sharedStateFile = path.join(dir, "buzz-shared-chats.json");
+    let nowMs = 1_700_000_000_000;
+    let failSend = false;
+    const order = [];
+    const sent = [];
+
+    const chats = createSharedChats({
+      owner: OWNER,
+      stateFile: sharedStateFile,
+      bound: async () => [],
+      intervalMs: 1e8,
+      now: () => nowMs,
+    });
+
+    const watch = createSwarmWatch({
+      owner: OWNER,
+      stateFile,
+      queueFile,
+      exec: async () => ({
+        code: 0,
+        stdout: JSON.stringify(swarmDetail({
+          state: "completed",
+          updated_at: 1200,
+          parent_summary_event_id: "f".repeat(64),
+          workers: [{ roster_name: "bob-1", state: "completed", summary_excerpt: "Synthetic summary" }],
+        })),
+        stderr: "",
+      }),
+      cli: {
+        async inspect(id) { return { id, status: "idle", archived: false, title: "PA" }; },
+        async logs() { return []; },
+        async sendParent(parent, text) {
+          order.push("sendParent");
+          if (failSend) throw new Error("transient send error");
+          sent.push({ parent, text });
+        },
+      },
+      beforeSend: async ({ parent, text }) => {
+        order.push("beforeSend");
+        await chats.recordAutomatedPrompt(parent, text);
+      },
+      now: () => nowMs,
+    });
+
+    await watch.trackSwarm({ swarmId: SWARM_ID, parent: PARENT_ID, title: "Provenance test", workerCount: 1 });
+
+    // If provenance persistence fails, sendParent must not run.
+    await mkdir(`${sharedStateFile}.tmp`);
+    await watch.tick();
+    assert.deepEqual(order, ["beforeSend"]);
+    assert.equal(sent.length, 0);
+
+    // Unblock provenance save, but fail sendParent transiently.
+    await rm(`${sharedStateFile}.tmp`, { recursive: true });
+    failSend = true;
+    nowMs += RESEND_AFTER_SECS * 1000;
+    await watch.tick();
+    assert.deepEqual(order, ["beforeSend", "beforeSend", "sendParent"]);
+    assert.equal(sent.length, 0);
+
+    // Retry succeeds: provenance stays deduplicated and local delivery runs once.
+    failSend = false;
+    nowMs += RESEND_AFTER_SECS * 1000;
+    await watch.tick();
+    assert.equal(sent.length, 1);
+
+    const savedSharedRaw = await readFile(sharedStateFile, "utf8");
+    assert.ok(!savedSharedRaw.includes("Synthetic summary"), "raw notice text must not be persisted");
+    const savedShared = JSON.parse(savedSharedRaw);
+    assert.equal(savedShared.automated[PARENT_ID].length, 1);
+
+    // Subsequent tick does not resend.
+    await watch.tick();
+    assert.equal(sent.length, 1);
+
+    await watch.close();
+    await chats.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
