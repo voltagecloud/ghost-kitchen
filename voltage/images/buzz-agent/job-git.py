@@ -174,6 +174,7 @@ class Forge:
             self.policy_base = policy['base']
             self.protected = {rule.rstrip('/').encode() for rule in rules}
         self.sources = parse_sources(settings.get('sources'))
+        self.pinned_prs = {}
         # Only the launch policy can enable this. Absent means denied.
         tooling = settings.get('tooling')
         check(tooling is None or tooling == [TOOLING_ID], 'invalid tooling setting')
@@ -315,16 +316,11 @@ class Forge:
     def source_url(self, repo):
         return 'https://github.com/' + repo + '.git'
 
-    def source(self, req, pack):
-        """Read-only snapshot of an operator-approved source. Never touches the publish repository."""
-        check(set(req) <= {'action', 'id', 'pr'} and req.get('pr') is None, 'invalid source request')
-        entry = self.sources.get(req.get('id')) if isinstance(req.get('id'), str) else None
-        check(entry is not None, 'source not approved')
-        repo, url = entry['repository'], self.source_url(entry['repository'])
-        # A fresh bare repository per request keeps source objects out of the signing repository.
-        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
-            work = Path(scratch)
+    def _pack_pull(self, repo, number, head_sha, base_ref, pack, *, base_sha=None,
+                   use_pr_ref=False, allow_base_sha_fallback=False, verify_current):
+        url = self.source_url(repo)
 
+        def fetch_and_resolve(work, base_spec, compare_base, expect_base_oid=None):
             def g(*args, **kw):
                 return self.git(*args, cwd=work, limit=MAX_SOURCE_PACK, **kw)
 
@@ -332,100 +328,246 @@ class Forge:
                 g('fetch', '--quiet', f'--depth={depth}', '--no-tags', '--no-recurse-submodules', url, *refs,
                   remote=repo, timeout=SOURCE_TIMEOUT)
 
+            def fetch_head(depth):
+                if use_pr_ref:
+                    try:
+                        fetch(f'+refs/pull/{number}/head:refs/snapshot/head', depth=depth)
+                    except Refused as err:
+                        self.live()
+                        if str(err) != 'Git operation failed':
+                            raise
+                        try:
+                            fetch('+' + head_sha + ':refs/snapshot/head', depth=depth)
+                        except Refused as err2:
+                            self.live()
+                            if str(err2) != 'Git operation failed':
+                                raise
+                            raise Refused('pull request objects unavailable') from None
+                    actual = g('rev-parse', '--verify', 'refs/snapshot/head^{commit}').decode().strip()
+                    check(actual == head_sha, 'pull request head did not match')
+                else:
+                    fetch('+' + head_sha + ':refs/snapshot/head', depth=depth)
+                    check(g('rev-parse', 'refs/snapshot/head').decode().strip() == head_sha,
+                          'pull request head did not match')
+
+            def covered(merge_base):
+                # Every commit hidden by the shallow boundary must be an ancestor of the base,
+                # so no unseen common ancestor can be a better base.
+                text = (work / 'shallow').read_bytes() if (work / 'shallow').exists() else b''
+                check(len(text) <= MAX_BOUNDARY_BYTES, 'merge base not provable within bounds')
+                edge = text.decode('ascii', 'strict').split()
+                check(len(edge) <= MAX_BOUNDARY and all(re.fullmatch(OID, item) for item in edge),
+                      'merge base not provable within bounds')
+                if not edge:
+                    return True
+                stdin = ''.join(item + '\n' for item in edge) + '^' + merge_base + '\n'
+                return not g('rev-list', '--max-count=1', '--stdin', data=stdin.encode())
+
             g('init', '--bare', '--quiet')
             for name, value in [('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),
                                 ('protocol.allow', 'never'), ('protocol.https.allow', 'always'),
                                 ('fetch.recurseSubmodules', 'false'), ('submodule.recurse', 'false')]:
                 g('config', '--local', name, value)
-            info = dict(id=req['id'], repository=repo)
-            if 'commit' in entry:
-                commit = entry['commit']
-                fetch(commit, depth=1)
-                check(g('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip() == commit,
-                      'source did not match the approved commit')
-                info.update(kind='commit', commit=commit, tree=g('rev-parse', commit + '^{tree}').decode().strip())
-                revs, shallow = [commit], [commit]
-            else:
-                pull = entry['pull']
-                def pull_current():
-                    pr = self.api(f"repos/{repo}/pulls/{pull['number']}")
-                    head, base = pr.get('head') or {}, pr.get('base') or {}
-                    check(pr.get('state') == 'open' and pr.get('number') == pull['number'] and not pr.get('merged')
-                          and base.get('ref') == pull['base'] and head.get('sha') == pull['head']
-                          and (head.get('repo') or {}).get('full_name') == repo
-                          and (base.get('repo') or {}).get('full_name') == repo,
-                          'pull request does not match the approved snapshot')
 
-                def covered(merge_base):
-                    # Every commit hidden by the shallow boundary must be an ancestor of the base,
-                    # so no unseen common ancestor can be a better base.
-                    text = (work / 'shallow').read_bytes() if (work / 'shallow').exists() else b''
-                    check(len(text) <= MAX_BOUNDARY_BYTES, 'merge base not provable within bounds')
-                    edge = text.decode('ascii', 'strict').split()
-                    check(len(edge) <= MAX_BOUNDARY and all(re.fullmatch(OID, item) for item in edge),
-                          'merge base not provable within bounds')
-                    if not edge:
-                        return True
-                    stdin = ''.join(item + '\n' for item in edge) + '^' + merge_base + '\n'
-                    return not g('rev-list', '--max-count=1', '--stdin', data=stdin.encode())
-
-                pull_current()
-                bases = []
-                for depth in SOURCE_DEPTHS:
-                    fetch('+refs/heads/' + pull['base'] + ':refs/snapshot/base', depth=depth)
-                    fetch('+' + pull['head'] + ':refs/snapshot/head', depth=depth)
-                    check(g('rev-parse', 'refs/snapshot/head').decode().strip() == pull['head'],
-                          'pull request head did not match')
-                    try:
-                        bases = g('merge-base', '--all', 'refs/snapshot/base', 'refs/snapshot/head').decode().split()
-                    except Refused:
-                        bases = []
-                    if bases and (len(bases) > 1 or covered(bases[0])):
-                        break
+            bases = []
+            for depth in SOURCE_DEPTHS:
+                fetch('+' + base_spec + ':refs/snapshot/base', depth=depth)
+                if expect_base_oid is not None:
+                    check(g('rev-parse', '--verify', 'refs/snapshot/base^{commit}').decode().strip() == expect_base_oid,
+                          'pull request base did not match')
+                fetch_head(depth)
+                try:
+                    bases = g('merge-base', '--all', 'refs/snapshot/base', 'refs/snapshot/head').decode().split()
+                except Refused:
                     bases = []
-                check(bases, 'merge base not found or not provable within bounds')
-                check(len(bases) == 1, 'ambiguous merge base')
-                merge_base = bases[0]
-                tip = g('rev-parse', 'refs/snapshot/base').decode().strip()
-                # Cross-check the shallow-history answer against the provider's full-graph answer.
-                compare = self.api(f"repos/{repo}/compare/{urllib.parse.quote(pull['base'], safe='/')}...{pull['head']}")
-                check((compare.get('merge_base_commit') or {}).get('sha') == merge_base
-                      and (compare.get('base_commit') or {}).get('sha') == tip,
-                      'merge base could not be verified or base moved')
-                with tempfile.TemporaryFile() as ranged:
-                    self.git('rev-list', '--boundary', f'--max-count={MAX_SOURCE_COMMITS + 1}', 'refs/snapshot/head',
-                             '^' + merge_base, cwd=work, output=ranged, limit=MAX_BOUNDARY_BYTES)
-                    ranged.seek(0)
-                    listing = ranged.read(MAX_BOUNDARY_BYTES + 1)
-                check(len(listing) <= MAX_BOUNDARY_BYTES, 'unsupported pull request history')
-                listing = listing.decode('ascii', 'strict').split()
-                commits = [item for item in listing if not item.startswith('-')]
-                check({item[1:] for item in listing if item.startswith('-')} == {merge_base}
-                      and 0 < len(commits) <= MAX_SOURCE_COMMITS, 'unsupported pull request history')
-                # Always cut at the merge base. Its older ancestry is never shipped.
-                shallow = [merge_base]
-                # Pack only the PR range and its merge base, with no older history.
-                (work / 'shallow').write_text(''.join(item + '\n' for item in shallow))
-                with tempfile.TemporaryFile() as diff:
-                    g('diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
-                      merge_base, pull['head'], output=diff)
-                    size, digest = diff.tell(), hashlib.sha256()
-                    check(0 < size <= MAX_SOURCE_DIFF, 'pull request diff empty or too large')
-                    diff.seek(0)
-                    for block in iter(lambda: diff.read(262144), b''):
-                        digest.update(block)
-                info.update(kind='pull', number=pull['number'], head=pull['head'], base=pull['base'],
-                            base_commit=tip, merge_base=merge_base, commits=len(commits),
-                            tree=g('rev-parse', pull['head'] + '^{tree}').decode().strip(),
-                            merge_base_tree=g('rev-parse', merge_base + '^{tree}').decode().strip(),
-                            diff_sha256=digest.hexdigest(), diff_bytes=size)
-                revs = [pull['head'], merge_base]
-            info['shallow'] = shallow
-            g('pack-objects', '--stdout', '--revs', data=''.join(r + '\n' for r in revs).encode(), output=pack)
+                if bases and (len(bases) > 1 or covered(bases[0])):
+                    break
+                bases = []
+            check(bases, 'merge base not found or not provable within bounds')
+            check(len(bases) == 1, 'ambiguous merge base')
+            merge_base = bases[0]
+            tip = g('rev-parse', 'refs/snapshot/base').decode().strip()
+            return g, merge_base, tip, compare_base
+
+        def finish(work, g, merge_base, tip, compare_base):
+            # Cross-check the shallow-history answer against the provider's full-graph answer.
+            compare = self.api(f"repos/{repo}/compare/{compare_base}...{head_sha}")
+            check((compare.get('merge_base_commit') or {}).get('sha') == merge_base
+                  and (compare.get('base_commit') or {}).get('sha') == tip,
+                  'merge base could not be verified or base moved')
+            with tempfile.TemporaryFile() as ranged:
+                self.git('rev-list', '--boundary', f'--max-count={MAX_SOURCE_COMMITS + 1}', 'refs/snapshot/head',
+                         '^' + merge_base, cwd=work, output=ranged, limit=MAX_BOUNDARY_BYTES)
+                ranged.seek(0)
+                listing = ranged.read(MAX_BOUNDARY_BYTES + 1)
+            check(len(listing) <= MAX_BOUNDARY_BYTES, 'unsupported pull request history')
+            listing = listing.decode('ascii', 'strict').split()
+            commits = [item for item in listing if not item.startswith('-')]
+            check({item[1:] for item in listing if item.startswith('-')} == {merge_base}
+                  and 0 < len(commits) <= MAX_SOURCE_COMMITS, 'unsupported pull request history')
+            # Always cut at the merge base. Its older ancestry is never shipped.
+            shallow = [merge_base]
+            # Pack only the PR range and its merge base, with no older history.
+            (work / 'shallow').write_text(''.join(item + '\n' for item in shallow))
+            with tempfile.TemporaryFile() as diff:
+                g('diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
+                  merge_base, head_sha, output=diff)
+                size, digest = diff.tell(), hashlib.sha256()
+                check(0 < size <= MAX_SOURCE_DIFF, 'pull request diff empty or too large')
+                diff.seek(0)
+                for block in iter(lambda: diff.read(262144), b''):
+                    digest.update(block)
+            info = dict(repository=repo, kind='pull', number=number, head=head_sha, base=base_ref,
+                        base_commit=tip, merge_base=merge_base, commits=len(commits),
+                        tree=g('rev-parse', head_sha + '^{tree}').decode().strip(),
+                        merge_base_tree=g('rev-parse', merge_base + '^{tree}').decode().strip(),
+                        diff_sha256=digest.hexdigest(), diff_bytes=size, shallow=shallow)
+            g('pack-objects', '--stdout', '--revs', data=f'{head_sha}\n{merge_base}\n'.encode(), output=pack)
             check(0 < pack.tell() <= MAX_SOURCE_PACK, 'source too large')
-            if 'pull' in entry:
-                # The pack is released only if the PR is still the approved, open snapshot.
-                pull_current()
+            # The pack is released only if the PR metadata still matches the verified snapshot.
+            verify_current()
+            self.live()
+            return dict(info, size=pack.tell())
+
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            work = Path(scratch)
+            try:
+                g, merge_base, tip, compare_base = fetch_and_resolve(
+                    work, 'refs/heads/' + base_ref, urllib.parse.quote(base_ref, safe='/'))
+            except Refused as err:
+                self.live()
+                if not (allow_base_sha_fallback and base_sha is not None and str(err) == 'Git operation failed'):
+                    raise
+                merge_base = None
+            if merge_base is not None and not (allow_base_sha_fallback and base_sha is not None
+                                               and merge_base == head_sha):
+                return finish(work, g, merge_base, tip, compare_base)
+
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            work = Path(scratch)
+            try:
+                g, merge_base, tip, compare_base = fetch_and_resolve(
+                    work, base_sha, base_sha, expect_base_oid=base_sha)
+            except Refused as err:
+                self.live()
+                if str(err) == 'Git operation failed':
+                    raise Refused('pull request objects unavailable') from None
+                raise
+            return finish(work, g, merge_base, tip, compare_base)
+
+    def _read_source_pr(self, number):
+        pr = self.api(f'repos/{self.repo}/pulls/{number}')
+        check(isinstance(pr, dict) and pr.get('number') == number, 'invalid pull request metadata')
+        state = pr.get('state')
+        draft = pr.get('draft')
+        merged = pr.get('merged')
+        check(state in ('open', 'closed') and type(draft) is bool and type(merged) is bool,
+              'invalid pull request metadata')
+        if state == 'open':
+            check(not merged, 'invalid pull request metadata')
+        head, base = pr.get('head') or {}, pr.get('base') or {}
+        head_sha = head.get('sha')
+        base_ref = base.get('ref')
+        base_sha = base.get('sha')
+        check(isinstance(head_sha, str) and re.fullmatch(OID, head_sha)
+              and isinstance(base_ref, str) and re.fullmatch(BASE_REF, base_ref, re.ASCII)
+              and '..' not in base_ref and '//' not in base_ref and not base_ref.endswith(('/', '.lock'))
+              and (base_sha is None or (isinstance(base_sha, str) and re.fullmatch(OID, base_sha))),
+              'invalid pull request metadata')
+        check((head.get('repo') or {}).get('full_name') == self.repo
+              and (base.get('repo') or {}).get('full_name') == self.repo,
+              'pull request must belong to the assigned repository')
+        pr_state = 'merged' if merged else ('draft' if state == 'open' and draft else state)
+        pin = dict(repository=self.repo, number=number, base=base_ref, head=head_sha,
+                   state=pr_state, draft=draft, merged=merged)
+        if base_sha is not None:
+            pin['base_sha'] = base_sha
+        return pin
+
+    def source_pr(self, req, pack):
+        """Read-only snapshot of an existing PR in the assigned repository, pinned for this job."""
+        check(set(req) <= {'action', 'number', 'expected_sha'}, 'invalid source PR request')
+        number = req.get('number')
+        check(type(number) is int and 0 < number < 10**10, 'invalid source PR request')
+        expected_sha = req.get('expected_sha')
+        if expected_sha is not None:
+            check(isinstance(expected_sha, str) and re.fullmatch(OID, expected_sha),
+                  'invalid source PR request')
+        existing = self.pinned_prs.get(number)
+        if existing is None:
+            check(len(self.pinned_prs) < MAX_SOURCES, 'too many pinned source pull requests')
+            pin = self._read_source_pr(number)
+            if expected_sha is not None:
+                check(pin['head'] == expected_sha, 'pull request head does not match expected commit')
+        else:
+            if expected_sha is not None:
+                check(existing['head'] == expected_sha, 'pull request head does not match pinned snapshot')
+            pin = existing
+            check(self._read_source_pr(number) == pin, 'pull request moved or metadata changed')
+
+        def verify_current():
+            check(self._read_source_pr(number) == pin, 'pull request moved or metadata changed')
+
+        info = self._pack_pull(
+            repo=self.repo,
+            number=number,
+            head_sha=pin['head'],
+            base_ref=pin['base'],
+            pack=pack,
+            base_sha=pin.get('base_sha'),
+            use_pr_ref=True,
+            allow_base_sha_fallback=(pin['state'] in ('closed', 'merged')),
+            verify_current=verify_current,
+        )
+        if existing is None:
+            self.pinned_prs[number] = pin
+        info.update(state=pin['state'], draft=pin['draft'], merged=pin['merged'],
+                    pinned=(existing is not None))
+        return info
+
+    def source(self, req, pack):
+        """Read-only snapshot of an operator-approved source. Never touches the publish repository."""
+        check(set(req) <= {'action', 'id', 'pr'} and req.get('pr') is None, 'invalid source request')
+        entry = self.sources.get(req.get('id')) if isinstance(req.get('id'), str) else None
+        check(entry is not None, 'source not approved')
+        repo, url = entry['repository'], self.source_url(entry['repository'])
+        if 'pull' in entry:
+            pull = entry['pull']
+
+            def pull_current():
+                pr = self.api(f"repos/{repo}/pulls/{pull['number']}")
+                head, base = pr.get('head') or {}, pr.get('base') or {}
+                check(pr.get('state') == 'open' and pr.get('number') == pull['number'] and not pr.get('merged')
+                      and base.get('ref') == pull['base'] and head.get('sha') == pull['head']
+                      and (head.get('repo') or {}).get('full_name') == repo
+                      and (base.get('repo') or {}).get('full_name') == repo,
+                      'pull request does not match the approved snapshot')
+
+            pull_current()
+            info = self._pack_pull(repo=repo, number=pull['number'], head_sha=pull['head'],
+                                   base_ref=pull['base'], pack=pack, verify_current=pull_current)
+            return dict(info, id=req['id'])
+        # A fresh bare repository per request keeps source objects out of the signing repository.
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            work = Path(scratch)
+
+            def g(*args, **kw):
+                return self.git(*args, cwd=work, limit=MAX_SOURCE_PACK, **kw)
+
+            g('init', '--bare', '--quiet')
+            for name, value in [('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),
+                                ('protocol.allow', 'never'), ('protocol.https.allow', 'always'),
+                                ('fetch.recurseSubmodules', 'false'), ('submodule.recurse', 'false')]:
+                g('config', '--local', name, value)
+            commit = entry['commit']
+            g('fetch', '--quiet', '--depth=1', '--no-tags', '--no-recurse-submodules', url, commit,
+              remote=repo, timeout=SOURCE_TIMEOUT)
+            check(g('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip() == commit,
+                  'source did not match the approved commit')
+            info = dict(id=req['id'], repository=repo, kind='commit', commit=commit,
+                        tree=g('rev-parse', commit + '^{tree}').decode().strip(), shallow=[commit])
+            g('pack-objects', '--stdout', '--revs', data=(commit + '\n').encode(), output=pack)
+            check(0 < pack.tell() <= MAX_SOURCE_PACK, 'source too large')
             self.live()
             return dict(info, size=pack.tell())
 
@@ -560,9 +702,11 @@ class Forge:
         action = req['action']
         if action == 'source':
             return self.source(req, pack)
+        if action == 'source_pr':
+            return self.source_pr(req, pack)
         if action == 'tooling':
             return self.tooling_deliver(req, pack)
-        check('id' not in req, 'request refused')
+        check('id' not in req and 'number' not in req and 'expected_sha' not in req, 'request refused')
         number = req.get('pr')
         if self.revision is not None and (number is not None or action != 'status'):
             check(number == self.revision['number'], 'expected the assigned revision PR')
@@ -579,6 +723,8 @@ class Forge:
         if action == 'status':
             if self.sources:
                 info = dict(info, sources=sorted(self.sources))
+            if self.pinned_prs:
+                info = dict(info, source_prs={str(n): dict(p) for n, p in sorted(self.pinned_prs.items())})
             return dict(info, tooling=[TOOLING_ID]) if self.tooling else info
         check(action in ('checkout', 'publish'))
         source = branch if number is not None else self.base
@@ -751,7 +897,7 @@ def handle(conn, forge):
         except Exception:
             send(stream, {'error': 'invalid job request or unavailable forge'})
             return
-        if req['action'] in ('source', 'tooling'):
+        if req['action'] in ('source', 'source_pr', 'tooling'):
             return send_source(conn, forge, info, pack)
         send(stream, info)
         if 'size' in info:
@@ -830,7 +976,7 @@ def install_source(path, info, stream):
     try:
         materialize_source(path, info, stream)
     except BaseException:
-        shutil.rmtree(path)
+        shutil.rmtree(path, ignore_errors=True)
         raise
 
 
@@ -963,6 +1109,10 @@ def client():
     cmd = actions.add_parser('source', help='read-only snapshot of an operator-approved source ID')
     cmd.add_argument('id')
     cmd.add_argument('directory', type=Path)
+    cmd = actions.add_parser('source-pr', help='pinned read-only snapshot of an existing PR in the assigned repository')
+    cmd.add_argument('number', type=int)
+    cmd.add_argument('directory', type=Path)
+    cmd.add_argument('--expected-sha', help='require this exact 40-character lowercase head commit SHA')
     cmd = actions.add_parser('tooling', help='pinned Terraform Helm inputs, when this run is approved')
     cmd.add_argument('id', choices=[TOOLING_ID])
     cmd.add_argument('directory', type=Path)
@@ -970,6 +1120,10 @@ def client():
     req = dict(action=args.action, pr=getattr(args, 'pr', None))
     if args.action in ('source', 'tooling'):
         req = dict(action=args.action, id=args.id)
+    elif args.action == 'source-pr':
+        req = dict(action='source_pr', number=args.number)
+        if args.expected_sha is not None:
+            req['expected_sha'] = args.expected_sha
     patch = b''
     if args.action == 'publish':
         def git(*args):
@@ -995,7 +1149,7 @@ def client():
             check('error' not in info, info.get('error'))
             if args.action == 'checkout':
                 install(args.directory, info, stream)
-            elif args.action == 'source':
+            elif args.action in ('source', 'source-pr'):
                 install_source(args.directory, info, stream)
             elif args.action == 'tooling':
                 install_tooling(args.directory, info, stream)

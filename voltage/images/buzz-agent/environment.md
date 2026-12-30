@@ -6,6 +6,7 @@ Run `buzz-job-git status` directly in either shell. Native provider calls automa
 For other commands from a native provider shell, use `BUZZ_TOOLS_SOCKET=/run/buzz-tools/tools.sock buzz-tools-shell -c 'your command'`.
 Keep checkout, edits, tests, staging and PR body files in the same tools workspace under `/home/agent`.
 The containers have separate `/tmp` directories. Use the assigned `--pr NUMBER` on status, checkout and publish when revising an existing PR.
+To import an existing PR in the assigned repository as a pinned read-only source before editing, run `buzz-job-git source-pr NUMBER DIR [--expected-sha SHA]` into a separate directory outside the publish checkout.
 
 Before you say you lack access to a service, run `via capabilities` and `ghost-kitchen --help`.
 Enrolled services (for example Linear, Grafana and Argo CD) are reached with the capability that `via capabilities` lists for the service, usually `via <service> api ...`, not with a dedicated CLI or an environment variable.

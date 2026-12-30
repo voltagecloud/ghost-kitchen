@@ -148,6 +148,23 @@ class ToolIsolation(unittest.TestCase):
             mirror_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
             self.assertEqual(mirror_launch['mirror_dir'], '/var/lib/buzz-git-mirror')
 
+    def test_isolated_job_instructions_document_source_pr_import(self):
+        profile = load('agent_profile', 'profile.py')
+        home = Path(self.dir.name)
+        claude = home / '.claude/CLAUDE.md'
+        codex_home = home / '.codex'
+        env = {'HOME': self.dir.name, 'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock',
+               'CODEX_HOME': str(codex_home)}
+        with patch.object(profile, 'CLAUDE_INSTRUCTIONS', claude), \
+                patch.object(profile.os.path, 'ismount', side_effect=lambda p: p == '/run/buzz-observations'), \
+                patch.object(profile.Path, 'is_file', return_value=True):
+            profile.install_sandbox_instructions(env, primary=True)
+        for target in (claude, codex_home / 'AGENTS.md'):
+            text = target.read_text()
+            self.assertIn('buzz-job-git source-pr NUMBER DIR [--expected-sha SHA]', text)
+            self.assertIn('refs/source/merge-base', text)
+            self.assertIn('without modifying the source PR', text)
+
     def test_tooling_is_opt_in_and_only_for_exact_signed_runs(self):
         profile = load('agent_profile', 'profile.py')
         owner = 'c' * 64

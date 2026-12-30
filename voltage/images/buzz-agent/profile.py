@@ -810,7 +810,15 @@ def install_sandbox_instructions(env, *, primary):
             "Tools run in an isolated container without vault, GitHub, or cluster credentials. Keep secrets, private vulnerability details, and raw customer data out of public channels and Git.",
         ]
         if os.path.ismount('/run/buzz-observations') and Path('/etc/buzz-agent/job-repositories.json').is_file():
-            sections.append("Use `buzz-job-git checkout` and `buzz-job-git publish` to work on the assigned repository branch. `buzz-job-git status` lists any approved read-only source IDs for `buzz-job-git source ID DIR`. Skip `buzz-subagent review` in this isolated shell. Order Up runs independent review separately.")
+            sections.append(
+                "Use `buzz-job-git checkout` and `buzz-job-git publish` to work on the assigned repository branch. "
+                "`buzz-job-git status` lists any approved read-only source IDs for `buzz-job-git source ID DIR`. "
+                "To import an existing pull request in the assigned repository as a pinned read-only source before editing, "
+                "run `buzz-job-git source-pr NUMBER DIR [--expected-sha SHA]` into a fresh directory outside the publish checkout, "
+                "carry changes onto the current base from `refs/source/merge-base` to `refs/source/head`, credit the original PR, "
+                "and publish a new draft without modifying the source PR. "
+                "Skip `buzz-subagent review` in this isolated shell. Order Up runs independent review separately."
+            )
         if env.get(LIFIC_CONFIG_VARIABLE):
             sections.append(LIFIC_INSTRUCTIONS)
     else:

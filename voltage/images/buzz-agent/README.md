@@ -574,6 +574,78 @@ path to the helper. For REST calls use `gh api repos/example-org/project`.
 The relay's Nostr helper remains scoped to the relay. The policy cannot widen what the token may do, so
 a token without access to a private repository simply fails the fetch.
 
+##### Pinned read-only PR import by number (`source-pr`)
+
+`buzz-job-git source-pr NUMBER DIR [--expected-sha SHA]` imports an existing
+pull request in the job's assigned target repository as a pinned read-only
+source, with no per-PR `sources` entry, image rebuild, or Terraform change.
+Static `sources` entries and their checks remain unchanged.
+
+- **Scope:** always confined to the job's granted `repository` from the signed
+  scope and root-owned `job-repositories.json`. The tools side sends only the
+  PR number, optional 40-character lowercase `--expected-sha`, and a new target
+  directory outside any Git work tree. Forks (`head.repo.full_name != repository`
+  or deleted forks with `head.repo == null`), extra repositories, arbitrary
+  remotes, and unverified SHAs are refused.
+- **Pinning:** on the first import of `NUMBER` in a job (run before editing),
+  the provider queries GitHub's PR metadata, verifies same-repository ownership,
+  and records `(repository, number, base, base_sha, head, state, draft, merged)`
+  in memory for the lifetime of the job. Passing `--expected-sha` fails closed
+  if the PR head differs. Subsequent calls for the same PR reuse that pin and
+  refuse any movement or metadata change (head advance, base retarget, or state
+  transition) rather than silently switching versions. `buzz-job-git status`
+  reports pinned PRs under `source_prs` once pinned.
+- **Supported PRs:** teammate PRs, non-OrderUp branches, open, draft, closed,
+  and previously merged PRs in the assigned repository. When a head branch was
+  deleted, the provider fetches GitHub's verified `refs/pull/<NUMBER>/head` ref
+  (falling back to the verified head commit object) and fails with
+  `pull request objects unavailable` if neither is accessible. For closed or
+  merged PRs whose base branch was deleted or already contains the PR head, the
+  provider falls back to the PR's verified `base.sha` to compute and cross-check
+  the merge base and diff.
+- **Isolation and bounds:** every `source-pr` call uses a fresh throwaway bare
+  repository (never the signing repository), enforces the same depth ladder,
+  commit/diff/pack/checkout limits, grant expiry checks, and non-blocking
+  transfer bounds as static `source`, and never pushes to, comments on, or
+  closes the source PR.
+
+Example workflow (picking up `frontend-turbo #2903` onto a new branch and
+opening a draft):
+
+```sh
+buzz-job-git source-pr 2903 /home/agent/pr-2903 --expected-sha c32a70ef773d0795417683718ca7bc78c4d95ec4
+buzz-job-git checkout /home/agent/work
+cd /home/agent/work
+git -C /home/agent/pr-2903 diff --binary --full-index --no-renames refs/source/merge-base refs/source/head \
+  | git apply --index --binary
+# finish edits, run tests, credit the original PR in the commit/PR body, then publish a new draft
+buzz-job-git publish -m 'feat: finish checkout changes from #2903' --body-file /home/agent/pr.md
+```
+
+**Controller interface note:** this path works immediately with the existing
+Order Up controller because the job's target repository is already authorized
+by the signed scope and `job-repositories.json`. If the controller later wants
+to pre-pin source PRs at dispatch time before the agent starts (analogous to
+`BUZZ_JOB_EVENT_REVISION` for `pr-revise`), it needs a reserved launch field
+(for example `job_events.source_prs` -> `BUZZ_JOB_EVENT_SOURCE_PRS`) carrying
+`[{"number": <int>, "expected_sha": "<40-hex>"}]` through `buzz-sandbox-reaper`
+and `profile.py` into `job-git.py`.
+
+**Parity verification, rollout, and rollback:**
+1. *Offline parity:* run `test-job-git-source.py`, `test-job-git.py`, and
+   `test-tool-isolation.py` against `job-git.py` (with `JOB_GIT_UNDER_TEST`)
+   and confirm the checkout `#2903` diff matches the full-graph three-dot diff
+   and applies cleanly onto the current base branch while leaving the original
+   PR untouched.
+2. *Rollout:* build and publish the updated `buzz-agent` image digest, roll it
+   out to staging Sandboxes, and verify one read-only `buzz-job-git source-pr`
+   import against a non-default target repository before removing any temporary
+   static `sources` pins in private `job-repositories.json`. No Terraform or
+   controller changes are required.
+3. *Rollback:* revert the `buzz-agent` image digest pin to the previous digest.
+   Existing static `sources` entries continue to work unchanged, and any draft
+   PRs already opened on new branches remain isolated and unaffected.
+
 ##### Workflows
 
 Replacement PR for Terraform #1344 from the tools shell (commands only; the
