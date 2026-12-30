@@ -73,7 +73,9 @@ with tempfile.TemporaryDirectory() as home:
     implicit = [
         'pr list', 'pr view 1', 'pr create --fill', 'issue list', 'repo view', 'run list',
         'workflow list', 'release list', 'label list', 'secret list', 'variable list', 'cache list',
-        'ruleset list', 'api repos/{owner}/{repo}/issues', 'api graphql -F owner={owner} -f query={viewer{login}}',
+        'ruleset list', 'api repos/{owner}/{repo}/issues',
+        'api -X PUT repos/{owner}/{repo}/pulls/1/update-branch -f expected_head_sha=0123456789abcdef0123456789abcdef01234567',
+        'api graphql -F owner={owner} -f query={viewer{login}}',
         'stack checkout 1', 'stack link 1 2', 'stack merge 1 --squash --yes',
     ]
     explicit = [
@@ -85,7 +87,9 @@ with tempfile.TemporaryDirectory() as home:
         'secret list --org example-user', 'secret list -o example-user',
         'search repos --owner example-user', 'search prs --repo example-user/p',
         'api https://uploads.github.com/repos/example-user/p/releases/1/assets',
-        'pr list -L5 --repo example-user/p', 'api repos/example-user/p/pulls', 'api https://api.github.com/repos/example-user/p',
+        'pr list -L5 --repo example-user/p', 'api repos/example-user/p/pulls',
+        'api -X PUT repos/example-user/p/pulls/1/update-branch -f expected_head_sha=0123456789abcdef0123456789abcdef01234567',
+        'api https://api.github.com/repos/example-user/p',
         'stack checkout https://github.com/example-user/p/pull/1',
     ] + [command + ' -R example-user/p' for command in
          ['run list', 'workflow list', 'release list', 'label list', 'variable list', 'cache list', 'ruleset list']]
