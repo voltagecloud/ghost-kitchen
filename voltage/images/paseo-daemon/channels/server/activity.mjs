@@ -51,6 +51,8 @@ function rosterFacts(rows, { viewer, complete }) {
   const newest = (list) => list.reduce((best, row) => !best || (row.at ?? 0) > (best.at ?? 0)
     || (row.at === best.at && (row.summaryId ?? "") > (best.summaryId ?? "")) ? row : best, null);
   const allStopped = rows.every((row) => row.source === "summary" && row.state === "stopped");
+  // Only a row the viewer may read is a summary: private and unverified rows add no time.
+  const lastSummaryAt = rows.reduce((at, row) => row.source === "summary" ? Math.max(at ?? 0, row.at) : at, null);
   const preview = rows.slice(0, ROSTER_PREVIEW);
   const viewerBlocked = (row) => mine(row) && row.state === "blocked";
   // Visible work can expire or pause, so only visible waiting covers clipped waiting.
@@ -59,6 +61,7 @@ function rosterFacts(rows, { viewer, complete }) {
   return {
     complete,
     viewerOwnsAgent: rows.some(mine),
+    lastSummaryAt,
     allStopped,
     latest: allStopped ? newest(rows) : null,
     viewerBlocked: preview.some(viewerBlocked) ? null : newest(rows.filter(viewerBlocked)),

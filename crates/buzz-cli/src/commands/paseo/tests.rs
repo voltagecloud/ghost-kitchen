@@ -216,3 +216,130 @@ fn dispatch_ack_must_match_the_signed_event_and_action() {
         })
     );
 }
+
+#[tokio::test]
+async fn linked_read_accepts_only_the_exact_delegated_channel_decision() {
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use uuid::Uuid;
+
+    let keys = Keys::generate();
+    let owner = Keys::generate().public_key();
+    let channel = Uuid::new_v4();
+    let request = Uuid::new_v4();
+    let expected = json!({"owner": owner, "gateway": keys.public_key(), "channel": channel,
+        "request": request, "allowed": true});
+    for (field, value) in [
+        ("allowed", json!(true)),
+        ("allowed", json!(false)),
+        ("owner", json!(keys.public_key())),
+        ("gateway", json!(owner)),
+        ("channel", json!(Uuid::new_v4())),
+        ("request", json!(Uuid::new_v4())),
+        ("extra", json!(true)),
+        (
+            "array",
+            json!([owner, keys.public_key(), channel, request, true]),
+        ),
+    ] {
+        let mut reply = expected.clone();
+        if field == "array" {
+            reply = value;
+        } else {
+            reply[field] = value;
+        }
+        let allowed = reply == expected;
+        let app = Router::new().route(
+            "/channels/delegated-access",
+            post(
+                move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(headers["authorization"]
+                        .to_str()
+                        .unwrap()
+                        .starts_with("Nostr "));
+                    assert_eq!(
+                        body,
+                        json!({"owner": owner, "channel": channel, "request": request})
+                    );
+                    Json(reply)
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = BuzzClient::new(url, keys.clone(), None, None).unwrap();
+        let result = dispatch(
+            PaseoCmd::LinkedRead(linked_read::LinkedReadArgs {
+                owner,
+                channel,
+                request,
+            }),
+            &client,
+        )
+        .await;
+        server.abort();
+        if allowed {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(CliError::Auth(_))),
+                "{field}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_read_refuses_a_reply_that_repeats_a_field() {
+    use axum::{routing::post, Router};
+    use uuid::Uuid;
+
+    let keys = Keys::generate();
+    let owner = Keys::generate().public_key();
+    let channel = Uuid::new_v4();
+    let request = Uuid::new_v4();
+    let exact = serde_json::to_string(&json!({"owner": owner, "gateway": keys.public_key(),
+        "channel": channel, "request": request, "allowed": true}))
+    .unwrap();
+    // Each duplicate comes first and the granting value last, which a map-based
+    // parse would keep.
+    let mut replies = vec![(None, exact.clone())];
+    for field in ["allowed", "owner", "gateway", "channel", "request"] {
+        let first = if field == "allowed" {
+            json!(false)
+        } else {
+            json!(null)
+        };
+        replies.push((
+            Some(field),
+            format!("{{\"{field}\":{first},{}", &exact[1..]),
+        ));
+    }
+    for (repeated, reply) in replies {
+        let app = Router::new().route(
+            "/channels/delegated-access",
+            post(move || async move { reply }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = BuzzClient::new(url, keys.clone(), None, None).unwrap();
+        let result = dispatch(
+            PaseoCmd::LinkedRead(linked_read::LinkedReadArgs {
+                owner,
+                channel,
+                request,
+            }),
+            &client,
+        )
+        .await;
+        server.abort();
+        match repeated {
+            None => result.unwrap(),
+            Some(field) => assert!(
+                matches!(result, Err(CliError::Auth(_))),
+                "{field}: {result:?}"
+            ),
+        }
+    }
+}

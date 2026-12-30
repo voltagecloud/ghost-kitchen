@@ -3560,6 +3560,10 @@ mod moderation_refusal_tests {
 mod artifact_postgres_tests;
 
 #[cfg(test)]
+#[path = "delegated_channel_access_postgres_tests.rs"]
+mod delegated_channel_access_postgres_tests;
+
+#[cfg(test)]
 #[path = "typing_postgres_tests.rs"]
 mod typing_postgres_tests;
 
@@ -6096,7 +6100,7 @@ pub(crate) mod postgres_tests {
     /// the payload-binding check in NIP-FI Enforce mode. For GET or empty
     /// bodies pass `b""` — the SHA-256 of an empty body is included regardless,
     /// keeping the event unconditionally valid through `verify_bridge_auth_with_options`.
-    fn make_nip98_headers(
+    pub(super) fn make_nip98_headers(
         keys: &Keys,
         url: &str,
         method: &str,
@@ -6159,7 +6163,7 @@ pub(crate) mod postgres_tests {
 
     /// Drive a single oneshot request through the full relay router and return
     /// `(status, response_headers, body_bytes)` for exact-byte assertions.
-    async fn oneshot_request_full(
+    pub(super) async fn oneshot_request_full(
         state: Arc<crate::state::AppState>,
         method: &str,
         uri: &str,

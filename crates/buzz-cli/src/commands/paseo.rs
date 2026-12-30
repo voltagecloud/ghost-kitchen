@@ -24,6 +24,8 @@ pub(crate) enum PaseoCmd {
         #[arg(long)]
         request: String,
     },
+    /// Check this gateway's delegated posting access for a single linked read.
+    LinkedRead(linked_read::LinkedReadArgs),
     /// Read mentions in the owner's workspace channels.
     Inbox(inbox::InboxArgs),
     /// Stream a line for each new reply in chosen threads until interrupted.
@@ -451,6 +453,7 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             Ok(())
         }
         PaseoCmd::ChannelMembers { command } => channel_members::dispatch(command, client).await,
+        PaseoCmd::LinkedRead(args) => linked_read::dispatch(args, client).await,
         PaseoCmd::Delegation { owner } => delegated::status(client, owner).await,
         PaseoCmd::Pairing {
             manager,
@@ -1058,6 +1061,7 @@ mod device_login;
 mod gemini_login;
 mod inbox;
 mod intake;
+mod linked_read;
 mod profile;
 mod recorded_usage;
 mod registered_settings;

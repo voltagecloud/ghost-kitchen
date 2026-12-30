@@ -1110,6 +1110,9 @@ node "$(dirname "$0")/test-threads.mjs"
 node --test "$(dirname "$0")/test-thread-watch.mjs"
 node "$(dirname "$0")/test-speakers.mjs"
 node "$(dirname "$0")/test-downloads.mjs"
+node "$(dirname "$0")/test-linked-runs.mjs"
+node "$(dirname "$0")/test-linked-decisions.mjs"
+node "$(dirname "$0")/test-linked-contract.mjs"
 node "$(dirname "$0")/test-status.mjs"
 
 # The plugin gates an older CLI; a supported CLI must expose both commands.
