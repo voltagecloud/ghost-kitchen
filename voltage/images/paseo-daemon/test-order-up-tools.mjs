@@ -38,6 +38,7 @@ let updateBranchMock = (body) => ({
   body: JSON.stringify({
     ok: true,
     action: "update_branch",
+    status: "updated",
     run_id: body.run_id,
     confirmed: true,
     changed: true,
@@ -505,6 +506,7 @@ try {
       body: JSON.stringify({
         ok: true,
         action: "update_branch",
+        status: "up_to_date",
         run_id: body.run_id,
         confirmed: true,
         changed: false,
@@ -533,31 +535,78 @@ try {
     });
     const hostileUpdateResponses = [
       { status: 200, body: JSON.stringify({
-        ok: true, action: "update_branch", run_id: runId, confirmed: false, changed: false,
+        ok: true, action: "update_branch", status: "pending", run_id: runId, confirmed: false, changed: false,
         head, previous_head: head, new_head: null, is_draft: true,
         requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: false,
       }), pattern: /pending confirmation/ },
       { status: 202, body: JSON.stringify({
-        ok: true, action: "update_branch", run_id: runId, confirmed: true, changed: true,
+        ok: true, action: "update_branch", status: "updated", run_id: runId, confirmed: true, changed: true,
         head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
         requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
       }), pattern: /unconfirmed HTTP 202/ },
       { status: 409, body: JSON.stringify({ error: "SENSITIVE_UPSTREAM_BODY", token: apiToken }), pattern: /HTTP 409/ },
       { status: 200, body: "not-json", pattern: /Invalid Order Up update_branch response/ },
       { status: 200, body: JSON.stringify({
-        ok: true, action: "update_branch", run_id: agentId, confirmed: true, changed: true,
+        ok: true, action: "update_branch", status: "updated", run_id: agentId, confirmed: true, changed: true,
         head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
         requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
       }), pattern: /Invalid Order Up update_branch response/ },
       { status: 200, body: JSON.stringify({
-        ok: true, action: "update_branch", run_id: runId, confirmed: true, changed: false,
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId, confirmed: true, changed: false,
         head, previous_head: head, new_head: head, is_draft: false,
         requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
       }), pattern: /Invalid Order Up update_branch response/ },
       { status: 200, body: JSON.stringify({
-        ok: true, action: "update_branch", run_id: runId, confirmed: true, changed: true,
+        ok: true, action: "update_branch", status: "updated", run_id: runId, confirmed: true, changed: true,
         head, previous_head: head, new_head: head, is_draft: false,
         requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: null, run_id: runId, confirmed: true, changed: false,
+        head, new_head: head, is_draft: false,
+        requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "queued", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+        error: "SENSITIVE_UPSTREAM_BODY", token: apiToken,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId, confirmed: true, changed: false,
+        head, new_head: head, is_draft: false,
+        requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
+        errors: ["SENSITIVE_UPSTREAM_BODY", apiToken],
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", operation: "merge_pr", run_id: runId,
+        confirmed: true, changed: true, head: updatedHead, previous_head: head, new_head: updatedHead,
+        is_draft: false, requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", state: "pending", run_id: runId,
+        confirmed: true, changed: true, head: updatedHead, previous_head: head, new_head: updatedHead,
+        is_draft: false, requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId,
+        confirmed: true, changed: false, head, new_head: head,
+        is_draft: false, draft: true, requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
       }), pattern: /Invalid Order Up update_branch response/ },
     ];
     for (const hostile of hostileUpdateResponses) {

@@ -110,11 +110,16 @@ export function updateBranchResult(raw, expectedRunId, expectedHead, statusCode 
       typeof confirmed !== "boolean" || typeof changed !== "boolean" ||
       typeof requires_fresh_ci !== "boolean" ||
       typeof requires_fresh_review !== "boolean" ||
-      typeof approvals_invalidated !== "boolean") {
+      typeof approvals_invalidated !== "boolean" ||
+      (has("error") && parsed.error !== null) ||
+      (has("errors") && parsed.errors !== null) ||
+      (has("operation") && parsed.operation !== "update_branch") ||
+      (has("draft") && parsed.draft !== is_draft)) {
     invalid();
   }
   const checkStatus = (expected) => {
-    if (has("status") && parsed.status !== expected) invalid();
+    if (!has("status") || parsed.status !== expected) invalid();
+    if (has("state") && parsed.state !== expected) invalid();
   };
   if (!confirmed && !changed) {
     checkStatus("pending");

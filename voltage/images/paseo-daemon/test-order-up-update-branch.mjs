@@ -17,7 +17,7 @@ const apiToken = "order-up-secret-token-test";
 const originContext = "eyJ2IjoxLCJvd25lciI6InRlZTh6Iiwic2VydmVyX2lkIjoic3J2X3Rlc3QiLCJhZ2VudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9";
 const originProof = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-const validUpdated = (overrides = {}) => ({
+const expectedUpdated = (overrides = {}) => ({
   ok: true,
   action: "update_branch",
   run_id: runId,
@@ -33,7 +33,13 @@ const validUpdated = (overrides = {}) => ({
   ...overrides,
 });
 
-const validUpToDate = (overrides = {}) => ({
+const validUpdated = (overrides = {}) => ({
+  ...expectedUpdated(),
+  status: "updated",
+  ...overrides,
+});
+
+const expectedUpToDate = (overrides = {}) => ({
   ok: true,
   action: "update_branch",
   run_id: runId,
@@ -48,9 +54,16 @@ const validUpToDate = (overrides = {}) => ({
   ...overrides,
 });
 
+const validUpToDate = (overrides = {}) => ({
+  ...expectedUpToDate(),
+  status: "up_to_date",
+  ...overrides,
+});
+
 const validPending = (overrides = {}) => ({
   ok: true,
   action: "update_branch",
+  status: "pending",
   run_id: runId,
   confirmed: false,
   changed: false,
@@ -63,6 +76,12 @@ const validPending = (overrides = {}) => ({
   approvals_invalidated: false,
   ...overrides,
 });
+
+const omitKey = (obj, key) => {
+  const copy = { ...obj };
+  delete copy[key];
+  return copy;
+};
 
 // Preload hook that stubs only the container-only @getpaseo/server MCP SDK
 // imports so the real production tools.mjs runs offline with a JSON-RPC stdio
@@ -207,20 +226,36 @@ async function withToolsProcess(extraEnv, fn) {
 test("updateBranchResult validates updated and up_to_date responses and strips extra fields", () => {
   for (const is_draft of [true, false]) {
     const updated = JSON.parse(updateBranchResult(
-      JSON.stringify({ ...validUpdated({ is_draft }), status: "updated", extra_secret: "strip-me" }),
+      JSON.stringify({
+        ...validUpdated({ is_draft }),
+        operation: "update_branch",
+        state: "updated",
+        draft: is_draft,
+        error: null,
+        errors: null,
+        extra_secret: "strip-me",
+      }),
       runId,
       head,
       200,
     ));
-    assert.deepEqual(updated, validUpdated({ is_draft }));
+    assert.deepEqual(updated, expectedUpdated({ is_draft }));
 
     const upToDate = JSON.parse(updateBranchResult(
-      JSON.stringify({ ...validUpToDate({ is_draft }), status: "up_to_date", extra_secret: "strip-me" }),
+      JSON.stringify({
+        ...validUpToDate({ is_draft }),
+        operation: "update_branch",
+        state: "up_to_date",
+        draft: is_draft,
+        error: null,
+        errors: null,
+        extra_secret: "strip-me",
+      }),
       runId,
       head,
       200,
     ));
-    assert.deepEqual(upToDate, validUpToDate({ is_draft }));
+    assert.deepEqual(upToDate, expectedUpToDate({ is_draft }));
   }
 });
 
@@ -279,7 +314,31 @@ test("updateBranchResult rejects malformed, mismatched, and contradictory bodies
     JSON.stringify(validUpdated({ requires_fresh_ci: false })),
     JSON.stringify(validUpdated({ requires_fresh_review: false })),
     JSON.stringify(validUpdated({ approvals_invalidated: false })),
+    JSON.stringify(omitKey(validUpdated(), "status")),
+    JSON.stringify(validUpdated({ status: null })),
+    JSON.stringify(validUpdated({ status: "" })),
+    JSON.stringify(validUpdated({ status: "unknown" })),
+    JSON.stringify(validUpdated({ status: "UPDATED" })),
     JSON.stringify(validUpdated({ status: "up_to_date" })),
+    JSON.stringify(validUpdated({ status: "pending" })),
+    JSON.stringify(validUpdated({ error: "LEAK_ERROR_UNIT" })),
+    JSON.stringify(validUpdated({ error: "" })),
+    JSON.stringify(validUpdated({ error: false })),
+    JSON.stringify(validUpdated({ error: 0 })),
+    JSON.stringify(validUpdated({ error: { message: "LEAK_ERROR_OBJ" } })),
+    JSON.stringify(validUpdated({ errors: ["LEAK_ERRORS_UNIT"] })),
+    JSON.stringify(validUpdated({ errors: [] })),
+    JSON.stringify(validUpdated({ errors: "LEAK_ERRORS_STR" })),
+    JSON.stringify(validUpdated({ operation: "publish_pr" })),
+    JSON.stringify(validUpdated({ operation: null })),
+    JSON.stringify(validUpdated({ state: "up_to_date" })),
+    JSON.stringify(validUpdated({ state: "pending" })),
+    JSON.stringify(validUpdated({ state: "failed" })),
+    JSON.stringify(validUpdated({ state: null })),
+    JSON.stringify(validUpdated({ is_draft: true, draft: false })),
+    JSON.stringify(validUpdated({ is_draft: false, draft: true })),
+    JSON.stringify(validUpdated({ draft: null })),
+    JSON.stringify(validUpdated({ draft: "true" })),
     // up_to_date contradictions
     JSON.stringify(validUpToDate({ previous_head: head })),
     JSON.stringify(validUpToDate({ previous_head: null })),
@@ -289,7 +348,19 @@ test("updateBranchResult rejects malformed, mismatched, and contradictory bodies
     JSON.stringify(validUpToDate({ requires_fresh_ci: true })),
     JSON.stringify(validUpToDate({ requires_fresh_review: true })),
     JSON.stringify(validUpToDate({ approvals_invalidated: true })),
+    JSON.stringify(omitKey(validUpToDate(), "status")),
+    JSON.stringify(validUpToDate({ status: null })),
+    JSON.stringify(validUpToDate({ status: "unknown" })),
     JSON.stringify(validUpToDate({ status: "updated" })),
+    JSON.stringify(validUpToDate({ status: "pending" })),
+    JSON.stringify(validUpToDate({ error: "LEAK_ERROR_UP_TO_DATE" })),
+    JSON.stringify(validUpToDate({ errors: ["LEAK_ERRORS_UP_TO_DATE"] })),
+    JSON.stringify(validUpToDate({ errors: [] })),
+    JSON.stringify(validUpToDate({ operation: "merge_pr" })),
+    JSON.stringify(validUpToDate({ state: "updated" })),
+    JSON.stringify(validUpToDate({ state: null })),
+    JSON.stringify(validUpToDate({ is_draft: false, draft: true })),
+    JSON.stringify(validUpToDate({ is_draft: true, draft: false })),
     // pending contradictions (must fail as invalid, not pending)
     JSON.stringify(validPending({ new_head: head })),
     JSON.stringify((() => { const v = validPending(); delete v.new_head; return v; })()),
@@ -299,12 +370,25 @@ test("updateBranchResult rejects malformed, mismatched, and contradictory bodies
     JSON.stringify(validPending({ requires_fresh_ci: false })),
     JSON.stringify(validPending({ requires_fresh_review: false })),
     JSON.stringify(validPending({ approvals_invalidated: true })),
+    JSON.stringify(omitKey(validPending(), "status")),
+    JSON.stringify(validPending({ status: null })),
+    JSON.stringify(validPending({ status: "queued" })),
     JSON.stringify(validPending({ status: "updated" })),
+    JSON.stringify(validPending({ status: "up_to_date" })),
+    JSON.stringify(validPending({ error: "LEAK_ERROR_PENDING" })),
+    JSON.stringify(validPending({ errors: ["LEAK_ERRORS_PENDING"] })),
+    JSON.stringify(validPending({ operation: "resume_pr" })),
+    JSON.stringify(validPending({ state: "updated" })),
+    JSON.stringify(validPending({ is_draft: true, draft: false })),
   ];
   for (const body of badBodies) {
     assert.throws(
       () => updateBranchResult(body, runId, head, 200),
-      /Invalid Order Up update_branch response/,
+      (err) => {
+        assert.match(err.message, /Invalid Order Up update_branch response/);
+        assert.ok(!err.message.includes("LEAK_"));
+        return true;
+      },
       `expected rejection for ${body}`,
     );
   }
@@ -376,7 +460,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         };
         const updatedRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(updatedRes.isError, undefined);
-        assert.deepEqual(JSON.parse(updatedRes.content[0].text), validUpdated({ is_draft: true }));
+        assert.deepEqual(JSON.parse(updatedRes.content[0].text), expectedUpdated({ is_draft: true }));
         assert.equal(requests.length, 1);
         assert.equal(requests[0].headers["x-order-up-origin-context"], originContext);
         assert.equal(requests[0].headers["x-order-up-origin-proof"], originProof);
@@ -387,7 +471,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         nextUpdateReply = { status: 200, body: JSON.stringify(validUpToDate({ is_draft: false })) };
         const upToDateRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(upToDateRes.isError, undefined);
-        assert.deepEqual(JSON.parse(upToDateRes.content[0].text), validUpToDate({ is_draft: false }));
+        assert.deepEqual(JSON.parse(upToDateRes.content[0].text), expectedUpToDate({ is_draft: false }));
         assert.equal(requests.length, 2);
 
         // 3. HTTP 200 pending fails closed with no retry
@@ -417,20 +501,39 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
           assert.equal(requests.length, before + 1);
         }
 
-        // 6. Malformed and contradictory HTTP 200 responses fail closed with no retry
+        // 6. Malformed and contradictory HTTP 200 responses fail closed with no retry and no raw body leakage
         for (const badBody of [
-          "<html>bad gateway</html>",
+          "<html>bad gateway RAW_BODY_LEAK_HTML</html>",
           JSON.stringify(validUpdated({ run_id: otherRunId })),
           JSON.stringify(validUpdated({ head, new_head: head })),
           JSON.stringify(validUpToDate({ previous_head: head })),
           JSON.stringify(validPending({ approvals_invalidated: true })),
+          JSON.stringify({ ...omitKey(validUpdated(), "status"), secret: "RAW_BODY_LEAK_MISSING_STATUS" }),
+          JSON.stringify({ ...omitKey(validUpToDate(), "status"), secret: "RAW_BODY_LEAK_MISSING_STATUS_UPTODATE" }),
+          JSON.stringify({ ...omitKey(validPending(), "status"), secret: "RAW_BODY_LEAK_MISSING_STATUS_PENDING" }),
+          JSON.stringify(validUpdated({ status: null, secret: "RAW_BODY_LEAK_NULL_STATUS" })),
+          JSON.stringify(validUpdated({ status: "unknown", secret: "RAW_BODY_LEAK_UNKNOWN_STATUS" })),
+          JSON.stringify(validUpdated({ status: "up_to_date", secret: "RAW_BODY_LEAK_MISMATCH_STATUS" })),
+          JSON.stringify(validUpToDate({ status: "updated", secret: "RAW_BODY_LEAK_MISMATCH_UPTODATE" })),
+          JSON.stringify(validPending({ status: "updated", secret: "RAW_BODY_LEAK_MISMATCH_PENDING" })),
+          JSON.stringify(validUpdated({ error: "RAW_BODY_LEAK_ERROR_FIELD", token: apiToken })),
+          JSON.stringify(validUpToDate({ errors: ["RAW_BODY_LEAK_ERRORS_FIELD", apiToken] })),
+          JSON.stringify(validUpdated({ errors: [], secret: "RAW_BODY_LEAK_EMPTY_ERRORS" })),
+          JSON.stringify(validPending({ error: "RAW_BODY_LEAK_PENDING_ERROR" })),
+          JSON.stringify(validUpdated({ operation: "publish_pr", secret: "RAW_BODY_LEAK_OP_ALIAS" })),
+          JSON.stringify(validUpdated({ state: "pending", secret: "RAW_BODY_LEAK_STATE_ALIAS" })),
+          JSON.stringify(validUpToDate({ state: "updated", secret: "RAW_BODY_LEAK_STATE_UPTODATE" })),
+          JSON.stringify(validUpdated({ is_draft: true, draft: false, secret: "RAW_BODY_LEAK_DRAFT_ALIAS" })),
+          JSON.stringify(validUpToDate({ is_draft: false, draft: true, secret: "RAW_BODY_LEAK_DRAFT_UPTODATE" })),
         ]) {
           const before = requests.length;
           nextUpdateReply = { status: 200, body: badBody };
           const badRes = await callTool("order_up_write", "update_branch", [runId, head]);
-          assert.equal(badRes.isError, true);
+          assert.equal(badRes.isError, true, `expected error for ${badBody}`);
           assert.match(badRes.content[0].text, /Invalid Order Up update_branch response/);
           assert.ok(!badRes.content[0].text.includes("bad gateway"));
+          assert.ok(!badRes.content[0].text.includes("RAW_BODY_LEAK"));
+          assert.ok(!badRes.content[0].text.includes(apiToken));
           assert.equal(requests.length, before + 1);
         }
 
