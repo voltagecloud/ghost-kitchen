@@ -268,7 +268,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
       sideTree = create(React.createElement(Sidebar, { openScreen: () => {}, currentScreen: null, theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" } }));
       tree = create(React.createElement(Screen, { theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" }, navigation: { openAgent: () => {} }, params: {} }));
     });
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 PR to check");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 ready");
 
     const fullText = textContent(tree.toJSON());
     assert.match(fullText, /Forger/);
@@ -297,13 +297,13 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
     assert.match(textContent(tree.toJSON()), /Done 1/);
     assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you");
 
-    // Switch to Done pill and click Reopen -> sidebar immediately reflects `1 check` again!
+    // Switch to Done pill and click Reopen -> sidebar immediately reflects `1 ready` again!
     const doneTab = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel?.startsWith("Done,"));
     await act(async () => { doneTab.props.onPress(); });
     const reopenBtn = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Move Board deck memo back to Ready to check");
     assert.ok(reopenBtn);
     await act(async () => { await reopenBtn.props.onPress(); });
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 PR to check");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 ready");
 
     // Switch to Catch up + By persona cleanly.
     const catchupTab = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel?.startsWith("Catch up,"));
@@ -320,7 +320,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
     const afterFail = textContent(tree.toJSON());
     assert.match(afterFail, /Disk read-only/);
     assert.match(afterFail, /Check 1/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 PR to check");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 ready");
   } finally {
     if (sideTree) await act(async () => { sideTree.unmount(); });
     if (tree) await act(async () => { tree.unmount(); });
@@ -866,7 +866,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
     assert.match(textContent(tree2.toJSON()), /All caught up/);
     const engBtn2 = tree2.root.findAllByType("Pressable").find((p) => /Engineering/.test(textContent(p)));
     await act(async () => { engBtn2.props.onPress(); });
-    assert.match(textContent(tree2.toJSON()), /0 engineering items reported at the pass/);
+    assert.match(textContent(tree2.toJSON()), /0 engineering items need attention/);
   } finally {
     if (tree2) await act(async () => { tree2.unmount(); });
     stop2();
@@ -1538,10 +1538,10 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     const rendered = textContent(tree.toJSON());
     // Card A (viewer's decision) folds into Needs you with its verified question; Card B (otherViewer's decision)
     // stays in In progress and NEVER leaks SECRET_OTHER_VIEWER_QUESTION!
-    assert.match(rendered, /1 needs you · 1 active · 0 done today/);
+    assert.match(rendered, /1 needs you · 1 working · 0 done today/);
     assert.match(rendered, /Approve staging DB migration\?/);
     assert.doesNotMatch(rendered, /SECRET_OTHER_VIEWER_QUESTION/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 working");
 
     // Clicking "Open run ↗" on Card A re-authorizes via linkedRuns before calling openExternalUrl!
     const openRunBtn = tree.root

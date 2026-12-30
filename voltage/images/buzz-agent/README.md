@@ -4,7 +4,7 @@ Run the Ghost Kitchen harness and developer tools inside a Kubernetes [Agent San
 Each developer supplies their own accounts at runtime.
 
 The image contains Codex and Claude ACP adapters, Rust, Node, Go, Python, Git, GitHub CLI, `via`, `kubectl`, and SQL clients.
-It also contains the Antigravity CLI (`agy` 1.5.29), whose `agy acp` server runs Gemini workers. `install-agy.sh` pins Google's release by SHA-512 for each architecture, and the paseo-daemon image installs the same release. The binary is root-owned, so its background updater cannot replace it.
+It also contains the Antigravity CLI (`agy` 1.6.5), whose `agy acp` server runs Gemini workers. `install-agy.sh` pins Google's release by SHA-512 for each architecture, and the paseo-daemon image installs the same release. The binary is root-owned, so its background updater cannot replace it.
 For the `rust-crap-score` engineering skill, it also has `cargo-llvm-cov` 0.8.5 (checksum-pinned release), `knots` 1.16.0 (built from crates.io with its published lockfile), and the toolchain's `llvm-tools-preview` component. The skill rejects other versions.
 For browser tests and the `walkthrough-video` skill, it also contains Chromium's system libraries, ffmpeg, and Piper with two voices in `/opt/walkthrough-video` (`WALKTHROUGH_CACHE`).
 Each Playwright version needs its own browser build, so the image has no browser. Install the one that matches the repository's Playwright at runtime, for example `npx playwright install chromium` in the project's `packages/e2e`.
@@ -446,13 +446,27 @@ head before publishing the repair. Older controllers and maintenance tasks omit
 this extra check. The controller still applies its own task policy after fetching
 the candidate.
 
+Native provider shells such as Gemini’s forward `buzz-job-git` through
+`buzz-tools-shell` to the tools UID. The bridge preserves the arguments and
+requires a matching working directory. Use the tools shell for edits, tests
+and staging too. Keep files under `/home/agent` because `/tmp` is private to
+each container. The provider keeps the signing key and the Git service.
+
 Run these commands from the tools shell. For an existing pull request, pass
 `--pr NUMBER` to both commands. By default, the PR must be an open,
 same-repository Order Up draft by the enrolled user against the configured base.
-When the controller sets `BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION=1`, `job-git.py`
-enables `allow_open_revision` so updates can target an existing open non-draft
-PR that strictly matches `state == "open"`, `head.ref == self.branch`,
-`base.ref == self.base`, the assigned repository, and the enrolled bot user ID.
+An open non-draft PR requires open-revision authorization and the exact assigned
+branch. By default this is the branch derived from the run ID.
+
+To continue a PR created by another run, use an explicit Order Up `pr-revise`
+job. The authenticated direct launch must set `job_events.allow_open_revision`
+to true and supply `job_events.revision` with the verified `number`, `branch`
+and `head`. The manager reserves `BUZZ_JOB_EVENT_REVISION` for this assignment.
+The worker checks the assigned repository, configured base, author, open state
+and branch, then requires the pinned head before checkout and publication.
+A moved head requires a fresh revision. A pinned job cannot create another PR.
+Deploy the manager and worker before the controller sends revision assignments.
+
 New pull requests always remain drafts (`draft=True`).
 
 ```sh

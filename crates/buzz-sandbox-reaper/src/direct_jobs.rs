@@ -178,14 +178,29 @@ pub struct DirectJobEvents {
     pub ingest_url: Option<String>,
     #[serde(default)]
     pub ingest_token: Option<String>,
-    #[serde(default = "default_allow_open_revision")]
-    pub allow_open_revision: bool,
+    #[serde(default, deserialize_with = "explicit_revision_flag")]
+    pub allow_open_revision: Option<bool>,
+    #[serde(default)]
+    pub revision: Option<DirectPrRevision>,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
 }
 
-fn default_allow_open_revision() -> bool {
-    true
+/// A controller-verified existing PR. Only direct isolated jobs may carry this pin.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectPrRevision {
+    number: u64,
+    branch: String,
+    head: String,
+}
+
+// Preserve the legacy omitted flag for same-run jobs, but reject null and
+// require explicit authorization to select another run's PR.
+fn explicit_revision_flag<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
 }
 
 fn default_isolated() -> bool {
@@ -612,6 +627,28 @@ async fn handle_start(
         None => None,
     };
 
+    let revision = if let Some(pin) = &req.job_events.revision {
+        if !req.job_events.isolated
+            || req.job_events.allow_open_revision != Some(true)
+            || repository.is_none()
+            || !(1..10_000_000_000).contains(&pin.number)
+            || !pin.branch.starts_with("order-up/")
+            || pin.branch.len() > 160
+            || pin.head.len() != 40
+            || !pin.head.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ApiError::bad_request(
+                "invalid_revision",
+                "invalid PR revision scope",
+            ));
+        }
+        Some(serde_json::to_string(pin).map_err(|_| {
+            ApiError::bad_request("invalid_revision", "could not encode PR revision")
+        })?)
+    } else {
+        None
+    };
+
     let ingest = match (&req.job_events.ingest_url, &req.job_events.ingest_token) {
         (Some(url), Some(token)) => {
             let url = validate_ingest_url(url)?;
@@ -716,7 +753,10 @@ async fn handle_start(
     if req.job_events.isolated {
         target_env.insert("BUZZ_JOB_EVENT_ISOLATED".into(), "1".into());
     }
-    if req.job_events.allow_open_revision {
+    if let Some(pin) = revision {
+        target_env.insert("BUZZ_JOB_EVENT_REVISION".into(), pin);
+    }
+    if req.job_events.allow_open_revision.unwrap_or(true) {
         target_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
     }
     if let Some(repo) = repository {
@@ -1602,17 +1642,33 @@ mod tests {
                 "repository": "tee8z/order-up",
                 "ingest_url": ingest_url,
                 "ingest_token": ingest_token,
-                "allow_open_revision": true
+                "allow_open_revision": true,
+                "revision": {"number": 42, "branch": "order-up/previous", "head": "a".repeat(40)}
             },
             "env": {
                 "BUZZ_JOB_EVENT_INGEST_URL": "https://attacker.invalid/steal",
                 "BUZZ_JOB_EVENT_INGEST_TOKEN": "attacker-token",
                 "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE": "/etc/passwd",
                 "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION": "0",
+                "BUZZ_JOB_EVENT_REVISION": "untrusted",
                 "ORDER_UP_EXTRA": "hello"
             }
         });
 
+        for field in ["allow_open_revision", "isolated"] {
+            let mut denied = start_body.clone();
+            denied["job_events"][field] = json!(false);
+            let (status, _) = f.post("/v1/jobs/start", Some(&f.token), denied).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let mut omitted = start_body.clone();
+        omitted["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow_open_revision");
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), omitted).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let expected_pin = start_body["job_events"]["revision"].clone();
         let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), start_body).await;
         assert_eq!(status, StatusCode::OK, "reply={reply}");
         assert_eq!(reply["ok"], true);
@@ -1718,6 +1774,11 @@ mod tests {
             assert_eq!(
                 decode_secret_val(&data["BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION"]),
                 "1"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&decode_secret_val(&data["BUZZ_JOB_EVENT_REVISION"]))
+                    .unwrap(),
+                expected_pin
             );
             assert_eq!(decode_secret_val(&data["ORDER_UP_EXTRA"]), "hello");
             assert!(data.get("BUZZ_JOB_EVENT_INGEST_TOKEN").is_none());

@@ -567,6 +567,10 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
                     branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
                     allow_open_revision=(allow_open == '1' or bool(target.get('allow_open_revision'))))
+    if 'BUZZ_JOB_EVENT_REVISION' in events:
+        require(allow_open == '1' and events.get('BUZZ_JOB_EVENT_REPOSITORY') == target['repository'],
+                'Invalid job Git revision scope')
+        settings['revision'] = json.loads(events['BUZZ_JOB_EVENT_REVISION'])
     if profile['github'].get('tokens'):
         settings['tokens'] = profile['github']['tokens']
     # Only launch settings can add pre-signing restrictions, never a tools request.

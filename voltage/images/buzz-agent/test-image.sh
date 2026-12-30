@@ -13,6 +13,7 @@ python3 -I "$HERE/test-claude-signin.py"
 python3 -I "$HERE/test-tool-isolation.py"
 python3 -I "$HERE/test-fast-compile.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git.py"
+docker run --rm -i --network none --user 0:0 --tmpfs /run --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-bridge.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-source.py"
 # The image deliberately lacks the installer. Mount the two checked-in files read-only at a test
 # location, run by path as the nonroot user, and require the packaged buzz-job-git.
@@ -157,7 +158,7 @@ docker run --rm --network none --tmpfs /home/agent:uid=10001,gid=10001,mode=0700
   --entrypoint /bin/bash "$IMAGE" -ceu '
     test "$(stat -c %U:%a /usr/local/bin/agy)" = root:755
     ! test -w /usr/local/bin/agy
-    python3 -B /tmp/test-agy-acp.py 1.5.29
+    python3 -B /tmp/test-agy-acp.py 1.6.5
   '
 # rust-crap-score accepts exactly these versions. Collect real coverage and
 # complexity for a one-function crate, offline, as the skill does.

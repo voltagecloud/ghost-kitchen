@@ -25,10 +25,11 @@ base_prompt=/etc/buzz-agent/remote-base.md
 [[ $(profile_env "$IMAGE" --no-base-prompt) == "unset unset" ]]
 
 bound=(-e BUZZ_SANDBOX_POD_UID=fixture -e BUZZ_SANDBOX_INITIAL_POD_UID=fixture)
-for adapter in codex-acp claude-agent-acp; do
+for adapter in codex-acp claude-agent-acp agy /usr/local/bin/agy; do
     case "$adapter" in
         codex-acp) mode=agent-full-access; override=default ;;
         claude-agent-acp) mode=bypassPermissions; override=accept-edits ;;
+        agy|*/agy) mode=auto; override=accept-edits ;;
     esac
     command_env=(-e "BUZZ_ACP_AGENT_COMMAND=$adapter")
     [[ $(profile_env "${command_env[@]}" "$IMAGE") == "$base_prompt unset" ]]
