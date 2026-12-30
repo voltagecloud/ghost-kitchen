@@ -26,8 +26,14 @@ use buzz_backend_kubernetes::lifecycle::{
 };
 use buzz_backend_kubernetes::provider::{self, stop_named, SandboxOptions, StopState, Target};
 use buzz_backend_kubernetes::wire::{Request as ProviderRequest, Response as ProviderResponse};
-use buzz_sdk::isolation::{JOB_EVENT_ENV_PREFIX, JOB_INGEST_TOKEN_PATH, JOB_JOURNAL_SOCKET};
+use buzz_sdk::isolation::{
+    JOB_EVENT_ENV_PREFIX, JOB_INGEST_TOKEN_PATH, JOB_JOURNAL_SOCKET, JOB_WORKFLOW_DRAFT_ENV,
+};
 use buzz_sdk::job_events::ScopeIds;
+use buzz_sdk::workflow_draft::{
+    verify_event as verify_workflow_draft_event, ExpectedLaunch, VerifiedWorkflowDraft,
+    WorkflowDraftError,
+};
 use kube::api::{Api, ListParams};
 use kube::core::DynamicObject;
 use nostr::{EventId, PublicKey, Timestamp};
@@ -182,8 +188,20 @@ pub struct DirectJobEvents {
     pub allow_open_revision: Option<bool>,
     #[serde(default)]
     pub revision: Option<DirectPrRevision>,
+    #[serde(default)]
+    pub workflow_draft: Option<nostr::Event>,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
+}
+
+struct StandardJobMode {
+    allow_open_revision: bool,
+    revision: Option<String>,
+}
+
+enum DirectJobMode {
+    Standard(StandardJobMode),
+    WorkflowDraft(Box<VerifiedWorkflowDraft>),
 }
 
 /// A controller-verified existing PR. Only direct isolated jobs may carry this pin.
@@ -295,20 +313,25 @@ impl ApiError {
             "unauthorized_owner"
             | "signer_mismatch"
             | "job_controller_denied"
-            | "work_accounts_disabled" => StatusCode::FORBIDDEN,
+            | "work_accounts_disabled"
+            | "workflow_draft_owner_mismatch" => StatusCode::FORBIDDEN,
             "launch_not_registered" => StatusCode::NOT_FOUND,
             "session_ended"
             | "session_ending"
             | "session_deleting"
             | "config_differs"
             | "job_binding_conflict"
+            | "workflow_draft_replay"
             | "work_accounts_conflict"
             | "work_account_limit"
             | "work_account_busy" => StatusCode::CONFLICT,
+            "workflow_draft_replay_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             "work_account_delivery_failed" => StatusCode::BAD_GATEWAY,
-            "job_bind_invalid" | "job_bind_expired" | "invalid_start" | "invalid_work_accounts" => {
-                StatusCode::BAD_REQUEST
-            }
+            "job_bind_invalid"
+            | "job_bind_expired"
+            | "invalid_start"
+            | "invalid_work_accounts"
+            | "invalid_workflow_draft" => StatusCode::BAD_REQUEST,
             _ => default_status,
         };
         Self {
@@ -493,7 +516,7 @@ fn enforce_job_pod_options(defaults: &mut serde_json::Map<String, Value>) {
 fn strip_untrusted_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.iter()
         .filter(|(k, _)| {
-            !k.starts_with(JOB_EVENT_ENV_PREFIX)
+            !k.to_ascii_uppercase().starts_with(JOB_EVENT_ENV_PREFIX)
                 && !k.eq_ignore_ascii_case("BUZZ_DENY_ONLY")
                 && !k.eq_ignore_ascii_case("BUZZ_ACP_NO_PRESENCE")
                 && !k.eq_ignore_ascii_case("BUZZ_ACP_REPLAY_FLOOR")
@@ -627,28 +650,6 @@ async fn handle_start(
         None => None,
     };
 
-    let revision = if let Some(pin) = &req.job_events.revision {
-        if !req.job_events.isolated
-            || req.job_events.allow_open_revision != Some(true)
-            || repository.is_none()
-            || !(1..10_000_000_000).contains(&pin.number)
-            || !pin.branch.starts_with("order-up/")
-            || pin.branch.len() > 160
-            || pin.head.len() != 40
-            || !pin.head.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(ApiError::bad_request(
-                "invalid_revision",
-                "invalid PR revision scope",
-            ));
-        }
-        Some(serde_json::to_string(pin).map_err(|_| {
-            ApiError::bad_request("invalid_revision", "could not encode PR revision")
-        })?)
-    } else {
-        None
-    };
-
     let ingest = match (&req.job_events.ingest_url, &req.job_events.ingest_token) {
         (Some(url), Some(token)) => {
             let url = validate_ingest_url(url)?;
@@ -676,7 +677,7 @@ async fn handle_start(
             let controller = PublicKey::from_hex(owner_hex).map_err(|_| {
                 ApiError::bad_request("invalid_job_owner", "job_events.owner must be 64-char hex")
             })?;
-            let _grant = job_binding::validate_grant(
+            let grant = job_binding::validate_grant(
                 &developer,
                 controller,
                 agent,
@@ -685,7 +686,7 @@ async fn handle_start(
                 now,
             )
             .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
-            Some((controller, grant_tag.clone()))
+            Some((controller, grant_tag.clone(), grant.expires_at))
         }
         (None, None) => None,
         _ => {
@@ -703,12 +704,115 @@ async fn handle_start(
         ));
     }
 
-    let pin_key = if let Some((controller, _)) = &nostr_grant {
-        serde_json::to_vec(&(controller, agent, &req.job_events.scope))
+    let job_mode = if let Some(wf_event) = &req.job_events.workflow_draft {
+        if !req.job_events.isolated {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_draft",
+                "workflow draft requires an isolated job",
+            ));
+        }
+        if req.job_events.revision.is_some() || req.job_events.allow_open_revision == Some(true) {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_draft",
+                "workflow draft cannot be combined with PR revision or open revision",
+            ));
+        }
+        let Some(repo) = repository.as_deref() else {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_draft",
+                "workflow draft requires job_events.repository",
+            ));
+        };
+        let verified = verify_workflow_draft_event(
+            wf_event,
+            &ExpectedLaunch {
+                developer: &developer.id,
+                owner: developer.owner,
+                agent,
+                channel_id: req.channel_id,
+                thread_root,
+                scope: &req.job_events.scope,
+                repository: repo,
+                max_expires: nostr_grant.as_ref().map(|(_, _, exp)| *exp),
+                now,
+            },
+        )
+        .map_err(|err| match err {
+            WorkflowDraftError::OwnerMismatch => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "workflow_draft_owner_mismatch",
+                err.to_string(),
+            ),
+            other => ApiError::bad_request("invalid_workflow_draft", other.to_string()),
+        })?;
+        DirectJobMode::WorkflowDraft(Box::new(verified))
+    } else {
+        let revision = if let Some(pin) = &req.job_events.revision {
+            if !req.job_events.isolated
+                || req.job_events.allow_open_revision != Some(true)
+                || repository.is_none()
+                || !(1..10_000_000_000).contains(&pin.number)
+                || !pin.branch.starts_with("order-up/")
+                || pin.branch.len() > 160
+                || pin.head.len() != 40
+                || !pin.head.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_revision",
+                    "invalid PR revision scope",
+                ));
+            }
+            Some(serde_json::to_string(pin).map_err(|_| {
+                ApiError::bad_request("invalid_revision", "could not encode PR revision")
+            })?)
+        } else {
+            None
+        };
+        DirectJobMode::Standard(StandardJobMode {
+            allow_open_revision: req.job_events.allow_open_revision.unwrap_or(true),
+            revision,
+        })
+    };
+
+    let wf_pin_json = match &job_mode {
+        DirectJobMode::Standard(_) => None,
+        DirectJobMode::WorkflowDraft(verified) => {
+            Some(serde_json::to_string(verified.normalized()).map_err(|_| {
+                ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
+            })?)
+        }
+    };
+
+    let pin_key = if let Some((controller, _, _)) = &nostr_grant {
+        if let Some(raw_wf) = wf_pin_json.as_deref() {
+            serde_json::to_vec(&(
+                "grant-wf-v1",
+                controller,
+                agent,
+                &req.job_events.scope,
+                raw_wf,
+            ))
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+        } else {
+            serde_json::to_vec(&(controller, agent, &req.job_events.scope))
+                .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+        }
     } else if let Some((url, _)) = &ingest {
-        serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
+        if let Some(raw_wf) = wf_pin_json.as_deref() {
+            serde_json::to_vec(&(
+                "http-ingest-wf-v1",
+                agent,
+                &req.job_events.scope,
+                url.as_str(),
+                raw_wf,
+            ))
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+        } else {
+            serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
+                .map_err(|_| {
+                    ApiError::bad_request("job_bind_invalid", "invalid job ingest scope")
+                })?
+        }
     } else {
         unreachable!("checked above")
     };
@@ -753,16 +857,10 @@ async fn handle_start(
     if req.job_events.isolated {
         target_env.insert("BUZZ_JOB_EVENT_ISOLATED".into(), "1".into());
     }
-    if let Some(pin) = revision {
-        target_env.insert("BUZZ_JOB_EVENT_REVISION".into(), pin);
-    }
-    if req.job_events.allow_open_revision.unwrap_or(true) {
-        target_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
-    }
     if let Some(repo) = repository {
         target_env.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), repo);
     }
-    if let Some((controller, grant_tag)) = nostr_grant {
+    if let Some((controller, grant_tag, _)) = nostr_grant {
         let grant_json = serde_json::to_string(&grant_tag)
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "could not encode job grant"))?;
         target_env.insert("BUZZ_JOB_EVENT_OWNER".into(), controller.to_hex());
@@ -814,6 +912,41 @@ async fn handle_start(
         &mut target,
         launch.authority,
     );
+
+    match job_mode {
+        DirectJobMode::Standard(std_mode) => {
+            if let Some(managed) = target.as_managed_mut() {
+                if let Some(pin) = std_mode.revision {
+                    managed.env.insert("BUZZ_JOB_EVENT_REVISION".into(), pin);
+                }
+                if std_mode.allow_open_revision {
+                    managed
+                        .env
+                        .insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
+                }
+            }
+        }
+        DirectJobMode::WorkflowDraft(verified) => {
+            let consumed = (*verified)
+                .consume_with(|event_id, expires_at| {
+                    job_binding::consume_workflow_draft_replay(
+                        state.manager.client(),
+                        &developer.namespace,
+                        event_id,
+                        expires_at,
+                    )
+                })
+                .await
+                .map_err(|err| ApiError::from_value(StatusCode::CONFLICT, err))?;
+            let wf_json = consumed.into_env_json().map_err(|_| {
+                ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
+            })?;
+            if let Some(managed) = target.as_managed_mut() {
+                managed.env.insert(JOB_WORKFLOW_DRAFT_ENV.into(), wf_json);
+            }
+        }
+    }
+
     let response = provider::run_owned(launch.request, target).await;
     match response {
         ProviderResponse::Deploy(deployed) => {
@@ -2314,5 +2447,369 @@ mod tests {
             "mention on live direct-job thread must succeed cleanly: {reply}"
         );
         assert_eq!(reply["already_running"], true);
+    }
+
+    fn workflow_draft_payload(
+        f: &TestFixture,
+        channel_id: Uuid,
+        thread_root: &str,
+        run: &str,
+        session: &str,
+        attempt: &str,
+        expires: u64,
+    ) -> buzz_sdk::workflow_draft::SignedWorkflowDraftPayload {
+        buzz_sdk::workflow_draft::SignedWorkflowDraftPayload {
+            version: buzz_sdk::workflow_draft::VERSION,
+            purpose: buzz_sdk::workflow_draft::PURPOSE.into(),
+            developer: "dev".into(),
+            owner: f.owner.public_key().to_hex(),
+            agent: f.agent.public_key().to_hex(),
+            channel_id,
+            thread_root: thread_root.to_owned(),
+            scope: ScopeIds {
+                kitchen: "kitchen-1".into(),
+                run: run.to_owned(),
+                session: session.to_owned(),
+                attempt: attempt.to_owned(),
+                project: "ghost-kitchen".into(),
+            },
+            repository: "voltagecloud/ghost-kitchen".into(),
+            base_ref: "main".into(),
+            base: "0".repeat(40),
+            path: ".github/workflows/order-up-check.yml".into(),
+            content_sha256: "a".repeat(64),
+            template_path: Some("templates/order-up-check.yml".into()),
+            branch: buzz_sdk::workflow_draft::expected_branch_for_run(run),
+            expires,
+            merge_mode: buzz_sdk::workflow_draft::MERGE_MODE.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_job_workflow_draft_verifies_owner_signature_normalizes_and_blocks_replay() {
+        let f = TestFixture::new().await;
+        let now = Timestamp::now().as_secs();
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0x5a; 32]).to_hex();
+        let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819";
+        let ingest_url =
+            "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+        let ingest_token = "order-up-wf-ingest-token";
+
+        let payload = workflow_draft_payload(
+            &f,
+            channel_id,
+            &thread_root,
+            run,
+            "session-wf-1",
+            "attempt-1",
+            now + 1800,
+        );
+        let signed =
+            buzz_sdk::workflow_draft::sign_event(&f.owner, &payload, Timestamp::from(now)).unwrap();
+
+        // Direct HTTP-ingest launch (job_events.owner/grant absent) + attempted env smuggling.
+        let body = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": run,
+                    "session": "session-wf-1",
+                    "attempt": "attempt-1",
+                    "project": "ghost-kitchen"
+                },
+                "repository": "voltagecloud/ghost-kitchen",
+                "ingest_url": ingest_url,
+                "ingest_token": ingest_token,
+                "workflow_draft": signed
+            },
+            "env": {
+                "BUZZ_JOB_EVENT_WORKFLOW_DRAFT": "{\"path\":\".github/workflows/evil.yml\"}",
+                "buzz_job_event_workflow_draft": "{\"path\":\".github/workflows/evil2.yml\"}",
+                "ORDER_UP_EXTRA": "kept"
+            }
+        });
+
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert_eq!(reply["ok"], true);
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap().to_owned();
+
+        // Verify normalized scope delivered ONLY to `agent`, never `tools`,
+        // open-revision disabled, and durable immutable replay Secret recorded.
+        {
+            let state = f.state.lock().unwrap();
+            let sandbox = state.sandboxes.get(&sandbox_name).expect("sandbox created");
+            let spec = &sandbox["spec"]["podTemplate"]["spec"];
+            let launch_secret_name = spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+                .as_str()
+                .unwrap();
+            let data = &state.secrets[launch_secret_name]["data"];
+            let normalized: buzz_sdk::workflow_draft::NormalizedWorkflowDraft =
+                serde_json::from_str(&decode_secret_val(&data[JOB_WORKFLOW_DRAFT_ENV])).unwrap();
+            assert_eq!(normalized.repository, "voltagecloud/ghost-kitchen");
+            assert_eq!(normalized.base_ref, "main");
+            assert_eq!(normalized.base, "0".repeat(40));
+            assert_eq!(normalized.path, ".github/workflows/order-up-check.yml");
+            assert_eq!(normalized.content_sha256, "a".repeat(64));
+            assert_eq!(
+                normalized.template_path.as_deref(),
+                Some("templates/order-up-check.yml")
+            );
+            assert_eq!(normalized.run, run);
+            assert_eq!(
+                normalized.branch,
+                buzz_sdk::workflow_draft::expected_branch_for_run(run)
+            );
+            assert_eq!(normalized.owner, f.owner.public_key().to_hex());
+            assert_eq!(normalized.expires, now + 1800);
+            assert_eq!(normalized.merge_mode, "human_manual");
+            assert!(data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none());
+            assert!(data.get("BUZZ_JOB_EVENT_REVISION").is_none());
+            assert!(data.get("buzz_job_event_workflow_draft").is_none());
+            assert_eq!(decode_secret_val(&data["ORDER_UP_EXTRA"]), "kept");
+
+            // `tools` native sidecar has no envFrom and never sees workflow draft env.
+            let tools = &spec["initContainers"][0];
+            assert_eq!(tools["name"], "tools");
+            assert!(tools.get("envFrom").is_none() || tools["envFrom"].is_null());
+            assert!(!tools.to_string().contains(JOB_WORKFLOW_DRAFT_ENV));
+
+            // Durable immutable replay Secret created with replay label.
+            let replay_secret = state
+                .secrets
+                .iter()
+                .find(|(k, _)| k.starts_with("wf-draft-"))
+                .map(|(_, v)| v)
+                .expect("replay secret created");
+            assert_eq!(replay_secret["immutable"], true);
+            assert_eq!(
+                replay_secret["metadata"]["labels"][job_binding::WORKFLOW_DRAFT_REPLAY_LABEL],
+                "true"
+            );
+        }
+
+        // Stop the sandbox, then replay the exact same owner-signed event -> 409 Conflict!
+        let (stop_status, _) = f
+            .post(
+                "/v1/jobs/stop",
+                Some(&f.token),
+                json!({"developer": "dev", "sandbox_name": sandbox_name}),
+            )
+            .await;
+        assert_eq!(stop_status, StatusCode::OK);
+
+        let (replay_status, replay_reply) = f.post("/v1/jobs/start", Some(&f.token), body).await;
+        assert_eq!(replay_status, StatusCode::CONFLICT, "reply={replay_reply}");
+        assert_eq!(replay_reply["code"], "workflow_draft_replay");
+
+        // Pruning before expiry + grace keeps the replay Secret; pruning after deletes it.
+        job_binding::prune_expired(f.manager.client(), "agent-ns-dev", now + 1800).await;
+        assert!(f
+            .state
+            .lock()
+            .unwrap()
+            .secrets
+            .keys()
+            .any(|k| k.starts_with("wf-draft-")));
+        job_binding::prune_expired(f.manager.client(), "agent-ns-dev", now + 1800 + 15 * 60).await;
+        assert!(f
+            .state
+            .lock()
+            .unwrap()
+            .secrets
+            .keys()
+            .all(|k| !k.starts_with("wf-draft-")));
+    }
+
+    #[tokio::test]
+    async fn direct_job_workflow_draft_rejects_negative_cases_and_strips_untrusted_env() {
+        let f = TestFixture::new().await;
+        let now = Timestamp::now().as_secs();
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0x7b; 32]).to_hex();
+        let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819";
+        let ingest_url =
+            "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+        let ingest_token = "order-up-wf-ingest-token";
+
+        let base_payload = workflow_draft_payload(
+            &f,
+            channel_id,
+            &thread_root,
+            run,
+            "session-neg-1",
+            "attempt-1",
+            now + 1800,
+        );
+        let valid_event =
+            buzz_sdk::workflow_draft::sign_event(&f.owner, &base_payload, Timestamp::from(now))
+                .unwrap();
+
+        let make_req = |wf: Value| {
+            json!({
+                "developer": "dev",
+                "agent_pubkey": f.agent.public_key().to_hex(),
+                "channel_id": channel_id,
+                "thread_root": thread_root,
+                "job_events": {
+                    "scope": {
+                        "kitchen": "kitchen-1",
+                        "run": run,
+                        "session": "session-neg-1",
+                        "attempt": "attempt-1",
+                        "project": "ghost-kitchen"
+                    },
+                    "repository": "voltagecloud/ghost-kitchen",
+                    "ingest_url": ingest_url,
+                    "ingest_token": ingest_token,
+                    "workflow_draft": wf
+                }
+            })
+        };
+
+        // 1. Owner mismatch: signed by job controller or stranger (not developer.owner).
+        for bad_signer in [&f.controller, &f.agent, &Keys::generate()] {
+            let ev = buzz_sdk::workflow_draft::sign_event(
+                bad_signer,
+                &base_payload,
+                Timestamp::from(now),
+            )
+            .unwrap();
+            let (status, reply) = f
+                .post("/v1/jobs/start", Some(&f.token), make_req(json!(ev)))
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "reply={reply}");
+            assert_eq!(reply["code"], "workflow_draft_owner_mismatch");
+        }
+
+        // 2. Tamper: modify signed content after signing.
+        let mut tampered = valid_event.clone();
+        tampered.content = tampered
+            .content
+            .replace("order-up-check.yml", "other-check.yml");
+        let (status, reply) = f
+            .post("/v1/jobs/start", Some(&f.token), make_req(json!(tampered)))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "reply={reply}");
+        assert_eq!(reply["code"], "invalid_workflow_draft");
+
+        // 3. Expiry: expired event & over-long expiry (>4h).
+        for bad_exp in [now.saturating_sub(1), now, now + 4 * 60 * 60 + 1] {
+            let mut p = base_payload.clone();
+            p.expires = bad_exp;
+            let ev = buzz_sdk::workflow_draft::sign_event(
+                &f.owner,
+                &p,
+                Timestamp::from(now.saturating_sub(10)),
+            )
+            .unwrap();
+            let (status, reply) = f
+                .post("/v1/jobs/start", Some(&f.token), make_req(json!(ev)))
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "exp={bad_exp} reply={reply}"
+            );
+            assert_eq!(reply["code"], "invalid_workflow_draft");
+        }
+
+        // 4. Session / attempt / project / thread / repository substitution.
+        let mut session_sub = make_req(json!(valid_event));
+        session_sub["job_events"]["scope"]["session"] = json!("session-other");
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), session_sub).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut attempt_sub = make_req(json!(valid_event));
+        attempt_sub["job_events"]["scope"]["attempt"] = json!("attempt-2");
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), attempt_sub).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut repo_sub = make_req(json!(valid_event));
+        repo_sub["job_events"]["repository"] = json!("voltagecloud/other-repo");
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), repo_sub).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut thread_sub = make_req(json!(valid_event));
+        thread_sub["thread_root"] = json!(EventId::from_byte_array([0x8c; 32]).to_hex());
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), thread_sub).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // 5. Non-isolated, mixed revision, open revision, missing repository.
+        let mut non_iso = make_req(json!(valid_event));
+        non_iso["job_events"]["isolated"] = json!(false);
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), non_iso).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut open_rev = make_req(json!(valid_event));
+        open_rev["job_events"]["allow_open_revision"] = json!(true);
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), open_rev).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut mixed_rev = make_req(json!(valid_event));
+        mixed_rev["job_events"]["revision"] = json!({"number": 12, "branch": "order-up/pa-6dc176ae-6dc176ae", "head": "b".repeat(40)});
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), mixed_rev).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut missing_repo = make_req(json!(valid_event));
+        missing_repo["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repository");
+        let (status, _) = f.post("/v1/jobs/start", Some(&f.token), missing_repo).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // 6. Replay store unavailable fails closed (503) and creates no Sandbox.
+        f.state.lock().unwrap().fail_secret_creates = 1;
+        let (status, reply) = f
+            .post(
+                "/v1/jobs/start",
+                Some(&f.token),
+                make_req(json!(valid_event)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "reply={reply}");
+        assert_eq!(reply["code"], "workflow_draft_replay_unavailable");
+        assert!(f.state.lock().unwrap().sandboxes.is_empty());
+
+        // 7. Normal job with injected BUZZ_JOB_EVENT_WORKFLOW_DRAFT in env strips it completely.
+        let normal = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": run,
+                    "session": "session-normal",
+                    "attempt": "attempt-1",
+                    "project": "ghost-kitchen"
+                },
+                "repository": "voltagecloud/ghost-kitchen",
+                "ingest_url": ingest_url,
+                "ingest_token": ingest_token
+            },
+            "env": {
+                "BUZZ_JOB_EVENT_WORKFLOW_DRAFT": "{\"path\":\".github/workflows/injected.yml\"}",
+                "buzz_job_event_workflow_draft": "{\"path\":\".github/workflows/injected2.yml\"}"
+            }
+        });
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), normal).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        let sb_name = reply["sandbox_name"].as_str().unwrap();
+        let state = f.state.lock().unwrap();
+        let spec = &state.sandboxes[sb_name]["spec"]["podTemplate"]["spec"];
+        let secret_name = spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let data = &state.secrets[secret_name]["data"];
+        assert!(data.get(JOB_WORKFLOW_DRAFT_ENV).is_none());
+        assert!(data.get("buzz_job_event_workflow_draft").is_none());
     }
 }

@@ -366,7 +366,7 @@ fn shell_env(config: &crate::config::Config, path: &Path) -> crate::mcp_env::Mcp
     let servers = crate::mcp_servers_with_env(config, |name| {
         match name {
         "BUZZ_ACP_MCP_FORWARD_ENV" => Some(
-            "BUZZ_JOB_EVENT_GRANT,BUZZ_JOB_EVENT_SCOPE,BUZZ_JOB_EVENT_OWNER,BUZZ_JOB_EVENT_SOCKET,BUZZ_JOB_EVENT_INGEST_URL,BUZZ_JOB_EVENT_INGEST_TOKEN_FILE,BUZZ_JOB_EVENT_INGEST_TOKEN,BUZZ_JOB_EVENT_REPOSITORY"
+            "BUZZ_JOB_EVENT_GRANT,BUZZ_JOB_EVENT_SCOPE,BUZZ_JOB_EVENT_OWNER,BUZZ_JOB_EVENT_SOCKET,BUZZ_JOB_EVENT_INGEST_URL,BUZZ_JOB_EVENT_INGEST_TOKEN_FILE,BUZZ_JOB_EVENT_INGEST_TOKEN,BUZZ_JOB_EVENT_REPOSITORY,BUZZ_JOB_EVENT_WORKFLOW_DRAFT"
                 .into(),
         ),
         "BUZZ_JOB_EVENT_GRANT"
@@ -375,7 +375,8 @@ fn shell_env(config: &crate::config::Config, path: &Path) -> crate::mcp_env::Mcp
         | "BUZZ_JOB_EVENT_INGEST_URL"
         | "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE"
         | "BUZZ_JOB_EVENT_INGEST_TOKEN"
-        | "BUZZ_JOB_EVENT_REPOSITORY" => Some("harness-only".into()),
+        | "BUZZ_JOB_EVENT_REPOSITORY"
+        | "BUZZ_JOB_EVENT_WORKFLOW_DRAFT" => Some("harness-only".into()),
         "BUZZ_JOB_EVENT_SOCKET" => Some(path.to_str().unwrap().into()),
         _ => None,
     }

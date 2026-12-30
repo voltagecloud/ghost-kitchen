@@ -716,3 +716,58 @@ async fn eks_job_identity_is_confined_to_the_agent_and_verified_after_admission(
         .push(serde_json::from_value(mount.clone()).unwrap());
     assert_eq!(verify(Some(&actual), Some(&expected)), Err(REFUSED));
 }
+
+#[tokio::test]
+async fn workflow_draft_env_is_stripped_on_unmanaged_and_pinned_on_isolated_jobs() {
+    use buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV;
+    use buzz_sdk::workflow_draft::{expected_branch_for_run, NormalizedWorkflowDraft, MERGE_MODE};
+
+    // 1. Even on Target::Kubeconfig (unmanaged), BUZZ_JOB_EVENT_WORKFLOW_DRAFT is stripped.
+    let mut deploy: crate::wire::DeployRequest = serde_json::from_value(json!({
+        "agent": {
+            "relay_url": "wss://relay.example.invalid",
+            "private_key_nsec": Keys::generate().secret_key().to_bech32().unwrap(),
+            "env_vars": {
+                JOB_WORKFLOW_DRAFT_ENV: "smuggled-1"
+            },
+            "launch": {
+                "owner_pubkey": Keys::generate().public_key().to_hex(),
+                "env": { JOB_WORKFLOW_DRAFT_ENV: "smuggled-2" },
+                "policy_env": { JOB_WORKFLOW_DRAFT_ENV: "smuggled-3" }
+            }
+        },
+        "provider_config": {}
+    }))
+    .unwrap();
+    Target::strip_enrolled_logins(&mut deploy);
+    assert!(!deploy.agent.env_vars.contains_key(JOB_WORKFLOW_DRAFT_ENV));
+    let launch = deploy.agent.launch.as_ref().unwrap();
+    assert!(!launch.env.contains_key(JOB_WORKFLOW_DRAFT_ENV));
+    assert!(!launch.policy_env.contains_key(JOB_WORKFLOW_DRAFT_ENV));
+
+    // 2. On a managed job, unpinned / non-isolated / mixed-revision workflow_draft is refused.
+    let mut base = Launch::new();
+    let now = Timestamp::now().as_secs();
+    let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819";
+    let wf = NormalizedWorkflowDraft {
+        repository: "voltagecloud/ghost-kitchen".into(),
+        base_ref: "main".into(),
+        base: "0".repeat(40),
+        path: ".github/workflows/check.yml".into(),
+        content_sha256: "a".repeat(64),
+        template_path: None,
+        run: run.into(),
+        branch: expected_branch_for_run(run),
+        owner: base.target.as_managed().unwrap().owner.to_hex(),
+        expires: now + 1800,
+        merge_mode: MERGE_MODE.into(),
+    };
+    let wf_json = serde_json::to_string(&wf).unwrap();
+    base.env().insert(ISOLATED.into(), "1".into());
+    base.env()
+        .insert("BUZZ_JOB_EVENT_REPOSITORY".into(), wf.repository.clone());
+    base.env()
+        .insert(JOB_WORKFLOW_DRAFT_ENV.into(), wf_json.clone());
+    // Pin does not include workflow_draft -> refused!
+    assert!(matches!(base.deploy().await, Response::Error(_)));
+}

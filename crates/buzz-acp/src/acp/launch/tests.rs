@@ -61,7 +61,7 @@ for line in sys.stdin:
         fs::write(
             &claude,
             r#"#!/bin/sh
-if [ -n "${BUZZ_JOB_EVENT_SOCKET+x}${BUZZ_JOB_EVENT_GRANT+x}${BUZZ_JOB_EVENT_SCOPE+x}${BUZZ_JOB_EVENT_OWNER+x}" ]; then exit 1; fi
+if [ -n "${BUZZ_JOB_EVENT_SOCKET+x}${BUZZ_JOB_EVENT_GRANT+x}${BUZZ_JOB_EVENT_SCOPE+x}${BUZZ_JOB_EVENT_OWNER+x}${BUZZ_JOB_EVENT_WORKFLOW_DRAFT+x}" ]; then exit 1; fi
 echo '2.1.284 (Claude Code)'
 "#,
         )
@@ -91,6 +91,7 @@ echo '2.1.284 (Claude Code)'
             .env("BUZZ_JOB_EVENT_GRANT", "harness-only")
             .env("BUZZ_JOB_EVENT_SCOPE", "harness-only")
             .env("BUZZ_JOB_EVENT_OWNER", "harness-only")
+            .env("BUZZ_JOB_EVENT_WORKFLOW_DRAFT", "harness-only")
             .env_remove("CODEX_CONFIG")
             .env_remove("HERMES_ACP_SKIP_CONFIGURED_MCP")
             .env("CLAUDE_CODE_EXECUTABLE", self.0.join("claude"))

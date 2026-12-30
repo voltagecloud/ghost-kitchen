@@ -11,6 +11,7 @@ pub(super) const INGEST_URL: &str = "BUZZ_JOB_EVENT_INGEST_URL";
 pub(super) const INGEST_TOKEN_FILE: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE";
 pub(super) const INGEST_TOKEN: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN";
 pub(super) const REPOSITORY: &str = "BUZZ_JOB_EVENT_REPOSITORY";
+pub(super) const WORKFLOW_DRAFT: &str = buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV;
 
 pub(super) fn remove_private_settings(command: &mut Command) {
     command
@@ -22,7 +23,8 @@ pub(super) fn remove_private_settings(command: &mut Command) {
         .env_remove(INGEST_URL)
         .env_remove(INGEST_TOKEN_FILE)
         .env_remove(INGEST_TOKEN)
-        .env_remove(REPOSITORY);
+        .env_remove(REPOSITORY)
+        .env_remove(WORKFLOW_DRAFT);
 }
 
 pub(super) fn helper(program: impl AsRef<OsStr>) -> Command {

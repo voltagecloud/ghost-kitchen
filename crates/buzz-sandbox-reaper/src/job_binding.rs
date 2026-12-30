@@ -19,7 +19,7 @@ use buzz_backend_kubernetes::wire::Request;
 use buzz_sdk::isolation::JOB_JOURNAL_SOCKET;
 use buzz_sdk::job_events::{ScopeGrant, ScopeIds, MAX_GRANT_LIFETIME_SECS};
 use k8s_openapi::api::core::v1::Secret;
-use kube::api::{DeleteParams, ListParams, PostParams};
+use kube::api::{DeleteParams, ListParams, PostParams, Preconditions};
 use kube::{Api, Client};
 use nostr::{EventId, PublicKey, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,9 @@ use crate::manager::{Developer, Manager};
 
 pub(crate) const BINDING_LABEL: &str = "buzz.voltage.cloud/job-binding";
 pub(crate) const EXPIRES_LABEL: &str = "buzz.voltage.cloud/job-expires-at";
+pub(crate) const WORKFLOW_DRAFT_REPLAY_LABEL: &str = "buzz.voltage.cloud/workflow-draft-replay";
+pub(crate) const WORKFLOW_DRAFT_EXPIRES_LABEL: &str =
+    "buzz.voltage.cloud/workflow-draft-expires-at";
 const DATA_KEY: &str = "binding.json";
 const JOURNAL_SOCKET: &str = JOB_JOURNAL_SOCKET;
 /// Grace window after grant expiry before reaping an unused job-binding Secret.
@@ -504,24 +507,89 @@ pub(crate) async fn apply(
     Ok(())
 }
 
-/// Best-effort cleanup of expired job-binding Secrets in `namespace`.
+/// Atomically record single-use consumption of a verified owner-signed
+/// workflow draft authorization in `namespace`.
+///
+/// The immutable Secret is created before Sandbox launch and survives pod
+/// restarts and concurrent direct-job requests; duplicate use fails closed
+/// with `workflow_draft_replay` (HTTP 409).
+pub(crate) async fn consume_workflow_draft_replay(
+    client: &Client,
+    namespace: &str,
+    event_id: EventId,
+    expires_at: u64,
+) -> Result<(), Value> {
+    let key = serde_json::to_vec(&("workflow-draft-replay-v1", namespace, event_id.to_hex()))
+        .map_err(|_| {
+            refused(
+                "invalid_workflow_draft",
+                "invalid workflow draft replay key",
+            )
+        })?;
+    let name = format!("wf-draft-{}", &hex_encode(Sha256::digest(key))[..48]);
+    let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let mut secret = Secret {
+        string_data: Some(BTreeMap::from([
+            ("event_id".into(), event_id.to_hex()),
+            ("expires_at".into(), expires_at.to_string()),
+        ])),
+        immutable: Some(true),
+        type_: Some("Opaque".into()),
+        ..Default::default()
+    };
+    secret.metadata.name = Some(name);
+    secret.metadata.namespace = Some(namespace.to_owned());
+    secret.metadata.labels = Some(BTreeMap::from([
+        (WORKFLOW_DRAFT_REPLAY_LABEL.into(), "true".into()),
+        (WORKFLOW_DRAFT_EXPIRES_LABEL.into(), expires_at.to_string()),
+    ]));
+
+    match secrets.create(&PostParams::default(), &secret).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(err)) if err.code == 409 => Err(refused(
+            "workflow_draft_replay",
+            "workflow draft authorization has already been used",
+        )),
+        Err(_) => Err(refused(
+            "workflow_draft_replay_unavailable",
+            "could not record workflow draft replay marker",
+        )),
+    }
+}
+
+/// Best-effort cleanup of expired job-binding and workflow-draft replay
+/// Secrets in `namespace`.
 pub(crate) async fn prune_expired(client: &Client, namespace: &str, now_unix: u64) {
     let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
-    if let Ok(list) = secrets
-        .list(&ListParams::default().labels(&format!("{BINDING_LABEL}=true")))
-        .await
-    {
-        for secret in list {
-            let expired = secret
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|l| l.get(EXPIRES_LABEL))
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|exp| exp.saturating_add(REAP_GRACE_SECS) <= now_unix);
-            if expired {
-                if let Some(name) = secret.metadata.name.as_deref() {
-                    let _ = secrets.delete(name, &DeleteParams::background()).await;
+    for (selector_label, expires_label) in [
+        (BINDING_LABEL, EXPIRES_LABEL),
+        (WORKFLOW_DRAFT_REPLAY_LABEL, WORKFLOW_DRAFT_EXPIRES_LABEL),
+    ] {
+        if let Ok(list) = secrets
+            .list(&ListParams::default().labels(&format!("{selector_label}=true")))
+            .await
+        {
+            for secret in list {
+                let expired = secret
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(expires_label))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some_and(|exp| exp.saturating_add(REAP_GRACE_SECS) <= now_unix);
+                if expired {
+                    if let Some(name) = secret.metadata.name.as_deref() {
+                        let mut params = DeleteParams::background();
+                        if secret.metadata.uid.is_some()
+                            || secret.metadata.resource_version.is_some()
+                        {
+                            params = params.preconditions(Preconditions {
+                                uid: secret.metadata.uid.clone(),
+                                resource_version: secret.metadata.resource_version.clone(),
+                            });
+                        }
+                        let _ = secrets.delete(name, &params).await;
+                    }
                 }
             }
         }

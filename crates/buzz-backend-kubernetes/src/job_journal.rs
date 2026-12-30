@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use buzz_sdk::job_events::{ScopeGrant, ScopeIds, MAX_GRANT_LIFETIME_SECS};
+use buzz_sdk::workflow_draft::NormalizedWorkflowDraft;
 use k8s_openapi::api::core::v1::{
     Container, EmptyDirVolumeSource, KeyToPath, PodSpec, Secret, SecretVolumeSource, Volume,
     VolumeMount,
@@ -31,6 +32,7 @@ pub(crate) const INGEST_TOKEN: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN";
 /// Manager-only secret material for creating the per-Sandbox `0400` ingest
 /// token Secret; always stripped in `Target::confine` before `envFrom`.
 pub(crate) const INGEST_TOKEN_DATA: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN_DATA";
+pub(crate) const WORKFLOW_DRAFT: &str = buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV;
 const REPORTS: &str = "job-observations";
 const INGEST_VOLUME: &str = "job-ingest-token";
 const ISOLATED_SUFFIX: &str = ":isolated-v1";
@@ -78,6 +80,35 @@ pub(crate) fn is_valid_ingest_url(raw: &str) -> bool {
     !host.is_empty()
 }
 
+fn validate_journal_workflow_draft(
+    raw_wf: &str,
+    isolated: bool,
+    env: &BTreeMap<String, String>,
+    owner: &nostr::PublicKey,
+    ids: &ScopeIds,
+    max_expires: Option<u64>,
+    now: u64,
+) -> Result<(), &'static str> {
+    if !isolated
+        || env.contains_key("BUZZ_JOB_EVENT_REVISION")
+        || env.contains_key("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION")
+    {
+        return Err(REFUSED);
+    }
+    let repo = env
+        .get("BUZZ_JOB_EVENT_REPOSITORY")
+        .map(String::as_str)
+        .ok_or(REFUSED)?;
+    let parsed: NormalizedWorkflowDraft = serde_json::from_str(raw_wf).map_err(|_| REFUSED)?;
+    let canonical = serde_json::to_string(&parsed).map_err(|_| REFUSED)?;
+    if canonical != raw_wf {
+        return Err(REFUSED);
+    }
+    parsed
+        .validate(owner, &ids.run, repo, max_expires, now)
+        .map_err(|_| REFUSED)
+}
+
 pub(crate) struct TrustedJournalEnv {
     pin: Option<String>,
     isolated: Option<String>,
@@ -87,6 +118,7 @@ pub(crate) struct TrustedJournalEnv {
     has_ingest_token_file: bool,
     has_job_socket: bool,
     has_developer_id: bool,
+    has_workflow_draft: bool,
 }
 
 impl TrustedJournalEnv {
@@ -102,6 +134,7 @@ impl TrustedJournalEnv {
             has_developer_id: env
                 .get("BUZZ_DEVELOPER_ID")
                 .is_some_and(|id| !id.trim().is_empty()),
+            has_workflow_draft: env.contains_key(WORKFLOW_DRAFT),
         }
     }
 
@@ -117,6 +150,7 @@ impl TrustedJournalEnv {
             has_developer_id: env
                 .get("BUZZ_DEVELOPER_ID")
                 .is_some_and(|id| !id.trim().is_empty()),
+            has_workflow_draft: env.contains_key(WORKFLOW_DRAFT),
         }
     }
 }
@@ -235,6 +269,8 @@ impl Journal {
                 || trusted.has_ingest_token_file
                 || trusted.ingest_token_data.is_some()
                 || trusted.has_ingest_token
+                || trusted.has_workflow_draft
+                || env.contains_key(WORKFLOW_DRAFT)
             {
                 return Err(REFUSED);
             }
@@ -289,13 +325,14 @@ impl Journal {
             }
         };
 
+        let now = Timestamp::now().as_secs();
         let has_grant_env =
             env.contains_key("BUZZ_JOB_EVENT_GRANT") || env.contains_key("BUZZ_JOB_EVENT_OWNER");
+        let workflow_draft = env.get(WORKFLOW_DRAFT).map(String::as_str);
         let key = if has_grant_env || ingest_url.is_none() {
             let tag: Vec<String> =
                 serde_json::from_str(get("BUZZ_JOB_EVENT_GRANT")?).map_err(|_| REFUSED)?;
             let grant = ScopeGrant::from_tag(&tag, agent).map_err(|_| REFUSED)?;
-            let now = Timestamp::now().as_secs();
             grant.check_live(now).map_err(|_| REFUSED)?;
             if grant.expires_at - now > MAX_GRANT_LIFETIME_SECS
                 || grant.owner == *owner
@@ -305,10 +342,30 @@ impl Journal {
             {
                 return Err(REFUSED);
             }
-            serde_json::to_vec(&(grant.owner, agent, &ids)).map_err(|_| REFUSED)?
+            if let Some(raw_wf) = workflow_draft {
+                validate_journal_workflow_draft(
+                    raw_wf,
+                    isolated,
+                    env,
+                    owner,
+                    &ids,
+                    Some(grant.expires_at),
+                    now,
+                )?;
+                serde_json::to_vec(&("grant-wf-v1", grant.owner, agent, &ids, raw_wf))
+                    .map_err(|_| REFUSED)?
+            } else {
+                serde_json::to_vec(&(grant.owner, agent, &ids)).map_err(|_| REFUSED)?
+            }
         } else {
             let url = ingest_url.ok_or(REFUSED)?;
-            serde_json::to_vec(&("http-ingest-v1", agent, &ids, url)).map_err(|_| REFUSED)?
+            if let Some(raw_wf) = workflow_draft {
+                validate_journal_workflow_draft(raw_wf, isolated, env, owner, &ids, None, now)?;
+                serde_json::to_vec(&("http-ingest-wf-v1", agent, &ids, url, raw_wf))
+                    .map_err(|_| REFUSED)?
+            } else {
+                serde_json::to_vec(&("http-ingest-v1", agent, &ids, url)).map_err(|_| REFUSED)?
+            }
         };
 
         // Bind the manager pin to the full launch context so a binding for one
