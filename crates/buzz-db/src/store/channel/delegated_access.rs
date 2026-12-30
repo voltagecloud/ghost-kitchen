@@ -5,8 +5,8 @@ use nostr::{PublicKey, Timestamp};
 use sqlx::Row;
 use uuid::Uuid;
 
-use super::decode_channel_type;
 use super::paseo::{active_role, denied, lock_grant};
+use super::{decode_channel_type, decode_channel_visibility};
 use crate::channel_members::lock_channel_for_member_put;
 use crate::{Db, DbError, Result};
 
@@ -38,7 +38,7 @@ impl Db {
         }
         lock_channel_for_member_put(&mut tx, channel).await?;
         let row = sqlx::query(
-            "SELECT archived_at, channel_type::text AS channel_type \
+            "SELECT archived_at, channel_type::text AS channel_type, visibility::text AS visibility \
              FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
         )
         .bind(community.as_uuid())
@@ -48,6 +48,8 @@ impl Db {
         .ok_or(DbError::ChannelNotFound(channel))?;
         let archived_at: Option<DateTime<Utc>> = row.try_get("archived_at")?;
         let channel_type: String = row.try_get("channel_type")?;
+        let visibility: String = row.try_get("visibility")?;
+        decode_channel_visibility(&visibility)?;
         if archived_at.is_some()
             || !allows_delegated_channel_type(&channel_type)
             || !active_role(&mut tx, channel, &owner)
@@ -122,6 +124,10 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .expect("add future channel type");
+        sqlx::query("ALTER TYPE channel_visibility ADD VALUE 'future_visibility'")
+            .execute(&pool)
+            .await
+            .expect("add future channel visibility");
         let db = Db::from_pool(pool.clone());
         let community = CommunityId::from_uuid(Uuid::new_v4());
         sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
@@ -203,6 +209,63 @@ mod postgres_tests {
                         );
                     }
                     other => panic!("expected AccessDenied for {channel_type:?}, got {other:?}"),
+                }
+            }
+        }
+
+        for (visibility, expected_ok) in [("private", true), ("future_visibility", false)] {
+            let channel = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO channels (community_id, id, name, visibility, channel_type, created_by) \
+                 VALUES ($1, $2, $3, $4::channel_visibility, 'stream'::channel_type, $5)",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(format!("ch-vis-{visibility}"))
+            .bind(visibility)
+            .bind(owner.public_key().to_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+            for (pubkey, role) in [
+                (owner.public_key(), "owner"),
+                (gateway.public_key(), "member"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                     VALUES ($1, $2, $3, $4::member_role)",
+                )
+                .bind(community.as_uuid())
+                .bind(channel)
+                .bind(pubkey.to_bytes().as_slice())
+                .bind(role)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let result = db
+                .authorize_delegated_channel_access(
+                    community,
+                    owner.public_key(),
+                    gateway.public_key(),
+                    channel,
+                )
+                .await;
+            if expected_ok {
+                assert!(
+                    result.is_ok(),
+                    "expected visibility {visibility:?} to be allowed, got {result:?}"
+                );
+            } else {
+                match result {
+                    Err(DbError::InvalidData(message)) => {
+                        assert!(
+                            message.contains(visibility),
+                            "unexpected InvalidData for {visibility:?}: {message}"
+                        );
+                    }
+                    other => panic!("expected InvalidData for {visibility:?}, got {other:?}"),
                 }
             }
         }
