@@ -60,6 +60,13 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/agent agent
 COPY --from=development-rust /usr/local/rustup /opt/rustup
 COPY --from=development-rust /usr/local/cargo/bin /usr/local/bin
+RUN install -d -m 0755 /usr/local/libexec/rustup \
+    && if [ -L /usr/local/bin/cargo ]; then \
+        ln -s /usr/local/bin/rustup /usr/local/libexec/rustup/cargo && rm /usr/local/bin/cargo; \
+    else \
+        mv /usr/local/bin/cargo /usr/local/libexec/rustup/cargo; \
+    fi
+COPY --chmod=0755 voltage/images/buzz-agent/cargo-wrapper.sh /usr/local/bin/cargo
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/home/agent/.cargo \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \

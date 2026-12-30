@@ -928,6 +928,27 @@ def serve():
                     pass
 
 
+def _maybe_seed_backend(path, info):
+    """Best-effort unprivileged Cargo seed reuse after checkout for voltagecloud/backend."""
+    if info.get('repository') != 'voltagecloud/backend':
+        return
+    if os.environ.get('BUZZ_BACKEND_CACHE_DISABLE') == '1':
+        return
+    helper = os.environ.get('BUZZ_SEED_CARGO_BIN') or '/usr/local/bin/buzz-seed-cargo'
+    if not (os.path.isfile(helper) and os.access(helper, os.X_OK)):
+        return
+    cmd = [helper, '--backend-safe', '--workspace', str(path), '--repo', 'voltagecloud/backend']
+    head = info.get('head')
+    if isinstance(head, str) and re.fullmatch(OID, head):
+        cmd.extend(['--base-commit', head])
+    try:
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        print('buzz-seed-cargo: status=skip reason=seed_helper_error repo=voltagecloud/backend',
+              file=sys.stderr, flush=True)
+
+
 def install(path, info, stream):
     path.mkdir()
     def git(*args, data=b''):
@@ -942,6 +963,7 @@ def install(path, info, stream):
     git('remote', 'add', 'origin', 'https://github.com/' + info['repository'] + '.git')
     git('update-ref', 'refs/remotes/origin/' + info['source'], info['head'])
     git('checkout', '--quiet', '-b', info['branch'], info['head'])
+    _maybe_seed_backend(path, info)
 
 
 def check_tree(listing):
