@@ -33,6 +33,13 @@ MAX_PACK = 1024 * 1024 * 1024
 BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
 REPO = r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
 OID = r'[a-f0-9]{40}'
+RUN_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+SHA256 = r'[0-9a-f]{64}'
+PUBKEY = r'[0-9a-f]{64}'
+WORKFLOW_PATH = r'\.github/workflows/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml'
+TEMPLATE_PATH = r'[A-Za-z0-9._/-]{1,256}'
+MAX_WORKFLOW_BYTES = 1024 * 1024
+WORKFLOW_MERGE_MODE = 'human_manual'
 SOURCE_ID = r'[a-z0-9][a-z0-9-]{0,62}'
 BASE_REF = r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}'
 MAX_SOURCES = 32
@@ -159,7 +166,8 @@ class Forge:
         self.repair = None
         if 'publish_policy' in settings:
             policy = settings['publish_policy']
-            check(isinstance(policy, dict) and isinstance(policy.get('base'), str)
+            check(isinstance(policy, dict) and 'workflow_draft' not in policy
+                  and isinstance(policy.get('base'), str)
                   and re.fullmatch(OID, policy['base']), 'invalid publish base')
             rules = policy.get('protected_paths')
             check(isinstance(rules, list) and 0 < len(rules) <= 128
@@ -192,6 +200,18 @@ class Forge:
                   and isinstance(pin['head'], str) and re.fullmatch(OID, pin['head']),
                   'invalid PR revision scope')
             self.branch = pin['branch']
+        self.workflow_draft = parse_workflow_draft(
+            settings.get('workflow_draft'),
+            repo=self.repo,
+            base_ref=self.base,
+            branch=self.branch,
+            expires=self.expires,
+            policy_base=self.policy_base,
+        )
+        self._workflow_draft_used = False
+        if self.workflow_draft is not None:
+            check(self.revision is None and self.repair is None and not self.allow_open_revision,
+                  'workflow draft is limited to a single new draft PR')
         mirror_dir = settings.get('mirror_dir')
         if mirror_dir is not None:
             check(isinstance(mirror_dir, str) and bool(mirror_dir) and '\0' not in mirror_dir,
@@ -706,8 +726,11 @@ class Forge:
             return self.source_pr(req, pack)
         if action == 'tooling':
             return self.tooling_deliver(req, pack)
-        check('id' not in req and 'number' not in req and 'expected_sha' not in req, 'request refused')
+        check('id' not in req and 'number' not in req and 'expected_sha' not in req
+              and 'workflow_draft' not in req, 'request refused')
         number = req.get('pr')
+        if self.workflow_draft is not None:
+            check(number is None, 'workflow draft is limited to a single new draft PR')
         if self.revision is not None and (number is not None or action != 'status'):
             check(number == self.revision['number'], 'expected the assigned revision PR')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
@@ -725,8 +748,17 @@ class Forge:
                 info = dict(info, sources=sorted(self.sources))
             if self.pinned_prs:
                 info = dict(info, source_prs={str(n): dict(p) for n, p in sorted(self.pinned_prs.items())})
+            if self.workflow_draft is not None:
+                info = dict(info, workflow_draft={
+                    'path': self.workflow_draft['path'],
+                    'base': self.workflow_draft['base'],
+                    'merge_mode': self.workflow_draft['merge_mode'],
+                })
             return dict(info, tooling=[TOOLING_ID]) if self.tooling else info
         check(action in ('checkout', 'publish'))
+        if action == 'publish' and self.workflow_draft is not None:
+            check(not self._workflow_draft_used, 'workflow draft scope already used')
+            check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired')
         source = branch if number is not None else self.base
         head = self.fetch(source)
         check(parent is None or parent == head, 'draft branch moved')
@@ -735,6 +767,8 @@ class Forge:
             check(0 < pack.tell() <= MAX_PACK, 'checkout too large')
             return dict(info, head=head, source=source, size=pack.tell())
         check(req['parent'] == head, 'source moved, check out again and reapply changes')
+        if self.workflow_draft is not None:
+            check(head == self.workflow_draft['base'], 'workflow draft base moved')
         signed = self.commit(head, req, patch)
         # Re-check eligibility after preparing the commit. Never rewrite history, even on retries.
         if number is not None:
@@ -742,6 +776,11 @@ class Forge:
         else:
             check(not self.git('ls-remote', '--heads', self.url, 'refs/heads/' + branch, remote=True),
                   'run branch already exists')
+        if self.workflow_draft is not None:
+            self.live()
+            check(not self._workflow_draft_used, 'workflow draft scope already used')
+            check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired')
+            self._workflow_draft_used = True
         ref = 'refs/heads/' + branch
         # A revision is a direct child of the pinned head. Require that exact
         # old value at the remote too, including if a merge deleted the ref.
@@ -768,6 +807,65 @@ class Forge:
             current = self.pull(number)
         check(current == (branch, signed), 'draft head did not match push')
 
+    def _check_workflow_case_collisions(self, tree, target_path):
+        top = self.git('ls-tree', '-z', '--name-only', tree)
+        for name in top.split(b'\0'):
+            if name and name.lower() == b'.github':
+                check(name == b'.github', 'ambiguous workflow path')
+        github_entries = self.git('ls-tree', '-z', '--name-only', tree, '--', '.github/')
+        for name in github_entries.split(b'\0'):
+            if name and name.lower() == b'.github/workflows':
+                check(name == b'.github/workflows', 'ambiguous workflow path')
+        wf_entries = self.git('ls-tree', '-z', '--name-only', tree, '--', '.github/workflows/')
+        target_lower = target_path.lower().encode('ascii')
+        target_exact = target_path.encode('ascii')
+        for name in wf_entries.split(b'\0'):
+            if name and name.lower() == target_lower:
+                check(name == target_exact, 'ambiguous workflow path')
+
+    def check_workflow_draft(self, head, tree):
+        wf = self.workflow_draft
+        check(wf is not None, 'workflow draft not authorized')
+        check(not self._workflow_draft_used, 'workflow draft scope already used')
+        check(time.time() < wf['expires'], 'workflow draft scope expired')
+        check(head == wf['base'], 'workflow draft base moved')
+        raw = self.git('diff-tree', '--no-renames', '--raw', '-r', '-z', wf['base'], tree)
+        parts = raw.split(b'\0')
+        check(len(parts) == 3 and parts[2] == b'', 'workflow draft must change only the authorized workflow path')
+        match = re.fullmatch(rb':([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([A-Z])', parts[0])
+        check(match is not None, 'unsupported workflow draft diff')
+        old_mode, new_mode, old_oid, new_oid, status = match.groups()
+        check(parts[1] == wf['path'].encode('ascii'), 'workflow draft path mismatch')
+        if status == b'A':
+            check(old_mode == b'000000' and new_mode == b'100644' and old_oid == b'0' * 40,
+                  'workflow draft must be a regular 100644 file')
+        elif status == b'M':
+            check(old_mode == b'100644' and new_mode == b'100644' and old_oid != new_oid,
+                  'workflow draft must be a regular 100644 file without mode change')
+        else:
+            raise Refused('workflow draft only allows regular file addition or update')
+        self._check_workflow_case_collisions(tree, wf['path'])
+        oid_str = new_oid.decode('ascii')
+        size_text = self.git('cat-file', '-s', oid_str).decode('ascii').strip()
+        check(size_text.isdecimal() and 0 < int(size_text) <= MAX_WORKFLOW_BYTES,
+              'workflow draft content empty or too large')
+        blob = self.git('cat-file', 'blob', oid_str)
+        check(0 < len(blob) <= MAX_WORKFLOW_BYTES
+              and hashlib.sha256(blob).hexdigest() == wf['content_sha256'],
+              'workflow draft content mismatch')
+        template_path = wf.get('template_path')
+        if template_path is not None:
+            tpl_listing = self.git('ls-tree', '-z', wf['base'], '--', template_path)
+            tpl_parts = tpl_listing.split(b'\0')
+            check(len(tpl_parts) == 2 and tpl_parts[1] == b'', 'workflow draft template missing in base')
+            tpl_match = re.fullmatch(rb'100644 blob ([0-9a-f]{40})\t(.+)', tpl_parts[0])
+            check(tpl_match is not None and tpl_match[2] == template_path.encode('ascii'),
+                  'workflow draft template must be a regular 100644 file in base')
+            tpl_oid = tpl_match[1].decode('ascii')
+            check(tpl_oid == oid_str, 'workflow draft content does not match base template')
+            tpl_blob = self.git('cat-file', 'blob', tpl_oid)
+            check(tpl_blob == blob, 'workflow draft content does not match base template')
+
     def check_policy(self, head, tree):
         if self.policy_base is None:
             return
@@ -775,9 +873,12 @@ class Forge:
         # controller base so a follow-up can restore a previously rejected edit.
         if head != self.policy_base:
             self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, self.policy_base, remote=True)
+        allowed_workflow = self.workflow_draft['path'].encode('ascii') if self.workflow_draft is not None else None
         changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', self.policy_base, tree)
         for path in changed.split(b'\0'):
             if not path:
+                continue
+            if allowed_workflow is not None and path == allowed_workflow:
                 continue
             if path.endswith(b'/AGENTS.md') or path == b'AGENTS.md':
                 raise Refused('protected AGENTS.md change; restore agent instructions to the Order Up base')
@@ -794,13 +895,82 @@ class Forge:
         self.git('apply', '--cached', '--binary', '--whitespace=nowarn', '-', data=patch)
         tree = self.git('write-tree').decode().strip()
         check(tree == req['tree'], 'staged tree did not match')
-        changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', head, tree)
-        check(changed and not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
-                                  for p in changed.split(b'\0')), 'empty or restricted changes')
+        if self.workflow_draft is not None:
+            self.check_workflow_draft(head, tree)
+        else:
+            changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', head, tree)
+            check(changed and not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
+                                      for p in changed.split(b'\0')), 'empty or restricted changes')
         self.check_policy(head, tree)
         signer = self.git('var', 'GIT_COMMITTER_IDENT').decode().rsplit(' ', 2)[0]
         body = message.strip() + '\n\nSigned-off-by: ' + signer + '\n'
         return self.git('commit-tree', '-S', tree, '-p', head, data=body.encode()).decode().strip()
+
+
+def _valid_template_path(path):
+    if not (isinstance(path, str) and re.fullmatch(TEMPLATE_PATH, path, re.ASCII)):
+        return False
+    if path.startswith('/') or path.endswith('/') or '//' in path:
+        return False
+    parts = path.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    return parts[0].lower() not in ('.git', '.github', '.gitmodules')
+
+
+def parse_workflow_draft(raw, *, repo, base_ref, branch, expires, policy_base=None):
+    """Validate an owner-authorized, single-draft workflow scope. Absent means denied."""
+    if raw is None:
+        return None
+    check(isinstance(raw, dict), 'invalid workflow draft scope')
+    required = {'repository', 'base_ref', 'base', 'path', 'content_sha256',
+                'run', 'branch', 'owner', 'expires', 'merge_mode'}
+    optional = {'template_path'}
+    check(required <= set(raw) <= required | optional, 'invalid workflow draft scope')
+    check(isinstance(raw['repository'], str) and re.fullmatch(REPO, raw['repository'], re.ASCII)
+          and not any(part in ('.', '..') for part in raw['repository'].split('/'))
+          and raw['repository'] == repo, 'workflow draft repository mismatch')
+    check(isinstance(raw['base_ref'], str) and re.fullmatch(BASE_REF, raw['base_ref'], re.ASCII)
+          and '..' not in raw['base_ref'] and '//' not in raw['base_ref']
+          and not raw['base_ref'].endswith(('/', '.lock'))
+          and raw['base_ref'] == base_ref, 'workflow draft base ref mismatch')
+    check(isinstance(raw['base'], str) and re.fullmatch(OID, raw['base']),
+          'invalid workflow draft base')
+    if policy_base is not None:
+        check(raw['base'] == policy_base, 'workflow draft base does not match publish policy')
+    path = raw['path']
+    check(isinstance(path, str) and '..' not in path and re.fullmatch(WORKFLOW_PATH, path, re.ASCII),
+          'invalid workflow draft path')
+    check(isinstance(raw['content_sha256'], str) and re.fullmatch(SHA256, raw['content_sha256']),
+          'invalid workflow draft content digest')
+    check(isinstance(raw['run'], str) and re.fullmatch(RUN_ID, raw['run']),
+          'invalid workflow draft run')
+    expected_branch = f"order-up/pa-{raw['run'][:8]}-{raw['run'][:8]}"
+    check(isinstance(raw['branch'], str) and re.fullmatch(BRANCH, raw['branch'])
+          and raw['branch'] == branch and raw['branch'] == expected_branch,
+          'workflow draft branch mismatch')
+    check(isinstance(raw['owner'], str) and re.fullmatch(PUBKEY, raw['owner']),
+          'invalid workflow draft owner')
+    check(type(raw['expires']) is int and 0 < raw['expires'] <= expires,
+          'invalid workflow draft expiry')
+    check(raw['merge_mode'] == WORKFLOW_MERGE_MODE, 'unsupported workflow draft merge mode')
+    parsed = {
+        'repository': raw['repository'],
+        'base_ref': raw['base_ref'],
+        'base': raw['base'],
+        'path': path,
+        'content_sha256': raw['content_sha256'],
+        'run': raw['run'],
+        'branch': raw['branch'],
+        'owner': raw['owner'],
+        'expires': raw['expires'],
+        'merge_mode': raw['merge_mode'],
+    }
+    if 'template_path' in raw:
+        tpl = raw['template_path']
+        check(_valid_template_path(tpl) and tpl != path, 'invalid workflow draft template path')
+        parsed['template_path'] = tpl
+    return parsed
 
 
 def parse_sources(raw):

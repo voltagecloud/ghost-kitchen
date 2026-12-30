@@ -808,6 +808,67 @@ for the #1344 reissue and #1347 integration run; nothing is enabled here.
 - Helm: add the private `tooling` entry described above. No image path is needed.
 - Terraform PRs stay untouched; the replacement for #1344 is a separate publish.
 
+#### Scoped owner-authorized workflow drafts (disabled by default)
+
+Ordinary isolated jobs always refuse edits to `.github/workflows/` and
+`.gitmodules`. `job-git.py` includes a fail-closed validator
+(`parse_workflow_draft` and `Forge.check_workflow_draft`) for a narrowly scoped,
+owner-authorized single workflow draft, while `profile.py` keeps live workflow
+publication disabled until the trusted controller and Sandbox manager
+integration lands.
+
+- **Single-owner human manual merge semantics:** Human manual merge is the only
+  human review step this class of PR requires (`merge_mode: "human_manual"`).
+  The same owner who authorizes the task can press Merge. There is no second
+  human reviewer, no new GitHub `APPROVED` review requirement, and no separate
+  approval ceremony. Existing branch protections, required checks, automated
+  review, and repository rules stay intact; auto-merge, automatic landing, bot
+  merge, and admin bypass remain disallowed.
+- **Security boundaries:** Pushes to `.github/workflows/` can execute GitHub
+  Actions before merge, so manual merge never grants permission to push
+  arbitrary workflow code. There is no blanket workflow capability. Untrusted
+  job text, environment variables, `ORDER_UP_PUBLISH_POLICY`, and tool flags
+  cannot establish authority.
+- **Exact signer enforcement (`job-git.py`):** When a verified `workflow_draft`
+  scope is supplied by the trusted provider launcher, it binds `repository`,
+  `base_ref`, pinned `base` commit, exact `path` (regular `100644` directly
+  under `.github/workflows/` ending in `.yaml` or `.yml`, no subdirectories or
+  case collisions), exact `content_sha256`, optional `template_path` (a regular
+  `100644` inert template in `base` that must be byte-identical to the staged
+  workflow), full `run` UUID, assigned `branch`, authorizing `owner` pubkey,
+  `expires` (bounded by the job grant), and `merge_mode` (`"human_manual"`).
+  Publication is limited to a single new draft PR (`draft=True`); revisions,
+  repairs, open-PR updates, replays, stale bases, expired scopes, mixed
+  changes, deletions, mode changes, symlinks, gitlinks, `.gitmodules`, and
+  other protected paths are refused before signing or pushing by comparing the
+  full proposed tree against the pinned `base`.
+- **Activation prerequisites (remaining integration gaps):**
+  1. **Controller (`tee8z/order-up`):** Issue an owner-authenticated workflow
+     draft scope at task launch binding all fields above; allow only that exact
+     verified workflow file past Order Up's separate `.github/` protection
+     (keeping all other `.github/` edits denied); classify the resulting PR as
+     manual-merge-only on its exact verified head and exclude it from all
+     automated merge / auto-merge / bot-merge paths without adding a second
+     human reviewer or extra `APPROVED` review gate.
+  2. **Sandbox manager (`voltagecloud/ghost-kitchen`):** Verify the
+     authenticated owner scope at direct-job launch
+     (`crates/buzz-sandbox-reaper/src/direct_jobs.rs` / `job_binding.rs`,
+     `crates/buzz-acp/src/job_env.rs`,
+     `crates/buzz-backend-kubernetes/src/provider.rs`), bind `owner` to the
+     enrolled developer profile's `owner_pubkey` and assigned run scope, strip
+     any caller-supplied `BUZZ_JOB_EVENT_WORKFLOW_DRAFT`, and deliver the
+     verified scope only to the provider container.
+  3. **Operator opt-in & launcher wiring:** Add explicit per-project operator
+     opt-in in root-owned `/etc/buzz-agent/job-repositories.json` and update
+     `profile.py` to pass the verified scope to `buzz-job-git serve` only when
+     both operator opt-in and manager-verified owner scope are present.
+- **Rollback:** Remove the operator opt-in from `job-repositories.json` (or
+  disable scope issuance in the controller) and start new jobs. Any in-flight
+  scope cannot be replayed after a single publish and ends at `expires`.
+- **Offline tests:** `test-job-git-workflow.py` (with `JOB_GIT_UNDER_TEST`) and
+  `test_workflow_draft_stays_disabled_until_trusted_integration` in
+  `test-tool-isolation.py`.
+
 ### Depot build cache
 
 Every developer's agents share one Depot organization token, kept in the development vault.
