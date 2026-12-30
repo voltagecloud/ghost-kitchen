@@ -429,6 +429,39 @@ with tempfile.TemporaryDirectory() as tmp:
     reason = assert_refused_without_side_effects(case_forge, req, data, remote)
     assert 'ambiguous workflow path' in reason
 
+    # 10b. Case-colliding directory under .github/workflows/ (BUILD.yml/notes.txt vs build.yml) is refused.
+    dir_repo = root / 'dir-collision-source'
+    dir_repo.mkdir()
+    git(dir_repo, 'init', '-b', 'main')
+    commit_file(dir_repo, 'templates/ci-build.yml', template_bytes, mode=0o644)
+    commit_file(dir_repo, '.github/workflows/BUILD.yml/notes.txt', 'notes\n', mode=0o644)
+    dir_base_oid = git(dir_repo, 'rev-parse', 'HEAD').decode().strip()
+    dir_remote = root / 'dir-collision-origin'
+    git(root, 'clone', '--bare', str(dir_repo), str(dir_remote))
+    run_dir_case = '99999999-aaaa-4999-8aaa-999999999999'
+    branch_dir_case = 'order-up/pa-99999999-99999999'
+    dir_forge = make_forge(
+        make_scope(base=dir_base_oid, path='.github/workflows/build.yml', run=run_dir_case, branch=branch_dir_case),
+        branch_name=branch_dir_case,
+        include_policy=False,
+        extra_settings={
+            'publish_policy': dict(
+                base=dir_base_oid,
+                protected_paths=['.github/', 'AGENTS.md', 'scripts/'],
+            )
+        },
+    )
+    dir_forge.remote = dir_remote
+    dir_forge.url = dir_remote.as_uri()
+    dir_work = root / 'dir-case-work'
+    dir_head = checkout(dir_forge, dir_work)
+    assert dir_head == dir_base_oid
+    (dir_work / '.github/workflows/build.yml').write_bytes(template_bytes)
+    git(dir_work, 'add', '.github/workflows/build.yml')
+    req, data = stage_publish_request(dir_work, dir_head)
+    reason = assert_refused_without_side_effects(dir_forge, req, data, dir_remote)
+    assert 'ambiguous workflow path' in reason
+
     # 11. Expired workflow_draft scope (while outer grant is still valid) is refused before fetch/commit/push.
     run_exp = '77777777-aaaa-4777-8aaa-777777777777'
     branch_exp = 'order-up/pa-77777777-77777777'

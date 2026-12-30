@@ -816,7 +816,7 @@ class Forge:
         for name in github_entries.split(b'\0'):
             if name and name.lower() == b'.github/workflows':
                 check(name == b'.github/workflows', 'ambiguous workflow path')
-        wf_entries = self.git('ls-tree', '-r', '-z', '--name-only', tree, '--', '.github/workflows')
+        wf_entries = self.git('ls-tree', '-z', '--name-only', tree, '--', '.github/workflows/')
         target_lower = target_path.lower().encode('ascii')
         target_exact = target_path.encode('ascii')
         for name in wf_entries.split(b'\0'):
