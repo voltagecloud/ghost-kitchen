@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -183,6 +184,7 @@ class Forge:
         check(type(allow_open) is bool, 'invalid allow_open_revision setting')
         self.allow_open_revision = allow_open
         self.revision = settings.get('revision')
+        self.revision_head = None
         if 'revision' in settings:
             pin = self.revision
             check(allow_open and self.repair is None and self.policy_base is not None
@@ -191,6 +193,8 @@ class Forge:
                   and isinstance(pin['branch'], str) and re.fullmatch(BRANCH, pin['branch'])
                   and isinstance(pin['head'], str) and re.fullmatch(OID, pin['head']),
                   'invalid PR revision scope')
+            self.revision = types.MappingProxyType(dict(pin))
+            self.revision_head = pin['head']
             self.branch = pin['branch']
         mirror_dir = settings.get('mirror_dir')
         if mirror_dir is not None:
@@ -712,8 +716,9 @@ class Forge:
             check(number == self.revision['number'], 'expected the assigned revision PR')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
         if self.revision is not None and number is not None:
-            # Pin the start of the update. confirm_push must see the new signed head.
-            check(parent == self.revision['head'], 'revision head changed; request a fresh revision')
+            # Pin the start of each update to the live expected tip for this revision.
+            # confirm_push must verify this helper's signed child before the tip advances.
+            check(parent == self.revision_head, 'revision head changed; request a fresh revision')
         if action == 'publish' and self.repair is not None:
             check(number == self.repair['number'] and branch == self.repair['branch']
                   and parent == self.repair['head'], 'expected the original rejected draft and head')
@@ -755,6 +760,8 @@ class Forge:
             except Exception:
                 raise Refused('signed branch pushed, draft creation failed') from None
         self.confirm_push(number, branch, parent, signed)
+        if self.revision is not None:
+            self.revision_head = signed
         return dict(info, status='done', head=signed, pr_url=f'https://github.com/{self.repo}/pull/{number}')
 
     def confirm_push(self, number, branch, parent, signed):
