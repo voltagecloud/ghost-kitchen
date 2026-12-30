@@ -32,6 +32,26 @@ const pendingRelease = { run: runId, approver: "tee8z", publication: "pending", 
   verification: "pending", step: "workflow guard", recovery: "Require reviewed expected_sha gate",
   workflows: [], prs: [], private_log: "must not pass through" };
 let releaseStatus = pendingRelease;
+const updatedHead = "e".repeat(40);
+let updateBranchMock = (body) => ({
+  status: 200,
+  body: JSON.stringify({
+    ok: true,
+    action: "update_branch",
+    status: "updated",
+    run_id: body.run_id,
+    confirmed: true,
+    changed: true,
+    head: updatedHead,
+    previous_head: body.head,
+    new_head: updatedHead,
+    is_draft: true,
+    requires_fresh_ci: true,
+    requires_fresh_review: true,
+    approvals_invalidated: true,
+    private_note: "must not pass through",
+  }),
+});
 const mockServer = http.createServer((req, res) => {
   const chunks = [];
   req.on("data", (chunk) => chunks.push(chunk));
@@ -165,6 +185,12 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/rpc") {
+      if (body?.action === "update_branch") {
+        const reply = updateBranchMock(body);
+        res.writeHead(reply.status, { "Content-Type": "application/json" });
+        res.end(reply.body);
+        return;
+      }
       if (body?.head === "d".repeat(40)) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Unknown inbox action: " + body.action, token: apiToken }));
@@ -434,7 +460,24 @@ try {
     assert.ok(!unsupported.content[0].text.includes(apiToken));
     assert.equal(requests.length, before + 1, "a refusal must not dispatch a fallback job");
     for (const action of ["publish_pr", "merge_pr", "resume_pr", "update_branch"]) {
-      assert.ok(!(await call("order_up_write", action, [runId, head])).isError);
+      const actionResult = await call("order_up_write", action, [runId, head]);
+      assert.ok(!actionResult.isError);
+      if (action === "update_branch") {
+        assert.deepEqual(JSON.parse(actionResult.content[0].text), {
+          ok: true,
+          action: "update_branch",
+          run_id: runId,
+          confirmed: true,
+          changed: true,
+          head: updatedHead,
+          previous_head: head,
+          new_head: updatedHead,
+          is_draft: true,
+          requires_fresh_ci: true,
+          requires_fresh_review: true,
+          approvals_invalidated: true,
+        });
+      }
       const req = requests.at(-1);
       assert.equal(req.url, "/api/v1/rpc");
       assert.equal(req.method, "POST");
@@ -457,6 +500,124 @@ try {
       }
       assert.ok((await call("order_up_write", action, [runId, head], '{"owner":"someone"}')).isError);
       assert.equal(requests.length, count);
+    }
+    updateBranchMock = (body) => ({
+      status: 200,
+      body: JSON.stringify({
+        ok: true,
+        action: "update_branch",
+        status: "up_to_date",
+        run_id: body.run_id,
+        confirmed: true,
+        changed: false,
+        head: body.head,
+        new_head: body.head,
+        is_draft: false,
+        requires_fresh_ci: false,
+        requires_fresh_review: false,
+        approvals_invalidated: false,
+      }),
+    });
+    const upToDate = await call("order_up_write", "update_branch", [runId, head]);
+    assert.ok(!upToDate.isError);
+    assert.deepEqual(JSON.parse(upToDate.content[0].text), {
+      ok: true,
+      action: "update_branch",
+      run_id: runId,
+      confirmed: true,
+      changed: false,
+      head,
+      new_head: head,
+      is_draft: false,
+      requires_fresh_ci: false,
+      requires_fresh_review: false,
+      approvals_invalidated: false,
+    });
+    const hostileUpdateResponses = [
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "pending", run_id: runId, confirmed: false, changed: false,
+        head, previous_head: head, new_head: null, is_draft: true,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: false,
+      }), pattern: /pending confirmation/ },
+      { status: 202, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /unconfirmed HTTP 202/ },
+      { status: 409, body: JSON.stringify({ error: "SENSITIVE_UPSTREAM_BODY", token: apiToken }), pattern: /HTTP 409/ },
+      { status: 200, body: "not-json", pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", run_id: agentId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId, confirmed: true, changed: false,
+        head, previous_head: head, new_head: head, is_draft: false,
+        requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", run_id: runId, confirmed: true, changed: true,
+        head, previous_head: head, new_head: head, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: null, run_id: runId, confirmed: true, changed: false,
+        head, new_head: head, is_draft: false,
+        requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "queued", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", run_id: runId, confirmed: true, changed: true,
+        head: updatedHead, previous_head: head, new_head: updatedHead, is_draft: false,
+        requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+        error: "SENSITIVE_UPSTREAM_BODY", token: apiToken,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId, confirmed: true, changed: false,
+        head, new_head: head, is_draft: false,
+        requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
+        errors: ["SENSITIVE_UPSTREAM_BODY", apiToken],
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", operation: "merge_pr", run_id: runId,
+        confirmed: true, changed: true, head: updatedHead, previous_head: head, new_head: updatedHead,
+        is_draft: false, requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "updated", state: "pending", run_id: runId,
+        confirmed: true, changed: true, head: updatedHead, previous_head: head, new_head: updatedHead,
+        is_draft: false, requires_fresh_ci: true, requires_fresh_review: true, approvals_invalidated: true,
+      }), pattern: /Invalid Order Up update_branch response/ },
+      { status: 200, body: JSON.stringify({
+        ok: true, action: "update_branch", status: "up_to_date", run_id: runId,
+        confirmed: true, changed: false, head, new_head: head,
+        is_draft: false, draft: true, requires_fresh_ci: false, requires_fresh_review: false, approvals_invalidated: false,
+      }), pattern: /Invalid Order Up update_branch response/ },
+    ];
+    for (const hostile of hostileUpdateResponses) {
+      const beforeUpdate = requests.length;
+      updateBranchMock = () => hostile;
+      const failed = await call("order_up_write", "update_branch", [runId, head]);
+      assert.equal(failed.isError, true);
+      assert.match(failed.content[0].text, hostile.pattern);
+      assert.ok(!failed.content[0].text.includes("SENSITIVE_UPSTREAM_BODY"));
+      assert.ok(!failed.content[0].text.includes(apiToken));
+      assert.equal(requests.length, beforeUpdate + 1, "update_branch must not retry");
     }
     const writeTool = list.tools.find((t) => t.name === "order_up_write");
     assert.ok(writeTool.description.includes("update_branch"));

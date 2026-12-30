@@ -76,3 +76,111 @@ export function draftRequest(operation, args, text, uuidPattern) {
   }
   return { ...request, body_sha256: edit.body_sha256, old_text: edit.old_text, new_text: edit.new_text };
 }
+
+const lowercaseUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const lowercaseSha = /^[0-9a-f]{40}$/;
+
+export function updateBranchResult(raw, expectedRunId, expectedHead, statusCode = 200) {
+  if (typeof expectedRunId !== "string" || !lowercaseUuid.test(expectedRunId) ||
+      expectedRunId === "00000000-0000-0000-0000-000000000000" ||
+      typeof expectedHead !== "string" || !lowercaseSha.test(expectedHead)) {
+    throw new Error("Invalid Order Up update_branch request state.");
+  }
+  if (!Number.isInteger(statusCode) || statusCode < 200 || statusCode >= 300) {
+    const code = Number.isInteger(statusCode) ? statusCode : "unknown";
+    throw new Error(`Order Up update_branch failed (HTTP ${code}). Check PR state with run_pr before retrying.`);
+  }
+  if (statusCode !== 200) {
+    throw new Error(`Order Up update_branch returned unconfirmed HTTP ${statusCode}. Check PR state with run_pr before retrying.`);
+  }
+  const invalid = () => {
+    throw new Error("Invalid Order Up update_branch response. Check PR state with run_pr before retrying.");
+  };
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { invalid(); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) invalid();
+  const has = (key) => Object.hasOwn(parsed, key);
+  const {
+    ok, action, run_id, is_draft, confirmed, changed,
+    head, previous_head, new_head,
+    requires_fresh_ci, requires_fresh_review, approvals_invalidated,
+  } = parsed;
+  if (ok !== true || action !== "update_branch" || run_id !== expectedRunId ||
+      typeof is_draft !== "boolean" ||
+      typeof confirmed !== "boolean" || typeof changed !== "boolean" ||
+      typeof requires_fresh_ci !== "boolean" ||
+      typeof requires_fresh_review !== "boolean" ||
+      typeof approvals_invalidated !== "boolean" ||
+      (has("error") && parsed.error !== null) ||
+      (has("errors") && parsed.errors !== null) ||
+      (has("operation") && parsed.operation !== "update_branch") ||
+      (has("draft") && parsed.draft !== is_draft)) {
+    invalid();
+  }
+  const checkStatus = (expected) => {
+    if (!has("status") || parsed.status !== expected) invalid();
+    if (has("state") && parsed.state !== expected) invalid();
+  };
+  if (!confirmed && !changed) {
+    checkStatus("pending");
+    if (head !== expectedHead ||
+        !has("previous_head") || previous_head !== expectedHead ||
+        !has("new_head") || new_head !== null ||
+        requires_fresh_ci !== true ||
+        requires_fresh_review !== true ||
+        approvals_invalidated !== false) {
+      invalid();
+    }
+    throw new Error("Order Up update_branch is pending confirmation. Check PR state with run_pr before retrying; do not repeat the write.");
+  }
+  if (confirmed && !changed) {
+    checkStatus("up_to_date");
+    if (head !== expectedHead ||
+        !has("new_head") || new_head !== expectedHead ||
+        has("previous_head") ||
+        requires_fresh_ci !== false ||
+        requires_fresh_review !== false ||
+        approvals_invalidated !== false) {
+      invalid();
+    }
+    return JSON.stringify({
+      ok: true,
+      action: "update_branch",
+      run_id: expectedRunId,
+      confirmed: true,
+      changed: false,
+      head: expectedHead,
+      new_head: expectedHead,
+      is_draft,
+      requires_fresh_ci: false,
+      requires_fresh_review: false,
+      approvals_invalidated: false,
+    });
+  }
+  if (confirmed && changed) {
+    checkStatus("updated");
+    if (typeof head !== "string" || !lowercaseSha.test(head) || head === expectedHead ||
+        !has("new_head") || new_head !== head ||
+        !has("previous_head") || previous_head !== expectedHead ||
+        requires_fresh_ci !== true ||
+        requires_fresh_review !== true ||
+        approvals_invalidated !== true) {
+      invalid();
+    }
+    return JSON.stringify({
+      ok: true,
+      action: "update_branch",
+      run_id: expectedRunId,
+      confirmed: true,
+      changed: true,
+      head,
+      previous_head: expectedHead,
+      new_head: head,
+      is_draft,
+      requires_fresh_ci: true,
+      requires_fresh_review: true,
+      approvals_invalidated: true,
+    });
+  }
+  invalid();
+}
