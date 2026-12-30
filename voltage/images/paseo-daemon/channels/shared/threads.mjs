@@ -383,11 +383,16 @@ export function sessionIdOf(handle) {
   return typeof id === "string" ? id : handle?.sessionId;
 }
 
-export const isOrderUpExpediterText = (content) =>
-  typeof content === "string" &&
-  (content.startsWith("You are the **Order Up Expediter** thread") ||
-    content.startsWith("**Order Up Expediter** (") ||
-    content.startsWith("Order Up Expediter ·"));
+export const isOrderUpExpediterText = (content) => {
+  if (typeof content !== "string") return false;
+  const lower = content.toLowerCase();
+  return (
+    lower.startsWith("[order up expediter ·") ||
+    lower.startsWith("you are the **order up expediter** thread") ||
+    lower.startsWith("**order up expediter** (") ||
+    lower.startsWith("order up expediter ·")
+  );
+};
 
 export const isOrderUpWorkerText = (content) =>
   typeof content === "string" &&

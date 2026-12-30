@@ -10,7 +10,8 @@ import { enqueueBinding } from "./channels/server/handoffs.mjs";
 import { createThreads } from "./channels/server/threads.mjs";
 import { THREAD_KEY, WAITING_KEY, summarizeHandoff } from "./channels/shared/handoffs.mjs";
 import {
-  CHANNEL_KEY, PROVIDER, channelOf, completeMention, extractMentions, mentionOptions, mentionSuggestions, mentionText,
+  CHANNEL_KEY, PROVIDER, channelOf, completeMention, extractMentions, isOrderUpExpediterText, isOrderUpWorkerText,
+  mentionOptions, mentionSuggestions, mentionText,
   insertableMembers, profileName, resolveMentions, stripCodeRegions, typedMention,
 } from "./channels/shared/threads.mjs";
 
@@ -1298,3 +1299,19 @@ console.log("test-threads: ok");
   assert.deepEqual(skipped, { agentId: null, imported: false, background: true });
   assert.equal(f2.imports.length, 0, "owner-authored Order Up worker thread must not auto-import into foreground");
 }
+
+test("isOrderUpExpediterText matches Order Up's bracketed digest header and handoff prompts", () => {
+  for (const sample of [
+    "[Order Up Expediter · shadow mode · ts=1735500000]\nWorkstream state: 1 driving",
+    "[order up expediter · active mode · ts=1735500000]",
+    "You are the **Order Up Expediter** thread for this builder.",
+    "**Order Up Expediter** (shadow mode)",
+    "Order Up Expediter · shadow sweep",
+  ]) {
+    assert.equal(isOrderUpExpediterText(sample), true, sample);
+    assert.equal(isOrderUpWorkerText(sample), true, sample);
+  }
+  for (const ordinary of ["", "Hello team", "Discussing Order Up Expediter design", null, undefined]) {
+    assert.equal(isOrderUpExpediterText(ordinary), false, String(ordinary));
+  }
+});

@@ -594,7 +594,13 @@ export function createBoardLinkedRunsHook({
     const parentsByRoute = useMemo(() => selectUniqueThreadParents(agentGroups), [agentGroups]);
 
     const targets = useMemo<LinkedReadInput[]>(() => {
-      if (!activity || activity.status !== "live" || !activity.viewer || !activity.marker?.epoch) {
+      if (
+        !activity ||
+        activity.linkedRunSource === false ||
+        activity.status !== "live" ||
+        !activity.viewer ||
+        !activity.marker?.epoch
+      ) {
         return [];
       }
       const list: LinkedReadInput[] = [];
@@ -651,6 +657,9 @@ export function createBoardLinkedRunsHook({
     }, [readStream]);
 
     return useMemo(() => {
+      if (activity?.linkedRunSource === false) {
+        return NO_FEED;
+      }
       if (targets.length === 0) {
         return runOpenError ? { linkedBindings: null, runOpeners: EMPTY_OPENERS, runOpenError } : EMPTY_RESULT;
       }
