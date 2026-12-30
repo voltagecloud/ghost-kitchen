@@ -33,6 +33,9 @@ test -s Cargo.lock
 test -s plugin/paseo-plugin.json
 jq -e '.requirements.app | type == "string" and length > 0' plugin/paseo-plugin.json >/dev/null
 cp -a plugin/paseo-plugin.json plugin/OVERVIEW.md plugin/index.client.tsx plugin/index.server.ts plugin/client plugin/server plugin/shared "$out/plugin/"
+if [ -d plugin/assets ]; then
+  cp -a plugin/assets "$out/plugin/"
+fi
 sh "$wrapper" cargo build --locked --release -p order-up-server --bin order-up-server
 install -m 0755 -s target/release/order-up-server "$out/bin/order-up-server"
 readelf -l "$out/bin/order-up-server" > headers
