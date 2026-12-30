@@ -335,7 +335,7 @@ async function executeOrderUp(name, input, signal) {
     conversationOrigin();
     method = "POST";
     reqPath = "/api/v1/rpc";
-    body = updateBranchRequest(args, text, uuidPattern);
+    body = updateBranchRequest(args, text);
     extraHeaders["X-Order-Up-Origin-Context"] = orderUpOriginContext;
     extraHeaders["X-Order-Up-Origin-Proof"] = orderUpOriginProof;
     postProcess = (raw, status) => updateBranchResponse(raw, status, body.head, body.run_id);

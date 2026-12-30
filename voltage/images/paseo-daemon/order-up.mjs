@@ -1,7 +1,12 @@
 import { accessSync, constants, readFileSync } from "node:fs";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CANONICAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
+
+function isCanonicalNonNilUuid(value) {
+  return typeof value === "string" && CANONICAL_UUID_PATTERN.test(value) && value !== NIL_UUID;
+}
 
 export function parseConversationOrigin(context, proof) {
   if (typeof proof === "string" && /^[0-9a-f]{64}$/.test(proof) && typeof context === "string" && context) {
@@ -15,9 +20,9 @@ export function parseConversationOrigin(context, proof) {
   throw new Error("Order Up conversation binding unavailable. Reopen the original conversation.");
 }
 
-export function updateBranchRequest(args, text, uuidPattern = UUID_PATTERN) {
+export function updateBranchRequest(args, text) {
   if (!Array.isArray(args) || args.length !== 2 || text !== undefined ||
-      typeof args[0] !== "string" || !uuidPattern.test(args[0]) ||
+      !isCanonicalNonNilUuid(args[0]) ||
       typeof args[1] !== "string" || !SHA_PATTERN.test(args[1])) {
     throw new Error("update_branch requires [original run UUID, full lowercase commit SHA] without text");
   }
@@ -33,7 +38,7 @@ export function updateBranchResponse(raw, status = 200, expectedHead, expectedRu
   };
   if ((status !== 200 && status !== 202) ||
       typeof expectedHead !== "string" || !SHA_PATTERN.test(expectedHead) ||
-      (expectedRunId !== undefined && (typeof expectedRunId !== "string" || !UUID_PATTERN.test(expectedRunId))) ||
+      !isCanonicalNonNilUuid(expectedRunId) ||
       typeof raw !== "string") {
     invalid();
   }
@@ -45,69 +50,96 @@ export function updateBranchResponse(raw, status = 200, expectedHead, expectedRu
       (parsed.errors !== undefined && parsed.errors !== null)) {
     refused();
   }
-  if (parsed.ok !== undefined && parsed.ok !== true) invalid();
-  if (parsed.action !== undefined && parsed.action !== "update_branch") invalid();
+  if (parsed.ok !== true || parsed.action !== "update_branch") invalid();
   if (parsed.operation !== undefined && parsed.operation !== "update_branch") invalid();
-  if (parsed.run_id !== undefined) {
-    if (typeof parsed.run_id !== "string" || !UUID_PATTERN.test(parsed.run_id) ||
-        (expectedRunId !== undefined && parsed.run_id !== expectedRunId)) {
-      invalid();
-    }
-  }
-  if (parsed.head !== undefined && parsed.head !== null &&
-      (typeof parsed.head !== "string" || !SHA_PATTERN.test(parsed.head))) {
+  if (!isCanonicalNonNilUuid(parsed.run_id) || parsed.run_id !== expectedRunId) invalid();
+  if (typeof parsed.is_draft !== "boolean") invalid();
+  if (parsed.draft !== undefined && parsed.draft !== parsed.is_draft) invalid();
+  if (typeof parsed.confirmed !== "boolean" ||
+      typeof parsed.changed !== "boolean" ||
+      typeof parsed.requires_fresh_ci !== "boolean" ||
+      typeof parsed.requires_fresh_review !== "boolean" ||
+      typeof parsed.approvals_invalidated !== "boolean") {
     invalid();
   }
-  if (parsed.draft !== undefined && typeof parsed.draft !== "boolean") invalid();
-  const hasStatus = parsed.status !== undefined;
-  const hasState = parsed.state !== undefined;
-  if (hasStatus && (typeof parsed.status !== "string" || !parsed.status.trim())) invalid();
-  if (hasState && (typeof parsed.state !== "string" || !parsed.state.trim())) invalid();
-  if (hasStatus && hasState && parsed.status !== parsed.state) invalid();
-  const outcome = hasStatus ? parsed.status : parsed.state;
-  const runId = parsed.run_id;
+  if (typeof parsed.head !== "string" || !SHA_PATTERN.test(parsed.head)) invalid();
+  if (parsed.previous_head !== undefined &&
+      (typeof parsed.previous_head !== "string" || !SHA_PATTERN.test(parsed.previous_head))) {
+    invalid();
+  }
+  if (parsed.new_head !== null &&
+      (typeof parsed.new_head !== "string" || !SHA_PATTERN.test(parsed.new_head))) {
+    invalid();
+  }
+  if (typeof parsed.status !== "string" || !parsed.status.trim()) invalid();
+  if (parsed.state !== undefined && parsed.state !== parsed.status) invalid();
 
-  const pendingResult = () => JSON.stringify({
+  const base = {
     ok: true,
     action: "update_branch",
-    ...(runId ? { run_id: runId } : {}),
-    status: "pending",
-    message: "Update branch request accepted and pending; recheck run_pr to confirm the branch head.",
-  });
+    run_id: parsed.run_id,
+    status: parsed.status,
+    head: parsed.head,
+    new_head: parsed.new_head,
+    is_draft: parsed.is_draft,
+    confirmed: parsed.confirmed,
+    changed: parsed.changed,
+    requires_fresh_ci: parsed.requires_fresh_ci,
+    requires_fresh_review: parsed.requires_fresh_review,
+    approvals_invalidated: parsed.approvals_invalidated,
+  };
 
-  if (status === 202) {
-    if (outcome !== undefined && outcome !== "pending" && outcome !== "accepted") invalid();
-    if (outcome === undefined && parsed.ok !== true) invalid();
-    if (parsed.head !== undefined && parsed.head !== null && parsed.head !== expectedHead) invalid();
-    return pendingResult();
-  }
-
-  if (outcome === "pending" || outcome === "accepted") {
-    if (parsed.head !== undefined && parsed.head !== null && parsed.head !== expectedHead) invalid();
-    return pendingResult();
-  }
-  if (outcome === "updated") {
-    if (typeof parsed.head !== "string" || parsed.head === expectedHead) invalid();
+  if (parsed.status === "pending") {
+    if (parsed.confirmed !== false ||
+        parsed.changed !== false ||
+        parsed.previous_head !== expectedHead ||
+        parsed.head !== expectedHead ||
+        parsed.new_head !== null ||
+        parsed.requires_fresh_ci !== true ||
+        parsed.requires_fresh_review !== true ||
+        parsed.approvals_invalidated !== false) {
+      invalid();
+    }
     return JSON.stringify({
-      ok: true,
-      action: "update_branch",
-      ...(runId ? { run_id: runId } : {}),
-      status: "updated",
-      head: parsed.head,
-      ...(parsed.draft !== undefined ? { draft: parsed.draft } : {}),
+      ...base,
+      previous_head: parsed.previous_head,
+      message: "Update branch request accepted and pending; recheck run_pr to confirm the branch head.",
     });
   }
-  if (outcome === "up_to_date") {
-    if (parsed.head !== expectedHead) invalid();
+
+  if (status !== 200) invalid();
+
+  if (parsed.status === "up_to_date") {
+    if (parsed.confirmed !== true ||
+        parsed.changed !== false ||
+        parsed.previous_head !== undefined ||
+        parsed.head !== expectedHead ||
+        parsed.new_head !== expectedHead ||
+        parsed.requires_fresh_ci !== false ||
+        parsed.requires_fresh_review !== false ||
+        parsed.approvals_invalidated !== false) {
+      invalid();
+    }
+    return JSON.stringify(base);
+  }
+
+  if (parsed.status === "updated") {
+    if (parsed.confirmed !== true ||
+        parsed.changed !== true ||
+        parsed.previous_head !== expectedHead ||
+        parsed.head === expectedHead ||
+        parsed.new_head !== parsed.head ||
+        parsed.requires_fresh_ci !== true ||
+        parsed.requires_fresh_review !== true ||
+        parsed.approvals_invalidated !== true) {
+      invalid();
+    }
     return JSON.stringify({
-      ok: true,
-      action: "update_branch",
-      ...(runId ? { run_id: runId } : {}),
-      status: "up_to_date",
-      head: parsed.head,
-      ...(parsed.draft !== undefined ? { draft: parsed.draft } : {}),
+      ...base,
+      previous_head: parsed.previous_head,
     });
   }
+
   invalid();
 }
 

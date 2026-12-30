@@ -29,24 +29,37 @@ also require GitHub writes and required CI checks. The read-only example
 below rejects all four actions, including recovery. To submit a live merge,
 the controller must have `land_dry_run = false`.
 
-For `update_branch`, pass `[original run UUID, full lowercase 40-hex head SHA]`
+For `update_branch`, pass `[canonical lowercase non-nil run UUID, full lowercase 40-hex head SHA]`
 without text.
 
 - **Client validation (`tools.mjs` / `order-up.mjs`):** rejects missing or
-  malformed conversation origin proof locally before sending `POST /api/v1/rpc`
-  with `{ "action": "update_branch", "run_id": "<uuid>", "head": "<40-hex>" }`
-  and the signed `X-Order-Up-Origin-Context` / `X-Order-Up-Origin-Proof`
-  headers. No arbitrary repository, branch, owner, or URL arguments are
-  accepted, and no raw Git access is exposed to agents. On reply, the client
-  validates the response fail-closed against the requested `head` (and
-  `action`/`operation`/`run_id` when supplied), strips arbitrary upstream
-  fields, and returns sanitized errors without automatic retries. HTTP 202 and
-  `accepted`/`pending` responses normalize to `status: "pending"` with guidance
-  to recheck `run_pr` (contradictory 202 completion claims or changed heads are
-  rejected). Confirmed `status: "updated"` requires HTTP 200 and a valid
-  different full lowercase 40-hex `head`; `status: "up_to_date"` requires HTTP
-  200 and the original `head`. Empty, unknown, ambiguous, mismatched, or error
-  2xx payloads and non-2xx responses are rejected.
+  malformed conversation origin proof and non-canonical, uppercase, or nil UUIDs
+  locally before sending `POST /api/v1/rpc` with
+  `{ "action": "update_branch", "run_id": "<uuid>", "head": "<40-hex>" }` and
+  the signed `X-Order-Up-Origin-Context` / `X-Order-Up-Origin-Proof` headers. No
+  arbitrary repository, branch, owner, or URL arguments are accepted, and no raw
+  Git access is exposed to agents. On reply, the client validates the paired
+  controller contract fail-closed (`ok: true`, `action: "update_branch"`,
+  matching canonical lowercase non-nil `run_id`, `status`, `head`, `new_head`,
+  boolean `is_draft`, `confirmed`, `changed`, `requires_fresh_ci`,
+  `requires_fresh_review`, and `approvals_invalidated`, plus `previous_head`
+  when required), rejects missing or contradictory evidence and inconsistent
+  aliases (`operation`, `state`, `draft`), strips unrelated upstream fields, and
+  returns sanitized errors without automatic retries. `status: "pending"` (HTTP
+  200 or 202) requires `confirmed: false`, `changed: false`,
+  `previous_head === head === <request SHA>`, `new_head: null`,
+  `requires_fresh_ci: true`, `requires_fresh_review: true`, and
+  `approvals_invalidated: false`, with guidance to recheck `run_pr`; HTTP 202
+  and `pending` can never claim completion. Confirmed `status: "updated"`
+  requires HTTP 200, `confirmed: true`, `changed: true`,
+  `previous_head === <request SHA>`, `head === new_head` (a different full
+  lowercase 40-hex SHA), `requires_fresh_ci: true`, `requires_fresh_review: true`,
+  and `approvals_invalidated: true`. Confirmed `status: "up_to_date"` requires
+  HTTP 200, `confirmed: true`, `changed: false`, `previous_head` omitted,
+  `head === new_head === <request SHA>`, and `requires_fresh_ci`,
+  `requires_fresh_review`, and `approvals_invalidated` all `false`. Empty,
+  unknown, ambiguous, mismatched, or error 2xx payloads and non-2xx responses
+  are rejected.
 - **Controller responsibilities:** GitHub writes remain exclusively in the
   trusted controller. The controller requires a trusted run-owned same-repo PR,
   enrolled default base, and current head; rechecks effective authorization and
