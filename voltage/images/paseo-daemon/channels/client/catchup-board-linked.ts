@@ -53,6 +53,8 @@ export type VerifiedBoardBinding = {
   readonly outcome?: string | null;
   readonly updatedAt?: string | null;
   readonly prUrl?: string | null;
+  /** Affirmative open & unmerged PR evidence preserved even when non-viewer `review` grants are stripped. */
+  readonly prOpenUnmerged?: boolean;
   readonly review?: GoalRead["bindings"][number]["review"];
 };
 
@@ -344,6 +346,13 @@ function evaluateVerifiedBoardLinks({
           ? null
           : (goal.blocker ?? null);
 
+      const prUrl = sanitizeLinkForDisplay(rawBinding.prUrl);
+      const prOpenUnmerged =
+        projectedState === "succeeded" &&
+        prUrl !== null &&
+        rawBinding.review?.state === "open" &&
+        rawBinding.review?.merged === false;
+
       candidates.push({
         tKey,
         runKey,
@@ -361,7 +370,8 @@ function evaluateVerifiedBoardLinks({
           blocker,
           outcome: goal.outcome,
           updatedAt: goal.updatedAt,
-          prUrl: sanitizeLinkForDisplay(rawBinding.prUrl),
+          prUrl,
+          prOpenUnmerged,
           review: rawBinding.review?.assignee === read.viewer ? rawBinding.review : null,
         },
         goal,

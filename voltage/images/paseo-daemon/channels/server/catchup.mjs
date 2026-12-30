@@ -207,6 +207,78 @@ async function readBoundedJson(url, headers, fetchImpl, timeoutMs, maxBytes = MA
   }
 }
 
+const EXPEDITER_MODES = new Set(["shadow", "active", "off"]);
+
+function nonNegInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function resolveNonNegIntAlias(obj, camelKey, snakeKey, fallback = undefined) {
+  const hasCamel = Object.hasOwn(obj, camelKey) && obj[camelKey] !== undefined;
+  const hasSnake = Object.hasOwn(obj, snakeKey) && obj[snakeKey] !== undefined;
+  if (!hasCamel && !hasSnake) return { ok: true, value: fallback };
+  const camelVal = hasCamel ? nonNegInt(obj[camelKey]) : null;
+  const snakeVal = hasSnake ? nonNegInt(obj[snakeKey]) : null;
+  if ((hasCamel && camelVal === null) || (hasSnake && snakeVal === null)) return { ok: false };
+  if (hasCamel && hasSnake && camelVal !== snakeVal) return { ok: false };
+  return { ok: true, value: hasCamel ? camelVal : snakeVal };
+}
+
+/**
+ * Strictly parses aggregate-only Order Up Expediter summary metrics from
+ * `/api/v1/summary`. Never reads host-wide run lists, PR URLs, or untrusted text.
+ * Returns `null` when absent or malformed so older Order Up servers remain compatible.
+ */
+export function parseOrderUpExpediterSummary(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (typeof raw.mode !== "string" || !EXPEDITER_MODES.has(raw.mode)) return null;
+  if (raw.corrupt !== undefined && typeof raw.corrupt !== "boolean") return null;
+  const corrupt = raw.corrupt === true;
+
+  const pending = resolveNonNegIntAlias(raw, "pendingProposalsCount", "pending_proposals_count", 0);
+  if (!pending.ok) return null;
+
+  const hasCamelCounts = Object.hasOwn(raw, "driveCounts") && raw.driveCounts !== undefined;
+  const hasSnakeCounts = Object.hasOwn(raw, "drive_counts") && raw.drive_counts !== undefined;
+  if (hasCamelCounts && hasSnakeCounts) return null;
+  const rawCounts = hasCamelCounts ? raw.driveCounts : hasSnakeCounts ? raw.drive_counts : null;
+
+  let driveCounts = null;
+  if (rawCounts !== null) {
+    if (typeof rawCounts !== "object" || Array.isArray(rawCounts)) return null;
+    const driving = nonNegInt(rawCounts.driving);
+    const waiting = resolveNonNegIntAlias(rawCounts, "waitingExternal", "waiting_external");
+    const needs = resolveNonNegIntAlias(rawCounts, "needsOwner", "needs_owner");
+    const done = nonNegInt(rawCounts.done);
+    const parked = nonNegInt(rawCounts.parked);
+    if (
+      driving === null ||
+      !waiting.ok ||
+      waiting.value === undefined ||
+      !needs.ok ||
+      needs.value === undefined ||
+      done === null ||
+      parked === null
+    ) {
+      return null;
+    }
+    driveCounts = {
+      driving,
+      waitingExternal: waiting.value,
+      needsOwner: needs.value,
+      done,
+      parked,
+    };
+  }
+
+  return {
+    mode: raw.mode,
+    corrupt,
+    driveCounts: corrupt ? null : driveCounts,
+    pendingProposalsCount: corrupt ? 0 : pending.value,
+  };
+}
+
 /**
  * Bounded, redirect-refusing loopback probe of Order Up's `/api/v1/summary` ONLY.
  * Never reads host-wide `/api/v1/workstreams` or run lists.
@@ -261,6 +333,7 @@ export async function readOrderUpSummary({
       needsYouCount: summary.needsYouCount,
       hostAlias: typeof summary.hostAlias === "string" ? summary.hostAlias.slice(0, 32) : null,
       fleetEnabled: summary.fleetEnabled === true,
+      expediter: parseOrderUpExpediterSummary(summary.expediter),
     },
   };
 }
