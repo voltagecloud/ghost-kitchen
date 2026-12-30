@@ -62,7 +62,7 @@ mod tests {
             scope: ScopeIds {
                 kitchen: "kitchen-1".to_owned(),
                 run: "run-1".to_owned(),
-                session: "session-1".to_owned(),
+                session: "22000000-0000-4000-8000-000000000001".to_owned(),
                 attempt: "attempt-1".to_owned(),
                 project: "widgets".to_owned(),
             },
@@ -297,7 +297,7 @@ mod tests {
         let ou_url = spawn_mock_order_up(mock_ou.clone()).await;
         let ou_client = OrderUpClient::new(&ou_url, OrderUpAuth::LoopbackLocal).unwrap();
 
-        // Start mock NIP-42 relay that delivers 3 observations and records acks.
+        // Start mock NIP-42 relay that delivers 4 observations and records acks.
         let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay_listener.local_addr().unwrap();
         let relay_url = format!("ws://{relay_addr}");
@@ -307,6 +307,10 @@ mod tests {
         let binding = sample_binding(&producer, &chat_owner, &relay_url);
         let (_, issued) = store.issue(&controller, &binding, now, 3600).unwrap();
 
+        let mut usage: Value = serde_json::from_str(include_str!(
+            "../../../test-fixtures/job-events/turn-usage.json"
+        ))
+        .unwrap();
         let events: Vec<Event> = [
             Body::HeavyGateAdmission(buzz_sdk::job_events::HeavyGateAdmission {
                 wait_ms: 15,
@@ -322,6 +326,7 @@ mod tests {
                 managed_ms: 250,
                 idle_ms: 10,
             }),
+            serde_json::from_value(usage.clone()).unwrap(),
         ]
         .into_iter()
         .enumerate()
@@ -366,7 +371,7 @@ mod tests {
             ws.send(WsMessage::Text(json!(["EOSE", &sub_id]).to_string().into()))
                 .await
                 .unwrap();
-            // Push all 3 observations and collect their acks
+            // Push all observations and collect their acks
             for ev in &events_to_send {
                 ws.send(WsMessage::Text(
                     json!(["EVENT", &sub_id, ev]).to_string().into(),
@@ -407,7 +412,17 @@ mod tests {
             assert_eq!(val.ack_of, Some(orig.id));
             assert_eq!(parsed.seq, seq as u64);
         }
-        assert_eq!(mock_ou.rows.lock().unwrap().len(), 3);
+        {
+            let rows = mock_ou.rows.lock().unwrap();
+            assert_eq!(rows.len(), 4);
+            usage["session"] = json!("22000000-0000-4000-8000-000000000001");
+            usage["project"] = json!("widgets");
+            assert!(rows
+                .values()
+                .any(|row| row["payload"]["job_observation"] == usage
+                    && row["run_id"] == "run-1"
+                    && row["attempt"] == 1));
+        }
         let _ = shutdown_tx.send(true);
         serve_task.await.unwrap().unwrap();
     }
