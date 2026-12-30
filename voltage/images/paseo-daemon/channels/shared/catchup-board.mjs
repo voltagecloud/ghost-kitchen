@@ -794,7 +794,8 @@ export function observeThreadWatermark(thread, mention = null, linked = null, bl
   const mentionAtSecs = Math.max(ownerMentionAtSecs, latestMentionAtSecs);
   const linkedMs = linked ? parseIsoMs(linked.updatedAt) : 0;
 
-  let latestAgentAtSecs = 0;
+  // The newest summary may belong to an agent no row here carries.
+  let latestAgentAtSecs = Number(thread?.agentFacts?.lastSummaryAt) || 0;
   for (const agent of boardAgents(thread)) {
     const at = Number(agent?.at) || 0;
     if (at > latestAgentAtSecs) latestAgentAtSecs = at;

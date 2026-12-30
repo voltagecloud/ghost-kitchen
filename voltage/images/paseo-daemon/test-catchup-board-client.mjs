@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createActivity } from "./channels/server/activity.mjs";
+import { createLinkedRuns } from "./channels/server/linked-runs.mjs";
 import { createCatchupStore } from "./channels/server/catchup.mjs";
 import { buildGhostKitchenCatchupBoard, scopedThreadCheckKey } from "./channels/shared/catchup-board.mjs";
 
@@ -2780,4 +2781,45 @@ test("the activity schema keeps the roster facts the Board needs", async () => {
   const sent = snapshot.channels[0].threads[0].agentFacts;
   assert.equal(sent.latest.summaryId, summaryId);
   assert.deepEqual(contracts.activitySnapshot.parse(snapshot).channels[0].threads[0].agentFacts, sent);
+});
+
+test("linked server reads, the app projection and the Board keep another viewer's decision out", async () => {
+  const other = hex(0xb);
+  const now = Date.now();
+  const secs = Math.floor(now / 1000);
+  const updated = new Date(now - 60_000).toISOString();
+  const routes = [["mine", viewer], ["theirs", other]].map(([name, assignee], n) => ({
+    parentId: name, childId: `child-${name}`, channel: opsChannel, root: hex(n + 1), handoffId: hex(n + 11),
+    runId: `22222222-2222-4222-8222-22222222222${n}`, attempt: 1, revision: 1, updated, goal: `Goal ${name}`,
+    open: false, stage: "needs_you", decision: { id: `decision-${name}`, assignee, question: `Question for ${name}?` },
+  }));
+  const activity = { status: "live", viewer, refreshedAt: now, marker: { epoch: "ep-1", sequence: 1 },
+    channels: [{ channel: opsChannel, directory: "ops", name: "ops", canPost: true, threads: routes.map(({ root }) => ({
+      root, lastAt: secs - 60, openable: true, messages: 1, starter: { pubkey: viewer }, agents: [],
+      rootPreview: "Thread", recentReplies: [],
+    })) }] };
+  const linked = createLinkedRuns({
+    owner: viewer, feed: { current: () => activity }, env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741" },
+    read: async () => JSON.stringify({ version: 1, viewer, expiresAt: now + 60_000, links: routes }),
+    cli: async (args) => ({ code: 0, stdout: JSON.stringify({ allowed: true, owner: viewer, channel: opsChannel,
+      request: args.at(-1).slice("--request=".length) }) }),
+    speakers: { freshScope: async (parentId) => ({ channel: opsChannel,
+      root: routes.find((row) => row.parentId === parentId).root }) },
+    request: async (url) => {
+      const run = routes.find((row) => url.endsWith(row.runId));
+      return Response.json({ run: { id: run.runId, stage: run.stage, attempt: 1, updated } });
+    },
+  });
+  const reads = await Promise.all(routes.map(async ({ parentId, root }) => {
+    const input = { parentId, channel: opsChannel, root, generation: 0 };
+    return { ...input, read: await linked(input) };
+  }));
+  const { linkedBindings } = projectVerifiedBoardLinks({ activity, reads, nowSecs: secs, getActivity: () => activity,
+    isStillMounted: () => true, currentGeneration: () => 0 });
+  const model = buildGhostKitchenCatchupBoard({ activity, inbox: { status: "live", items: [] }, linkedBindings,
+    catchupState: { checked: {} }, nowMs: now, localDayStartMs: now - 7_200_000 });
+  assert.deepEqual(model.byBucket.needs_you.map((card) => card.root), [routes[0].root]);
+  assert.deepEqual(model.byBucket.in_progress.map((card) => card.root), [routes[1].root]);
+  assert.ok(!model.buckets.includes("ready_to_check"));
+  assert.ok(!JSON.stringify(model).includes("Question for theirs?"));
 });

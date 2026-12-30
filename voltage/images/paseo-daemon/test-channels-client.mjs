@@ -27,7 +27,7 @@ const host = {
     export const useComposer = () => globalThis.draftComposer;
     export const useNewWorkspace = () => globalThis.newWorkspaceSetup;
     export const useComposers = (query) => globalThis.mentionComposers(query);
-    export const useAgent = (id, select) => select ? select(globalThis.taskAgent) : globalThis.taskAgent;
+    export const useAgent = (id, select) => globalThis.taskAgent == null ? null : select ? select(globalThis.taskAgent) : globalThis.taskAgent;
     export const usePaseo = () => globalThis.paseoHost;
     // The host's live sessions and workspaces, as a test sets them in globalThis.paseoHost.
     export const useAgents = (query) => (globalThis.paseoHost?.agents ?? []).filter((agent) => !query.hosts || query.hosts.includes(agent.hostId ?? "host"))

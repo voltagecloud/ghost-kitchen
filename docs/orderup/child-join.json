@@ -1,0 +1,60 @@
+{
+  "viewer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "parentId": "parent-1",
+  "channel": "11111111-1111-4111-8111-111111111111",
+  "root": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "bindings": [
+    {
+      "childId": "child-a",
+      "handoffId": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "childId": "child-b",
+      "handoffId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  ],
+  "cards": [
+    {
+      "type": "plugin",
+      "kind": "buzz-handoff",
+      "version": 1,
+      "id": "buzz-handoff:child-b",
+      "data": {
+        "childId": "child-b",
+        "label": "Buzz",
+        "title": "Sample release"
+      }
+    },
+    {
+      "type": "plugin",
+      "kind": "buzz-handoff",
+      "version": 1,
+      "id": "buzz-handoff:child-a",
+      "data": {
+        "childId": "child-a",
+        "label": "Buzz",
+        "title": "Sample release"
+      }
+    }
+  ],
+  "firstSnapshot": "decision.json",
+  "secondSnapshot": {
+    "version": 1,
+    "handoffId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "channel": "11111111-1111-4111-8111-111111111111",
+    "root": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "runId": "33333333-3333-4333-8333-333333333333",
+    "runLink": null,
+    "revision": 4,
+    "state": "succeeded",
+    "goal": "Prepare a sample release",
+    "step": "Checked release notes",
+    "updatedAt": "2026-01-02T03:04:05Z",
+    "blocker": null,
+    "outcome": "Notes ready",
+    "decision": null,
+    "allowedActions": [
+      "status"
+    ]
+  }
+}
