@@ -2093,3 +2093,130 @@ test("production sharedReads: overlapping refresh ambiguity is blocked and stale
     "Route B stale cached auth containing runA must not poison opening Route A",
   );
 });
+
+test("inactive linkedRunSource keeps New result markers visible and fires zero linkedRuns RPCs", async (t) => {
+  const viewer = hex(71);
+  const chId = id(71);
+  const threadRoot = hex(72);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const prevHost = globalThis.paseoHost;
+  globalThis.paseoHost = {
+    agents: [
+      {
+        id: "parent-inactive-feed",
+        hostId: "host",
+        status: "idle",
+        title: "Completed thread without PR",
+        cwd: `/home/fixture/workspaces/eng`,
+        metadata: {
+          "buzz.channel": chId,
+          "buzz.thread": `buzz://message?channel=${chId}&id=${threadRoot}`,
+        },
+      },
+    ],
+    workspaces: {},
+  };
+  t.after(() => { globalThis.paseoHost = prevHost; });
+
+  let linkedRpcCalls = 0;
+  const f = fixture({
+    rpc: async (name) => {
+      if (name === "channels.catchup.state") {
+        return { checked: {}, watermarks: {}, updatedAt: nowSec * 1000, orderUp: null };
+      }
+      if (name === "thread.linked-runs") {
+        linkedRpcCalls += 1;
+      }
+      throw new Error(`Unexpected RPC ${name}`);
+    },
+  });
+  t.after(f.cleanup);
+
+  await act(async () => {
+    f.publish("channels.activity", {
+      status: "live",
+      error: null,
+      viewer,
+      linkedRunSource: false,
+      refreshedAt: nowSec * 1000,
+      marker: { epoch: "epoch-inactive", sequence: 1 },
+      channels: [
+        {
+          channel: chId,
+          name: "eng",
+          directory: "eng",
+          path: "/home/fixture/workspaces/eng",
+          canPost: true,
+          people: ["Taylor"],
+          threads: [
+            {
+              root: threadRoot,
+              messages: 2,
+              people: ["Taylor", "Ada"],
+              starter: { pubkey: viewer, name: "Taylor" },
+              participants: [{ pubkey: viewer, name: "Taylor" }],
+              openable: true,
+              lastAt: nowSec - 60,
+              lastAuthor: hex(73),
+              lastPreview: "Finished the benchmark summary.",
+              rootPreview: "Run the benchmark summary",
+              agents: [
+                {
+                  pubkey: hex(73),
+                  name: "Ada",
+                  owner: { pubkey: viewer, name: "Taylor" },
+                  state: "stopped",
+                  reason: "done",
+                  source: "summary",
+                  text: "Finished the benchmark summary.",
+                  at: nowSec - 60,
+                },
+              ],
+              agentFacts: {
+                complete: true,
+                allStopped: true,
+                viewerOwnsAgent: true,
+                latest: {
+                  pubkey: hex(73),
+                  name: "Ada",
+                  owner: { pubkey: viewer, name: "Taylor" },
+                  state: "stopped",
+                  reason: "done",
+                  source: "summary",
+                  text: "Finished the benchmark summary.",
+                  at: nowSec - 60,
+                },
+                viewerBlocked: null,
+                active: null,
+              },
+            },
+          ],
+          older: [],
+        },
+      ],
+    });
+    f.publish("inbox.items", { status: "live", error: null, supported: true, items: [] });
+  });
+
+  const Screen = f.screens.get("buzz-board").Component;
+  let view;
+  await act(async () => {
+    view = create(React.createElement(Screen, {
+      theme: { colors: { surface0: "#fff", surface1: "#fff", surface2: "#eee", border: "#ddd", foreground: "#111", foregroundMuted: "#555", accent: "#06f", accentForeground: "#fff", statusDanger: "#d00", statusWarning: "#b70", statusSuccess: "#080" } },
+      host: { id: "host", label: "host" },
+      layout: { compact: false, platform: "web" },
+      params: {},
+    }));
+  });
+  t.after(() => act(() => view.unmount()));
+  await act(async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+
+  const texts = view.root.findAllByType("Text").map((node) => node.children.join(""));
+  assert.equal(linkedRpcCalls, 0, "inactive linkedRunSource must not issue linkedRuns RPCs");
+  assert.ok(
+    texts.some((text) => text.includes("New result")),
+    `expected New result badge when linkedRunSource is false, got: ${JSON.stringify(texts)}`,
+  );
+});

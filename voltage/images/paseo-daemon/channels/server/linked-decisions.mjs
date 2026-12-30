@@ -8,18 +8,29 @@
 // reconnects, restarts and transient read failures. Paseo cannot withdraw a
 // sent notification; resolution clears the open entry, which ends the card
 // highlight and lets the delegated watcher push its own alerts again.
-import { createHash } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 
 export const INTERVAL_MS = 60_000;
 const MAX_SENT = 512;
 const MAX_ROUTES = 64;
 
+const parseKeyRunId = (key) => {
+  if (typeof key !== "string") return null;
+  try {
+    const parsed = JSON.parse(key);
+    return Array.isArray(parsed) && typeof parsed[0] === "string" ? parsed[0] : null;
+  } catch {
+    return null;
+  }
+};
+
 const parse = (source) => {
   try {
     const state = JSON.parse(source);
     const sent = Array.isArray(state?.sent) ? state.sent.filter((k) => typeof k === "string").slice(-MAX_SENT) : [];
-    const open = Array.isArray(state?.open) ? state.open.filter((e) => typeof e?.key === "string" &&
+    const open = Array.isArray(state?.open) ? state.open.filter((e) => parseKeyRunId(e?.key) !== null &&
       typeof e.childId === "string" && typeof e.route === "string" && sent.includes(e.key)) : [];
     return { sent, open };
   } catch { return { sent: [], open: [] }; }
@@ -31,16 +42,41 @@ const parse = (source) => {
  * requires when no app keeps it live.
  */
 export function createLinkedDecisions({ owner, read, granted, notifications, stateFile, prepare = async () => {},
+  readState = (path) => readFile(path, "utf8"),
   sourceAvailable = read.sourceAvailable ?? (() => true), log = () => {}, intervalMs = INTERVAL_MS }) {
-  let state = null, paseo = null, timer = null, running = null, closed = false, unsaved = false;
+  let state = null, loadPromise = null, paseo = null, timer = null, running = null, closed = false, unsaved = false;
   const abort = new AbortController();
-  const load = async () => state ??= parse(await readFile(stateFile, "utf8").catch(() => "{}"));
+  const load = () => {
+    if (state) return Promise.resolve(state);
+    if (!loadPromise) {
+      loadPromise = new Promise((resolve) => resolve(readState(stateFile)))
+        .catch((error) => {
+          if (error?.code === "ENOENT") return "{}";
+          throw error;
+        })
+        .then((raw) => {
+          state = parse(raw);
+          return state;
+        })
+        .catch((error) => {
+          loadPromise = null;
+          throw error;
+        });
+    }
+    return loadPromise;
+  };
   // Saved open entries suppress delegated-watch pushes from startup, before the first pass.
-  void load();
+  void load().catch((error) => log(`linked decisions: initial state load failed: ${error?.message ?? error}`));
   const save = async () => {
-    const tmp = stateFile + ".tmp";
-    await writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
-    await rename(tmp, stateFile);
+    await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
+    const tmp = `${stateFile}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
+      await rename(tmp, stateFile);
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
+      throw error;
+    }
   };
 
   const send = async ({ key, parentId, channel, root, runId, decisionId, goal }) => {
@@ -88,8 +124,11 @@ export function createLinkedDecisions({ owner, read, granted, notifications, sta
       // names the decision, so a timeout cannot release a held delegated-watch push; revocation, which
       // removes the grant, ends it.
       const confirmed = new Set((result?.bindings ?? []).map((b) => b.runId));
-      const kept = state.open.filter((e) => e.route !== route ||
-        (confirmed.has(JSON.parse(e.key)[0]) ? current.has(e.key) : stillNamed.has(e.key)));
+      const kept = state.open.filter((e) => {
+        if (e.route !== route) return true;
+        const runId = parseKeyRunId(e.key);
+        return runId !== null && (confirmed.has(runId) ? current.has(e.key) : stillNamed.has(e.key));
+      });
       if (kept.length !== state.open.length) { state.open = kept; changed = true; }
       for (const entry of current.values()) {
         if (state.sent.includes(entry.key)) {

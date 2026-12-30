@@ -1,7 +1,7 @@
 // One actionable push per (run, decision, recipient), driven by the real
 // linked read with synthetic grants, CLI decisions and native run replies.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -319,4 +319,97 @@ test("a grant read error preserves coverage until a successful retry confirms wi
   await n.tick();
   assert.equal(n.covers("child-1"), false);
   assert.equal(w.sent.length, 1);
+});
+
+test("overlapping startup load reads once, propagates transient read errors, and cleans failed temp files", async (t) => {
+  const w = await setup(t);
+  const link1 = w.link(1);
+  const link2 = w.link(2);
+  w.grant.links = [link1, link2];
+  const existingKey = JSON.stringify([link1.runId, "d1", owner]);
+  const badKey = "not-json-array";
+  const savedPayload = JSON.stringify({
+    sent: [existingKey, badKey],
+    open: [
+      { key: existingKey, route: JSON.stringify(["parent", channel, root]), childId: "child-1" },
+      { key: badKey, route: JSON.stringify(["parent", channel, root]), childId: "child-bad" },
+    ],
+  });
+  await writeFile(w.stateFile, savedPayload);
+
+  // 1. Controlled delayed read proves startup void load() and immediate attach()/pass()
+  //    share a single loadPromise, keeping persisted coverage intact and dropping bad keys.
+  let readCalls = 0;
+  let releaseRead;
+  const firstRead = new Promise((resolve) => { releaseRead = resolve; });
+  const n1 = w.make({
+    stateFile: w.stateFile,
+    readState: async () => {
+      readCalls += 1;
+      return firstRead;
+    },
+  });
+  t.after(() => n1.close());
+  n1.attach({});
+  const inFlightPass = n1.tick();
+  assert.equal(readCalls, 1, "overlapping startup load and pass must invoke readState exactly once");
+  releaseRead(savedPayload);
+  await inFlightPass;
+  assert.equal(readCalls, 1);
+  assert.equal(n1.covers("child-bad"), false, "corrupt non-JSON open key must be dropped on load");
+  assert.equal(n1.covers("child-1"), true, "persisted open coverage must survive overlapping attach");
+  assert.equal(n1.covers("child-2"), true);
+  assert.equal(w.sent.length, 1, "already-sent link1 must not duplicate; only link2 pushes");
+  assert.equal(w.sent[0].data.runId, link2.runId);
+  await n1.close();
+
+  // 2. Non-ENOENT read error (EIO) fails closed instead of collapsing state to empty,
+  //    preserves disk history, and retries cleanly on the next pass.
+  const logs = [];
+  let failRead = true;
+  let retryReadCalls = 0;
+  const n2 = w.make({
+    stateFile: w.stateFile,
+    log: (message) => logs.push(message),
+    readState: async (file) => {
+      retryReadCalls += 1;
+      if (failRead) {
+        const err = new Error("simulated EIO");
+        err.code = "EIO";
+        throw err;
+      }
+      return readFile(file, "utf8");
+    },
+  });
+  t.after(() => n2.close());
+  await pass(n2);
+  assert.equal(w.sent.length, 1, "transient EIO must not treat state as empty or duplicate notifications");
+  assert.match(logs.join("\n"), /simulated EIO/);
+  failRead = false;
+  await n2.tick();
+  assert.ok(retryReadCalls >= 2, "rejected loadPromise must reset so the next pass retries");
+  assert.equal(w.sent.length, 1, "recovered load preserves persisted sent history");
+  assert.equal(n2.covers("child-1"), true);
+  assert.equal(n2.covers("child-2"), true);
+  await n2.close();
+
+  // 3. Nested state dir creation succeeds and failed rename cleans up its randomized .tmp file.
+  const nestedStateFile = path.join(path.dirname(w.stateFile), "nested", "state.json");
+  const n3 = w.make({ stateFile: nestedStateFile });
+  t.after(() => n3.close());
+  await pass(n3);
+  const savedNested = JSON.parse(await readFile(nestedStateFile, "utf8"));
+  assert.equal(savedNested.open.length, 2);
+  await n3.close();
+
+  const failingDir = path.join(path.dirname(w.stateFile), "fail-dir");
+  const dirAsFile = path.join(failingDir, "state.json");
+  await mkdir(dirAsFile, { recursive: true });
+  const failLogs = [];
+  const n4 = w.make({ stateFile: dirAsFile, log: (m) => failLogs.push(m), readState: async () => "{}" });
+  t.after(() => n4.close());
+  await pass(n4);
+  assert.ok(failLogs.length > 0, "rename onto directory must log save error");
+  const leftovers = (await readdir(failingDir)).filter((name) => name.endsWith(".tmp"));
+  assert.deepEqual(leftovers, [], "failed atomic save must remove its temporary file");
 });
