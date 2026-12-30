@@ -338,7 +338,7 @@ async function executeOrderUp(name, input, signal) {
     body = updateBranchRequest(args, text, uuidPattern);
     extraHeaders["X-Order-Up-Origin-Context"] = orderUpOriginContext;
     extraHeaders["X-Order-Up-Origin-Proof"] = orderUpOriginProof;
-    postProcess = (raw, status) => updateBranchResponse(raw, status);
+    postProcess = (raw, status) => updateBranchResponse(raw, status, body.head, body.run_id);
   } else if (["draft_description", "edit_draft_description", "link_replacement"].includes(operation)) {
     conversationOrigin();
     method = "POST";
@@ -599,6 +599,9 @@ async function executeOrderUp(name, input, signal) {
     : cluster || operation === "pending_questions" ? 4 * 1024 * 1024 : outputLimit);
   if (!response.ok && operation.startsWith("release_")) {
     throw new Error(`Order Up release HTTP ${response.status}. Check controller support and approval, then reconcile the same release UUID.`);
+  }
+  if (!response.ok && operation === "update_branch") {
+    throw new Error(`Order Up update_branch refused (HTTP ${response.status}). Recheck run_pr before retrying.`);
   }
   if (!response.ok) throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
   let output = postProcess ? postProcess(raw, response.status) : raw;

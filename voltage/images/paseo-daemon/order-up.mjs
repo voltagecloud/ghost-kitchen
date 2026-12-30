@@ -24,26 +24,91 @@ export function updateBranchRequest(args, text, uuidPattern = UUID_PATTERN) {
   return { action: "update_branch", run_id: args[0], head: args[1] };
 }
 
-export function updateBranchResponse(raw, status = 200) {
+export function updateBranchResponse(raw, status = 200, expectedHead, expectedRunId) {
+  const invalid = () => {
+    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
+  };
+  const refused = () => {
+    throw new Error("Order Up update_branch refused. Recheck run_pr before retrying.");
+  };
+  if ((status !== 200 && status !== 202) ||
+      typeof expectedHead !== "string" || !SHA_PATTERN.test(expectedHead) ||
+      (expectedRunId !== undefined && (typeof expectedRunId !== "string" || !UUID_PATTERN.test(expectedRunId))) ||
+      typeof raw !== "string") {
+    invalid();
+  }
   let parsed;
-  try { parsed = JSON.parse(raw); } catch {
-    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
+  try { parsed = JSON.parse(raw); } catch { invalid(); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) invalid();
+  if (parsed.ok === false ||
+      (parsed.error !== undefined && parsed.error !== null) ||
+      (parsed.errors !== undefined && parsed.errors !== null)) {
+    refused();
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
-  }
-  if (parsed.ok === false || (typeof parsed.error === "string" && parsed.error.trim())) {
-    const detail = typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : "request rejected";
-    throw new Error(`Order Up update_branch refused: ${detail}`);
+  if (parsed.ok !== undefined && parsed.ok !== true) invalid();
+  if (parsed.action !== undefined && parsed.action !== "update_branch") invalid();
+  if (parsed.operation !== undefined && parsed.operation !== "update_branch") invalid();
+  if (parsed.run_id !== undefined) {
+    if (typeof parsed.run_id !== "string" || !UUID_PATTERN.test(parsed.run_id) ||
+        (expectedRunId !== undefined && parsed.run_id !== expectedRunId)) {
+      invalid();
+    }
   }
   if (parsed.head !== undefined && parsed.head !== null &&
       (typeof parsed.head !== "string" || !SHA_PATTERN.test(parsed.head))) {
-    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
+    invalid();
   }
-  if (status === 202 && parsed.status === undefined && parsed.state === undefined) {
-    return JSON.stringify({ ...parsed, status: "pending" });
+  if (parsed.draft !== undefined && typeof parsed.draft !== "boolean") invalid();
+  const hasStatus = parsed.status !== undefined;
+  const hasState = parsed.state !== undefined;
+  if (hasStatus && (typeof parsed.status !== "string" || !parsed.status.trim())) invalid();
+  if (hasState && (typeof parsed.state !== "string" || !parsed.state.trim())) invalid();
+  if (hasStatus && hasState && parsed.status !== parsed.state) invalid();
+  const outcome = hasStatus ? parsed.status : parsed.state;
+  const runId = parsed.run_id;
+
+  const pendingResult = () => JSON.stringify({
+    ok: true,
+    action: "update_branch",
+    ...(runId ? { run_id: runId } : {}),
+    status: "pending",
+    message: "Update branch request accepted and pending; recheck run_pr to confirm the branch head.",
+  });
+
+  if (status === 202) {
+    if (outcome !== undefined && outcome !== "pending" && outcome !== "accepted") invalid();
+    if (outcome === undefined && parsed.ok !== true) invalid();
+    if (parsed.head !== undefined && parsed.head !== null && parsed.head !== expectedHead) invalid();
+    return pendingResult();
   }
-  return JSON.stringify(parsed);
+
+  if (outcome === "pending" || outcome === "accepted") {
+    if (parsed.head !== undefined && parsed.head !== null && parsed.head !== expectedHead) invalid();
+    return pendingResult();
+  }
+  if (outcome === "updated") {
+    if (typeof parsed.head !== "string" || parsed.head === expectedHead) invalid();
+    return JSON.stringify({
+      ok: true,
+      action: "update_branch",
+      ...(runId ? { run_id: runId } : {}),
+      status: "updated",
+      head: parsed.head,
+      ...(parsed.draft !== undefined ? { draft: parsed.draft } : {}),
+    });
+  }
+  if (outcome === "up_to_date") {
+    if (parsed.head !== expectedHead) invalid();
+    return JSON.stringify({
+      ok: true,
+      action: "update_branch",
+      ...(runId ? { run_id: runId } : {}),
+      status: "up_to_date",
+      head: parsed.head,
+      ...(parsed.draft !== undefined ? { draft: parsed.draft } : {}),
+    });
+  }
+  invalid();
 }
 
 export function orderUpPlugins(enabled, path = "/opt/paseo-buzz/order-up", binary = "/usr/local/bin/order-up-server") {

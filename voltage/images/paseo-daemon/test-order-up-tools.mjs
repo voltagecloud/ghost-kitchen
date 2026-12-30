@@ -468,11 +468,24 @@ try {
 
     // update_branch: signed origin required, strict [run_id, 40-hex head], no text, fail closed.
     const updatedHead = "e".repeat(40);
-    updateBranchReply = () => ({ status: 200, body: { ok: true, action: "update_branch", status: "updated", head: updatedHead, token: apiToken } });
+    const otherRunId = "33333333-3333-4333-8333-333333333333";
+    const upstreamSecret = "synthetic-upstream-secret-value";
+    updateBranchReply = () => ({
+      status: 200,
+      body: { ok: true, action: "update_branch", run_id: runId, status: "updated", head: updatedHead, draft: true, token: apiToken, leaked: upstreamSecret },
+    });
     const updated = await call("order_up_write", "update_branch", [runId, head]);
     assert.ok(!updated.isError);
     assert.ok(!updated.content[0].text.includes(apiToken));
-    assert.equal(JSON.parse(updated.content[0].text).head, updatedHead);
+    assert.ok(!updated.content[0].text.includes(upstreamSecret));
+    assert.deepEqual(JSON.parse(updated.content[0].text), {
+      ok: true,
+      action: "update_branch",
+      run_id: runId,
+      status: "updated",
+      head: updatedHead,
+      draft: true,
+    });
     assert.equal(requests.at(-1).url, "/api/v1/rpc");
     assert.equal(requests.at(-1).method, "POST");
     assert.equal(requests.at(-1).tokenHeader, apiToken);
@@ -480,35 +493,67 @@ try {
     assert.equal(requests.at(-1).originProofHeader, originProof);
     assert.deepEqual(requests.at(-1).body, { action: "update_branch", run_id: runId, head });
 
-    // Accepted for processing (HTTP 202) stays pending until confirmed with a fresh head.
-    updateBranchReply = () => ({ status: 202, body: { ok: true, action: "update_branch" } });
-    const accepted = await call("order_up_write", "update_branch", [runId, head]);
-    assert.ok(!accepted.isError);
-    assert.equal(JSON.parse(accepted.content[0].text).status, "pending");
+    // Accepted / pending responses (HTTP 202 and accepted 200) normalize to pending with run_pr guidance.
+    for (const pendingReply of [
+      { status: 202, body: { ok: true, action: "update_branch", leaked: upstreamSecret } },
+      { status: 202, body: { ok: true, action: "update_branch", status: "accepted", head } },
+      { status: 200, body: { ok: true, action: "update_branch", status: "pending" } },
+    ]) {
+      updateBranchReply = () => pendingReply;
+      const accepted = await call("order_up_write", "update_branch", [runId, head]);
+      assert.ok(!accepted.isError);
+      assert.ok(!accepted.content[0].text.includes(upstreamSecret));
+      const parsedPending = JSON.parse(accepted.content[0].text);
+      assert.equal(parsedPending.status, "pending");
+      assert.equal(parsedPending.head, undefined);
+      assert.match(parsedPending.message, /run_pr/);
+    }
 
-    // No-op (already up to date).
-    updateBranchReply = () => ({ status: 200, body: { ok: true, action: "update_branch", status: "up_to_date", head } });
+    // No-op (already up to date with original head).
+    updateBranchReply = () => ({ status: 200, body: { ok: true, action: "update_branch", status: "up_to_date", head, leaked: upstreamSecret } });
     const noop = await call("order_up_write", "update_branch", [runId, head]);
     assert.ok(!noop.isError);
-    assert.equal(JSON.parse(noop.content[0].text).status, "up_to_date");
+    assert.ok(!noop.content[0].text.includes(upstreamSecret));
+    assert.deepEqual(JSON.parse(noop.content[0].text), {
+      ok: true,
+      action: "update_branch",
+      status: "up_to_date",
+      head,
+    });
 
-    // Denied (unsupported controller, policy/hold/fork/pinned-parent/queued/release, conflict), stale, and ambiguous.
+    // Denied (unsupported controller, policy/hold/fork/pinned-parent/queued/release, conflict),
+    // stale, 202 with explicit completion, empty/unknown 2xx JSON, mismatched head/status/identity,
+    // and malformed replies all fail closed with sanitized errors and zero retries.
     for (const reply of [
-      { status: 400, body: { error: "Unknown inbox action: update_branch", token: apiToken } },
-      { status: 403, body: { error: "Refused: fork PR or hold active", token: apiToken } },
-      { status: 409, body: { error: "Stale head: PR ref changed", current_head: updatedHead } },
-      { status: 422, body: { error: "Merge conflict with default base" } },
-      { status: 503, body: { error: "Ambiguous upstream state" } },
-      { status: 200, body: { ok: false, error: "Pinned parent PR cannot be updated" } },
+      { status: 400, body: { error: `Unknown inbox action: update_branch ${upstreamSecret}`, token: apiToken } },
+      { status: 403, body: { error: `Refused: fork PR or hold active ${upstreamSecret}`, token: apiToken } },
+      { status: 409, body: { error: `Stale head: PR ref changed ${upstreamSecret}`, current_head: updatedHead } },
+      { status: 422, body: { error: `Merge conflict with default base ${upstreamSecret}` } },
+      { status: 503, body: { error: `Ambiguous upstream state ${upstreamSecret}` } },
+      { status: 200, body: { ok: false, error: `Pinned parent PR cannot be updated ${upstreamSecret}` } },
+      { status: 200, body: { error: { message: "Refused", secret: upstreamSecret } } },
+      { status: 202, body: { ok: true, action: "update_branch", status: "updated", head: updatedHead } },
+      { status: 202, body: { ok: true, action: "update_branch", state: "updated", head: updatedHead } },
+      { status: 202, body: { ok: true, action: "update_branch", status: "up_to_date", head } },
+      { status: 202, body: { ok: true, action: "update_branch", head: updatedHead } },
+      { status: 200, body: {} },
+      { status: 202, body: {} },
+      { status: 200, body: { ok: true, action: "update_branch" } },
+      { status: 200, body: { ok: true, action: "update_branch", status: "completed", head: updatedHead } },
+      { status: 200, body: { ok: true, action: "update_branch", status: "updated", head } },
+      { status: 200, body: { ok: true, action: "update_branch", status: "up_to_date", head: updatedHead } },
+      { status: 200, body: { ok: true, action: "merge_pr", status: "updated", head: updatedHead } },
+      { status: 200, body: { ok: true, action: "update_branch", run_id: otherRunId, status: "updated", head: updatedHead } },
       { status: 200, raw: "", contentType: "text/plain" },
-      { status: 200, raw: "<html>error</html>", contentType: "text/html" },
-      { status: 200, body: { ok: true, action: "update_branch", head: "not-a-sha" } },
+      { status: 200, raw: `<html>error ${upstreamSecret}</html>`, contentType: "text/html" },
+      { status: 200, body: { ok: true, action: "update_branch", status: "updated", head: "not-a-sha" } },
     ]) {
       const beforeErr = requests.length;
       updateBranchReply = () => reply;
       const errRes = await call("order_up_write", "update_branch", [runId, head]);
       assert.equal(errRes.isError, true);
       assert.ok(!errRes.content[0].text.includes(apiToken));
+      assert.ok(!errRes.content[0].text.includes(upstreamSecret));
       assert.equal(requests.length, beforeErr + 1, "update_branch must not auto-retry or dispatch fallback");
     }
     updateBranchReply = null;

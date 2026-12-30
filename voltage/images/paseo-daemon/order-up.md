@@ -30,22 +30,35 @@ below rejects all four actions, including recovery. To submit a live merge,
 the controller must have `land_dry_run = false`.
 
 For `update_branch`, pass `[original run UUID, full lowercase 40-hex head SHA]`
-without text. The tool rejects missing or malformed conversation origin proof
-locally before sending `POST /api/v1/rpc` with
-`{ "action": "update_branch", "run_id": "<uuid>", "head": "<40-hex>" }` and
-the signed `X-Order-Up-Origin-Context` / `X-Order-Up-Origin-Proof` headers. No
-arbitrary repository, branch, owner, or URL arguments are accepted, and GitHub
-writes remain exclusively in the trusted controller (no raw Git access is
-exposed to agents). The controller requires a trusted run-owned same-repo PR,
-enrolled default base, and current head; rechecks effective authorization and
-holds; refuses forks, conflicts, changed refs, pinned parents, queued/auto-merge
-or release work, unknown state, and unsupported controllers (fail closed);
-never targets the default branch for writes; and preserves draft state and
-human approval (no force push, PR merge, auto promotion, automatic merge queue,
-approvals, live release, or permission changes). A response accepted for
-processing (including HTTP 202) remains pending until confirmed with a fresh
-head via `run_pr`. Any head change invalidates prior verification and approval
-and requires fresh CI and independent review.
+without text.
+
+- **Client validation (`tools.mjs` / `order-up.mjs`):** rejects missing or
+  malformed conversation origin proof locally before sending `POST /api/v1/rpc`
+  with `{ "action": "update_branch", "run_id": "<uuid>", "head": "<40-hex>" }`
+  and the signed `X-Order-Up-Origin-Context` / `X-Order-Up-Origin-Proof`
+  headers. No arbitrary repository, branch, owner, or URL arguments are
+  accepted, and no raw Git access is exposed to agents. On reply, the client
+  validates the response fail-closed against the requested `head` (and
+  `action`/`operation`/`run_id` when supplied), strips arbitrary upstream
+  fields, and returns sanitized errors without automatic retries. HTTP 202 and
+  `accepted`/`pending` responses normalize to `status: "pending"` with guidance
+  to recheck `run_pr` (contradictory 202 completion claims or changed heads are
+  rejected). Confirmed `status: "updated"` requires HTTP 200 and a valid
+  different full lowercase 40-hex `head`; `status: "up_to_date"` requires HTTP
+  200 and the original `head`. Empty, unknown, ambiguous, mismatched, or error
+  2xx payloads and non-2xx responses are rejected.
+- **Controller responsibilities:** GitHub writes remain exclusively in the
+  trusted controller. The controller requires a trusted run-owned same-repo PR,
+  enrolled default base, and current head; rechecks effective authorization and
+  holds; refuses forks, conflicts, changed refs, pinned parents,
+  queued/auto-merge or release work, unknown state, and unsupported actions
+  (fail closed); never targets the default branch for writes; and preserves
+  draft state and human approval (no force push, PR merge, auto promotion,
+  automatic merge queue, approvals, live release, or permission changes).
+- **Fresh CI and independent review:** neither the client nor an accepted or
+  completed branch update infers fresh verification or approval. Any head change
+  invalidates prior verification and approval and requires fresh CI checks and
+  independent review on the new commit before promotion or merge.
 
 If an older controller rejects an action, report the blocker in chat and
 keep the original run. Coding workers have no merge credentials.
