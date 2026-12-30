@@ -26,6 +26,7 @@ pub mod sharing;
 pub mod thread_control;
 pub mod transcript;
 pub mod workflow;
+pub mod workflow_draft;
 pub mod workspace_activity;
 
 pub use builders::*;

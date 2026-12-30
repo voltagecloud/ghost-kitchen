@@ -842,32 +842,65 @@ integration lands.
   changes, deletions, mode changes, symlinks, gitlinks, `.gitmodules`, and
   other protected paths are refused before signing or pushing by comparing the
   full proposed tree against the pinned `base`.
+- **Sandbox manager verification & controller wire contract (`voltagecloud/ghost-kitchen`):**
+  Direct job launches (`POST /v1/jobs/start`) accept an optional
+  `job_events.workflow_draft` field carrying a standard Nostr signed event
+  (kind `24212`, signed by the enrolled `developer.owner` key; zero custom
+  crypto). Order Up's direct HTTP-ingest path has `job_events.owner`/`grant`
+  absent, so neither bearer access, ingest tokens, `auth_tag`, an ordinary
+  controller grant, `owner_pubkey` strings, env, nor job text establishes
+  workflow approval.
+  - **Signed event shape (`buzz_sdk::workflow_draft`):**
+    - `kind`: `24212` (ephemeral, never stored on relays)
+    - `pubkey`: enrolled `developer.owner` (64 lowercase hex)
+    - `tags`: exactly `[["purpose", "buzz:workflow-draft:v1"], ["expiration", "<expires>"]]`
+      (no duplicates or extra tags; `expiration` must equal `content.expires`)
+    - `content`: JSON object (`deny_unknown_fields`, max 8 KiB) with:
+      `version` (`1`), `purpose` (`"buzz:workflow-draft:v1"`), `developer`,
+      `owner`, `agent`, `channel_id`, `thread_root`, `scope` (`kitchen`, `run`
+      full lowercase UUID, `session`, `attempt`, `project`), `repository`,
+      `base_ref`, `base` (40 lowercase hex), `path` (`.github/workflows/*.y(a)ml`),
+      `content_sha256` (64 lowercase hex), optional `template_path` (non-null
+      inert path in `base`), `branch` (`order-up/pa-<run[:8]>-<run[:8]>`),
+      `expires` (Unix seconds, `now < expires <= now + 14400`, and `<= grant.expires_at`
+      when a Nostr grant is present), and `merge_mode` (`"human_manual"`).
+  - **Manager enforcement:** `direct_jobs.rs` verifies the BIP-340 signature
+    and event ID, binds every field to the enrolled `developer.owner` and exact
+    isolated direct new-job launch (refusing `isolated: false`, `revision`,
+    `allow_open_revision: true`, missing `repository`, wrong scope, expiry,
+    tampering, and malformed input), atomically records single-use replay
+    protection via an immutable namespaced Secret (`wf-draft-*`, labeled
+    `buzz.voltage.cloud/workflow-draft-replay=true`, pruned only after
+    `expires + 15m`), binds the normalized #278 scope into the journal pin
+    (`job_journal.rs`), and passes only the validated, normalized JSON in
+    `BUZZ_JOB_EVENT_WORKFLOW_DRAFT` exclusively to the `agent` container.
+    Untrusted `BUZZ_JOB_EVENT_WORKFLOW_DRAFT` is stripped on all paths
+    (`direct_jobs.rs`, `provider.rs`, `buzz-acp/src/job_env.rs`) and never
+    reaches `tools` or MCP subprocesses.
 - **Activation prerequisites (remaining integration gaps):**
-  1. **Controller (`tee8z/order-up`):** Issue an owner-authenticated workflow
-     draft scope at task launch binding all fields above; allow only that exact
-     verified workflow file past Order Up's separate `.github/` protection
-     (keeping all other `.github/` edits denied); classify the resulting PR as
-     manual-merge-only on its exact verified head and exclude it from all
-     automated merge / auto-merge / bot-merge paths without adding a second
-     human reviewer or extra `APPROVED` review gate.
-  2. **Sandbox manager (`voltagecloud/ghost-kitchen`):** Verify the
-     authenticated owner scope at direct-job launch
-     (`crates/buzz-sandbox-reaper/src/direct_jobs.rs` / `job_binding.rs`,
-     `crates/buzz-acp/src/job_env.rs`,
-     `crates/buzz-backend-kubernetes/src/provider.rs`), bind `owner` to the
-     enrolled developer profile's `owner_pubkey` and assigned run scope, strip
-     any caller-supplied `BUZZ_JOB_EVENT_WORKFLOW_DRAFT`, and deliver the
-     verified scope only to the provider container.
-  3. **Operator opt-in & launcher wiring:** Add explicit per-project operator
-     opt-in in root-owned `/etc/buzz-agent/job-repositories.json` and update
-     `profile.py` to pass the verified scope to `buzz-job-git serve` only when
-     both operator opt-in and manager-verified owner scope are present.
+  1. **Controller (`tee8z/order-up`):** Obtain/submit the `developer.owner`-signed
+     kind `24212` `job_events.workflow_draft` event at direct-job launch
+     binding all fields above; allow only that exact verified workflow file
+     past Order Up's separate `.github/` protection (keeping all other
+     `.github/` edits denied); classify the resulting PR as manual-merge-only
+     on its exact verified head and exclude it from all automated merge /
+     auto-merge / bot-merge paths without adding a second human reviewer or
+     extra `APPROVED` review gate.
+  2. **Operator opt-in & launcher wiring:** `profile.py` intentionally keeps
+     `BUZZ_JOB_EVENT_WORKFLOW_DRAFT` refused and live workflow publication
+     disabled. Activation requires adding explicit per-project operator opt-in
+     in root-owned `/etc/buzz-agent/job-repositories.json` and updating
+     `profile.py` to pass the manager-verified scope to `buzz-job-git serve`
+     only when both operator opt-in and manager-verified owner scope are
+     present.
 - **Rollback:** Remove the operator opt-in from `job-repositories.json` (or
   disable scope issuance in the controller) and start new jobs. Any in-flight
   scope cannot be replayed after a single publish and ends at `expires`.
-- **Offline tests:** `test-job-git-workflow.py` (with `JOB_GIT_UNDER_TEST`) and
+- **Offline tests:** `test-job-git-workflow.py` (with `JOB_GIT_UNDER_TEST`),
   `test_workflow_draft_stays_disabled_until_trusted_integration` in
-  `test-tool-isolation.py`.
+  `test-tool-isolation.py`, `cargo test -p buzz-sdk workflow_draft`,
+  `cargo test -p buzz-backend-kubernetes workflow_draft`, and
+  `cargo test -p buzz-sandbox-reaper workflow_draft`.
 
 ### Depot build cache
 

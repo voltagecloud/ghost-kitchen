@@ -289,8 +289,9 @@ impl Target {
         }
     }
 
-    fn strip_enrolled_logins(request: &mut wire::DeployRequest) {
-        // Only a managed target can supply an enrolled login.
+    pub(crate) fn strip_enrolled_logins(request: &mut wire::DeployRequest) {
+        // Only a managed target can supply an enrolled login or a verified
+        // workflow draft scope.
         for name in [
             crate::GEMINI_LAUNCH_LOGIN,
             crate::CODEX_LAUNCH_TOKEN,
@@ -298,6 +299,7 @@ impl Target {
             crate::CODEX_RUNNER,
             crate::CLAUDE_LAUNCH_TOKEN,
             crate::CLAUDE_RUNNER,
+            buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV,
         ] {
             if let Some(launch) = &mut request.agent.launch {
                 launch.env.remove(name);

@@ -716,3 +716,248 @@ async fn eks_job_identity_is_confined_to_the_agent_and_verified_after_admission(
         .push(serde_json::from_value(mount.clone()).unwrap());
     assert_eq!(verify(Some(&actual), Some(&expected)), Err(REFUSED));
 }
+
+#[tokio::test]
+async fn workflow_draft_env_is_stripped_on_unmanaged_and_pinned_on_isolated_jobs() {
+    use buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV;
+    use buzz_sdk::workflow_draft::{expected_branch_for_run, NormalizedWorkflowDraft, MERGE_MODE};
+
+    // 1. Even on Target::Kubeconfig (unmanaged), BUZZ_JOB_EVENT_WORKFLOW_DRAFT is stripped.
+    let mut deploy: crate::wire::DeployRequest = serde_json::from_value(json!({
+        "agent": {
+            "relay_url": "wss://relay.example.invalid",
+            "private_key_nsec": Keys::generate().secret_key().to_bech32().unwrap(),
+            "env_vars": {
+                JOB_WORKFLOW_DRAFT_ENV: "smuggled-1"
+            },
+            "launch": {
+                "owner_pubkey": Keys::generate().public_key().to_hex(),
+                "env": { JOB_WORKFLOW_DRAFT_ENV: "smuggled-2" },
+                "policy_env": { JOB_WORKFLOW_DRAFT_ENV: "smuggled-3" }
+            }
+        },
+        "provider_config": {}
+    }))
+    .unwrap();
+    Target::strip_enrolled_logins(&mut deploy);
+    assert!(!deploy.agent.env_vars.contains_key(JOB_WORKFLOW_DRAFT_ENV));
+    let launch = deploy.agent.launch.as_ref().unwrap();
+    assert!(!launch.env.contains_key(JOB_WORKFLOW_DRAFT_ENV));
+    assert!(!launch.policy_env.contains_key(JOB_WORKFLOW_DRAFT_ENV));
+
+    // 2. On a managed job, unpinned / non-isolated / mixed-revision workflow_draft is refused.
+    let mut base = Launch::new();
+    let now = Timestamp::now().as_secs();
+    let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819";
+    let wf = NormalizedWorkflowDraft {
+        repository: "voltagecloud/ghost-kitchen".into(),
+        base_ref: "main".into(),
+        base: "0".repeat(40),
+        path: ".github/workflows/check.yml".into(),
+        content_sha256: "a".repeat(64),
+        template_path: None,
+        run: run.into(),
+        branch: expected_branch_for_run(run),
+        owner: base.target.as_managed().unwrap().owner.to_hex(),
+        expires: now + 1800,
+        merge_mode: MERGE_MODE.into(),
+    };
+    let wf_json = serde_json::to_string(&wf).unwrap();
+    base.env().insert(ISOLATED.into(), "1".into());
+    base.env()
+        .insert("BUZZ_JOB_EVENT_REPOSITORY".into(), wf.repository.clone());
+    base.env()
+        .insert(JOB_WORKFLOW_DRAFT_ENV.into(), wf_json.clone());
+    // Pin does not include workflow_draft -> refused!
+    assert!(matches!(base.deploy().await, Response::Error(_)));
+}
+
+#[tokio::test]
+async fn journal_resolve_accepts_pinned_workflow_draft_modes_and_refuses_violations() {
+    use buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV;
+    use buzz_sdk::workflow_draft::{expected_branch_for_run, NormalizedWorkflowDraft, MERGE_MODE};
+
+    let producer = Keys::new(nostr::SecretKey::from_slice(&[0x11; 32]).unwrap());
+    let chat = Keys::new(nostr::SecretKey::from_slice(&[0x22; 32]).unwrap());
+    let controller = Keys::new(nostr::SecretKey::from_slice(&[0x33; 32]).unwrap());
+    let agent = producer.public_key();
+    let owner = chat.public_key();
+    let namespace = "agents";
+    let relay = "wss://example.invalid";
+    let channel = "11111111-2222-4333-8444-555555555555";
+    let root = "c".repeat(64);
+    let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819";
+    let now = Timestamp::now().as_secs();
+    let ingest_url = "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+    let ingest_token = "scoped-wf-ingest-token";
+
+    let grant = ScopeGrant::sign(
+        &controller,
+        &agent,
+        ("kitchen-1", run, "session-1", "attempt-1"),
+        &["ghost-kitchen"],
+        now + 3600,
+    )
+    .unwrap();
+    let ids = grant.ids_for("ghost-kitchen").unwrap();
+    let image = format!("example.invalid/agent@sha256:{}", "a".repeat(64));
+    let defaults = json!({
+        "image": image,
+        "pod_options": {"active_deadline_seconds": 3600, "tool_isolation": true}
+    });
+    let cfg = crate::config::parse(&json!({
+        "namespace": namespace,
+        "image": image,
+        "pod_options": {"active_deadline_seconds": 3600, "tool_isolation": true}
+    }))
+    .unwrap();
+    let scope = Options::Thread {
+        channel_id: channel.into(),
+        thread_root: root.clone(),
+        recovery: None,
+        swarm: None,
+    };
+    let state = sandbox_fake::Shared::default();
+    let target = Target::Managed {
+        client: sandbox_fake::client(&state),
+        agent,
+        owner,
+        namespace: namespace.into(),
+        defaults: defaults.as_object().unwrap().clone(),
+        gate: None,
+        env: BTreeMap::new(),
+    };
+
+    let wf = NormalizedWorkflowDraft {
+        repository: "voltagecloud/ghost-kitchen".into(),
+        base_ref: "main".into(),
+        base: "0".repeat(40),
+        path: ".github/workflows/check.yml".into(),
+        content_sha256: "a".repeat(64),
+        template_path: None,
+        run: run.into(),
+        branch: expected_branch_for_run(run),
+        owner: owner.to_hex(),
+        expires: now + 1800,
+        merge_mode: MERGE_MODE.into(),
+    };
+    let canonical_wf = serde_json::to_string(&wf).unwrap();
+    let noncanonical_wf = serde_json::to_string_pretty(&wf).unwrap();
+    assert_ne!(canonical_wf, noncanonical_wf);
+
+    let pin_for = |key: &[u8]| {
+        let file = hex::encode(Sha256::digest(key));
+        let binding =
+            serde_json::to_vec(&(namespace, owner, relay, channel, &root, &file)).unwrap();
+        format!("job-{}", &hex::encode(Sha256::digest(binding))[..48])
+    };
+
+    let make_env = |use_grant: bool, raw_wf: &str, isolated: bool| {
+        let key = if use_grant {
+            serde_json::to_vec(&("grant-wf-v1", controller.public_key(), agent, &ids, raw_wf))
+                .unwrap()
+        } else {
+            serde_json::to_vec(&("http-ingest-wf-v1", agent, &ids, ingest_url, raw_wf)).unwrap()
+        };
+        let pin = pin_for(&key);
+        let mut env = BTreeMap::from([
+            ("BUZZ_DEVELOPER_ID".into(), "dev".into()),
+            ("BUZZ_RELAY_URL".into(), relay.into()),
+            (
+                "BUZZ_JOB_EVENT_SCOPE".into(),
+                serde_json::to_string(&ids).unwrap(),
+            ),
+            ("BUZZ_JOB_EVENT_SOCKET".into(), SOCKET.into()),
+            ("BUZZ_JOB_EVENT_REPOSITORY".into(), wf.repository.clone()),
+            (JOB_WORKFLOW_DRAFT_ENV.into(), raw_wf.to_owned()),
+            (PIN.into(), pin.clone()),
+        ]);
+        if isolated {
+            env.insert(ISOLATED.into(), "1".into());
+        }
+        if use_grant {
+            env.insert(
+                "BUZZ_JOB_EVENT_OWNER".into(),
+                controller.public_key().to_hex(),
+            );
+            env.insert(
+                "BUZZ_JOB_EVENT_GRANT".into(),
+                serde_json::to_string(&grant.to_tag().unwrap()).unwrap(),
+            );
+        } else {
+            env.insert(INGEST_URL.into(), ingest_url.into());
+            env.insert(
+                INGEST_TOKEN_FILE.into(),
+                buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+            );
+            env.insert(INGEST_TOKEN_DATA.into(), ingest_token.into());
+        }
+        (env, pin)
+    };
+
+    for use_grant in [false, true] {
+        // 1. Valid pinned isolated launch is accepted.
+        let (mut env, pin) = make_env(use_grant, &canonical_wf, true);
+        let trusted = TrustedJournalEnv::extract_from_env(&mut env);
+        let resolved = Journal::resolve(&target, Some(&trusted), &cfg, &scope, &env)
+            .unwrap_or_else(|e| panic!("use_grant={use_grant} refused valid launch: {e}"))
+            .expect("expected resolved journal");
+        assert_eq!(resolved.pin, pin);
+        assert!(resolved.isolated);
+        if use_grant {
+            assert_eq!(resolved.ingest_token(), None);
+            assert_eq!(
+                resolved.intent(),
+                format!("{INTENT_V2_PREFIX}{pin}{ISOLATED_SUFFIX}")
+            );
+        } else {
+            assert_eq!(resolved.ingest_token(), Some(ingest_token));
+            assert_eq!(
+                resolved.intent(),
+                format!("{INTENT_V2_PREFIX}{pin}{ISOLATED_SUFFIX}{HTTP_INGEST_SUFFIX}")
+            );
+        }
+
+        // 2. Matching pin with noncanonical JSON is refused.
+        let (mut noncanon_env, _) = make_env(use_grant, &noncanonical_wf, true);
+        let noncanon_trusted = TrustedJournalEnv::extract_from_env(&mut noncanon_env);
+        assert_eq!(
+            Journal::resolve(
+                &target,
+                Some(&noncanon_trusted),
+                &cfg,
+                &scope,
+                &noncanon_env
+            )
+            .err(),
+            Some(REFUSED),
+            "use_grant={use_grant} must refuse noncanonical workflow_draft JSON"
+        );
+
+        // 3. Matching pin with mixed BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION is refused.
+        let (mut open_rev_env, _) = make_env(use_grant, &canonical_wf, true);
+        open_rev_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
+        let open_rev_trusted = TrustedJournalEnv::extract_from_env(&mut open_rev_env);
+        assert_eq!(
+            Journal::resolve(
+                &target,
+                Some(&open_rev_trusted),
+                &cfg,
+                &scope,
+                &open_rev_env
+            )
+            .err(),
+            Some(REFUSED),
+            "use_grant={use_grant} must refuse mixed BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION"
+        );
+
+        // 4. Matching pin with isolated=false is refused.
+        let (mut non_iso_env, _) = make_env(use_grant, &canonical_wf, false);
+        let non_iso_trusted = TrustedJournalEnv::extract_from_env(&mut non_iso_env);
+        assert_eq!(
+            Journal::resolve(&target, Some(&non_iso_trusted), &cfg, &scope, &non_iso_env).err(),
+            Some(REFUSED),
+            "use_grant={use_grant} must refuse isolated=false"
+        );
+    }
+}
