@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The model gets structured Buzz operations, never the gateway or Git token.
 import { writePreview } from "./channels/server/previews.mjs";
-import { draftRequest, stagingRequest, stagingStatus } from "./order-up.mjs";
+import { draftRequest, stagingRequest, stagingStatus, updateBranchResult } from "./order-up.mjs";
 import { childEnvironment } from "./github-child.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -536,6 +536,7 @@ async function executeOrderUp(name, input, signal) {
         body = { action: "update_branch", run_id: args[0], head: args[1] };
         extraHeaders["X-Order-Up-Origin-Context"] = orderUpOriginContext;
         extraHeaders["X-Order-Up-Origin-Proof"] = orderUpOriginProof;
+        postProcess = (raw, statusCode) => updateBranchResult(raw, args[0], args[1], statusCode);
       } else {
         if (args.length !== 2 || !uuidPattern.test(args[0]) || !/^[0-9a-f]{40}$/.test(args[1]) || text !== undefined) {
           throw new Error(`${operation} requires [original run UUID, full lowercase commit SHA] without text`);
@@ -612,8 +613,8 @@ async function executeOrderUp(name, input, signal) {
   if (!response.ok && operation.startsWith("release_")) {
     throw new Error(`Order Up release HTTP ${response.status}. Check controller support and approval, then reconcile the same release UUID.`);
   }
-  if (!response.ok) throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
-  let output = postProcess ? postProcess(raw) : raw;
+  if (!response.ok && operation !== "update_branch") throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
+  let output = postProcess ? postProcess(raw, response.status) : raw;
   if (cluster && Buffer.byteLength(raw) > outputLimit) {
     // A namespace retains ended Sandboxes for recovery. Never hide live or unknown states.
     const status = JSON.parse(raw);
