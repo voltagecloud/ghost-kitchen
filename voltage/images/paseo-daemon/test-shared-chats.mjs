@@ -63,7 +63,7 @@ async function world(t, options = {}) {
     if (args.includes("get")) return ok(w.events.filter((e) => e.created_at >= Number(value("--since"))));
     throw new Error(`unexpected ${command} ${args.join(" ")}`);
   };
-  w.say = (type, text, turnId) => { w.seq += 1; w.entries.push({ seqStart: w.seq, seqEnd: w.seq, turnId, item: { type, text } }); };
+  w.say = (type, text, turnId, extra = {}) => { w.seq += 1; w.entries.push({ seqStart: w.seq, seqEnd: w.seq, turnId, item: { type, text, ...extra } }); };
   w.visit = "visit-2";
   w.projects = [{ projectId: "prj_1", projectRootPath: "/home/x/workspaces/engineering" }, { projectId: "prj_2", projectRootPath: "/home/x/workspaces/@x" }];
   const api = { projects: { list: async () => ({ projects: w.projects }) },
@@ -528,4 +528,177 @@ test("a reply stream that cannot be spawned is retried", async (t) => {
   stream.follow([{ channel: CHANNEL, root: key(9) }]);
   await until("a retry", () => spawned >= 3);
   assert.equal(stream.live(), false);
+});
+
+test("Order Up wakes (questions, statuses, summaries) and their replies stay private", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  await w.turn("t1", "Initial question", "Initial answer");
+
+  // Projected timeline can carry Order Up's wake identity on messageId or clientMessageId.
+  w.say("user_message", "[Order Up] Run SYNTH-1 (Synthetic task) — question (stage: needs_you, attempt 1)\nKeep strict mode?", "t-q", { messageId: "order-up-wake:ev-q1" });
+  w.say("assistant_message", "SYNTH-1 is asking whether to keep strict mode.", "t-q");
+  await w.end("t-q");
+
+  w.say("user_message", "[Order Up] Run SYNTH-1 (Synthetic task) — pr_open (stage: pr_open, attempt 1)\nDraft PR opened.", "t-status", { clientMessageId: "order-up-wake:ev-s1" });
+  w.say("assistant_message", "Draft PR is open for SYNTH-1.", "t-status");
+  await w.end("t-status");
+
+  w.say("user_message", "[Order Up] Run SYNTH-1 (Synthetic task) — merged (stage: done, attempt 1)\nSummary complete.", "t-sum", { messageId: "order-up-wake:ev-m1", clientMessageId: "order-up-wake:ev-m1" });
+  w.say("assistant_message", "SYNTH-1 finished and merged.", "t-sum");
+  await w.end("t-sum");
+
+  // Normal owner follow-up still posts.
+  await w.turn("t2", "Follow-up from owner", "Owner answer");
+  assert.deepEqual(w.texts(), ["Initial question", "Assistant: Initial answer", "Follow-up from owner", "Assistant: Owner answer"]);
+});
+
+test("swarm summaries recorded before send stay private without storing raw notice text", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  await w.turn("t1", "Start work", "On it");
+
+  const notice = "[Buzz swarm] Synthetic swarm (22222222-2222-4222-8222-222222222222) — completed (2 workers).\n- [worker-1] completed: Done";
+  await w.chats.recordAutomatedPrompt("chat", notice);
+  await w.chats.recordAutomatedPrompt("chat", notice); // idempotent, no duplicate hash
+
+  const savedRaw = await readFile(w.stateFile, "utf8");
+  assert.ok(!savedRaw.includes("Synthetic swarm"), "raw notice text must not be persisted");
+  const saved = JSON.parse(savedRaw);
+  assert.deepEqual(saved.automated.chat, [hex(notice)]);
+
+  w.say("user_message", notice, "t-swarm");
+  w.say("assistant_message", "Both workers finished cleanly.", "t-swarm");
+  await w.end("t-swarm");
+  assert.deepEqual(w.texts(), ["Start work", "Assistant: On it"]);
+
+  await w.archive();
+  const afterArchive = JSON.parse(await readFile(w.stateFile, "utf8"));
+  assert.deepEqual(afterArchive.automated, {});
+});
+
+test("automated turns do not reset the 30-reply unattended limit", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  await w.turn("t1", "question", "answer");
+  for (let i = 0; i < MAX_UNATTENDED + 2; i++) w.reply(MATE, `reply ${i}`);
+  await w.poll();
+  assert.equal(w.prompts.length, MAX_UNATTENDED);
+  assert.equal((await w.view()).held, true);
+  assert.equal((await w.view()).waiting, 2);
+
+  // Order Up wake does not unhold.
+  w.say("user_message", "[Order Up] Run SYNTH-2 — review_complete", "t-ou", { clientMessageId: "order-up-wake:ev-2" });
+  w.say("assistant_message", "Review complete.", "t-ou");
+  await w.end("t-ou");
+
+  // Swarm summary does not unhold.
+  const swarmNotice = "[Buzz swarm] Synthetic (33333333-3333-4333-8333-333333333333) — completed (1 worker).";
+  await w.chats.recordAutomatedPrompt("chat", swarmNotice);
+  w.say("user_message", swarmNotice, "t-sw");
+  w.say("assistant_message", "Swarm complete.", "t-sw");
+  await w.end("t-sw");
+
+  await w.poll();
+  assert.equal(w.prompts.length, MAX_UNATTENDED);
+  assert.equal((await w.view()).held, true);
+  assert.equal((await w.view()).waiting, 2);
+  assert.deepEqual(w.texts(), ["question", "Assistant: answer"]);
+
+  // A real owner message resets the limit and releases held replies.
+  await w.turn("t2", "Owner is back", "Continuing");
+  await w.poll();
+  assert.equal(w.prompts.length, MAX_UNATTENDED + 2);
+  assert.equal((await w.view()).held, false);
+});
+
+test("mixed and uncertain turns keep assistant responses private", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  await w.turn("t1", "hello", "hi");
+
+  // Mixed turn: owner prompt + Order Up wake in the same turn (owner first).
+  w.say("user_message", "Owner note 1", "t-mix-1");
+  w.say("user_message", "[Order Up] Run SYNTH-3 — status", "t-mix-1", { messageId: "order-up-wake:ev-3" });
+  w.say("assistant_message", "Mixed reply 1 stays private", "t-mix-1");
+  await w.end("t-mix-1");
+
+  // Mixed turn: Order Up wake + owner prompt in the same turn (wake first).
+  w.say("user_message", "[Order Up] Run SYNTH-4 — question", "t-mix-2", { clientMessageId: "order-up-wake:ev-4" });
+  w.say("user_message", "Owner note 2", "t-mix-2");
+  w.say("assistant_message", "Mixed reply 2 stays private", "t-mix-2");
+  await w.end("t-mix-2");
+
+  // Uncertain turn: assistant_message with no user_message in that turn (e.g. agent callback).
+  w.say("tool_call", "agent_finished", "t-callback");
+  w.say("assistant_message", "Callback reply stays private", "t-callback");
+  await w.end("t-callback");
+
+  // Uncertain turn: missing turnId.
+  w.say("assistant_message", "Orphan reply stays private", undefined);
+  await w.end("t-orphan");
+
+  assert.deepEqual(w.texts(), ["hello", "Assistant: hi", "Owner note 1", "Owner note 2"]);
+});
+
+test("queued automated prompts stay private across restarts and re-sharing while queued human prompts work", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+
+  // During owner turn t1, both an automated wake (t2) and a human prompt (t3) are queued.
+  w.say("user_message", "Owner turn 1", "t1");
+  w.say("user_message", "[Order Up] Run SYNTH-5 — summary", "t2", { messageId: "order-up-wake:ev-5" });
+  w.say("user_message", "Queued owner turn 3", "t3");
+  w.say("assistant_message", "Answer 1", "t1");
+  await w.end("t1");
+  assert.deepEqual(w.texts(), ["Owner turn 1", "Queued owner turn 3", "Assistant: Answer 1"]);
+
+  // Restart daemon before t2 and t3 complete.
+  await w.chats.close();
+  w.start();
+
+  w.say("assistant_message", "Private automated answer 2", "t2");
+  await w.end("t2");
+  w.say("assistant_message", "Public queued owner answer 3", "t3");
+  await w.end("t3");
+  assert.deepEqual(w.texts(), [
+    "Owner turn 1",
+    "Queued owner turn 3",
+    "Assistant: Answer 1",
+    "Assistant: Public queued owner answer 3",
+  ]);
+
+  // Re-sharing: swarm summary recorded while private stays private after re-sharing.
+  await w.set(false);
+  const swarmNotice = "[Buzz swarm] Synthetic reshare (44444444-4444-4444-8444-444444444444) — completed (1 worker).";
+  await w.chats.recordAutomatedPrompt("chat", swarmNotice);
+  await w.set(true);
+  w.say("user_message", swarmNotice, "t4");
+  w.say("assistant_message", "Private after reshare", "t4");
+  await w.end("t4");
+  assert.equal(w.texts().includes("Private after reshare"), false);
+  assert.equal(w.texts().some((text) => text.includes("Synthetic reshare")), false);
+});
+
+test("human text resembling automated notices is still shared and teammate replies are not echoed", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+
+  const lookalikeOrderUp = "[Order Up] Run SYNTH-9 (Synthetic) — question: should we ship?";
+  const lookalikeSwarm = "[Buzz swarm] Synthetic (55555555-5555-4555-8555-555555555555) — completed (2 workers).";
+  await w.turn("t1", lookalikeOrderUp, "Yes, ship it.");
+  await w.turn("t2", lookalikeSwarm, "Looks good.");
+
+  w.reply(MATE_GATEWAY, "[Order Up] I pasted a status line as a human");
+  await w.poll();
+  w.say("assistant_message", "Ack from assistant", "turn-p1");
+  await w.end("turn-p1");
+
+  assert.deepEqual(w.texts(), [
+    lookalikeOrderUp,
+    "Assistant: Yes, ship it.",
+    lookalikeSwarm,
+    "Assistant: Looks good.",
+    "Assistant: Ack from assistant",
+  ]);
 });
