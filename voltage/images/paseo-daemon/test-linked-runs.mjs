@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createLinkedRuns } from "./channels/server/linked-runs.mjs";
+import { buildGhostKitchenCatchupBoard } from "./channels/shared/catchup-board.mjs";
 
 const owner = "a".repeat(64);
 const channel = "11111111-1111-4111-8111-111111111111";
@@ -366,6 +367,127 @@ test("a merged or closed pull request never reports an open review", async () =>
   assert.deepEqual((await staged("pr_open", { prUrl: pr, review: merged })).review, merged);
   for (const review of [evidence(), evidence(owner, { state: "closed", merged: false })]) {
     assert.equal((await staged("merged", { prUrl: pr, review })).review, null);
+  }
+});
+
+test("Order Up stage closed maps to cancelled and validates closed unmerged review evidence", async () => {
+  for (const action of ["review", "merge"]) {
+    const review = evidence(owner, { state: "closed", merged: false, action });
+    const f = fixture();
+    Object.assign(f.link, {
+      stage: "closed",
+      prUrl: pr,
+      review,
+      outcome: "Closed without merging",
+      blocker: "Stale blocker",
+      decision: { id: "d1", assignee: owner, question: "Still waiting?" },
+      open: action === "review",
+    });
+    f.run.stage = "closed";
+    const result = await f.read(input);
+    assert.equal(result.snapshots[0].state, "cancelled");
+    assert.equal(result.snapshots[0].step, "closed");
+    assert.equal(result.snapshots[0].outcome, "Closed without merging");
+    assert.equal(result.snapshots[0].blocker, null);
+    assert.equal(result.snapshots[0].decision, null);
+    assert.equal(result.bindings[0].decisionId, undefined);
+    assert.equal(result.bindings[0].prUrl, pr);
+    assert.deepEqual(result.bindings[0].review, review);
+    assert.deepEqual(result.snapshots[0].allowedActions, action === "review" ? ["status", "open"] : ["status"]);
+    assert.equal(result.snapshots[0].runLink, action === "review" ? origin + "/runs/" + f.run.id : null);
+    assert.equal(result.bindings[0].openOrigin, action === "review" ? origin : undefined);
+  }
+  // Contradictory, foreign, malformed, and missing-PR evidence is rejected.
+  for (const review of [
+    evidence(owner, { state: "open", merged: false }),
+    evidence(owner, { state: "closed", merged: true }),
+    evidence(owner, { state: "closed", merged: "false" }),
+    evidence(root, { state: "closed", merged: false }),
+    evidence(owner, { state: "closed", merged: false, head: "abc" }),
+    evidence(owner, { state: "closed", merged: false, action: "approve" }),
+    evidence(owner, { state: "closed", merged: false, requestId: " " }),
+  ]) {
+    const got = await staged("closed", { prUrl: pr, review });
+    assert.equal(got.state, "cancelled");
+    assert.equal(got.review, null, JSON.stringify(review));
+  }
+  const missingPr = await staged("closed", { prUrl: undefined, review: evidence(owner, { state: "closed", merged: false }) });
+  assert.deepEqual([missingPr.state, missingPr.prUrl, missingPr.review], ["cancelled", null, null]);
+  // Permission loss still fails closed for stage closed.
+  const denied = fixture();
+  denied.link.stage = "closed";
+  denied.run.stage = "closed";
+  denied.role = "guest";
+  assert.equal(await denied.read(input), null);
+});
+
+test("closed unmerged PR stays in Done on the Board and never exposes stale review or merge actions", async () => {
+  const nowMs = Date.now();
+  const nowSecs = Math.floor(nowMs / 1000);
+  const updated = new Date(nowMs - 60_000).toISOString();
+  for (const [action, review] of [
+    ["review", evidence(owner, { state: "closed", merged: false, action: "review" })],
+    ["merge", evidence(owner, { state: "closed", merged: false, action: "merge" })],
+    ["contradictory", evidence(owner, { state: "open", merged: false, action: "merge" })],
+  ]) {
+    const f = fixture();
+    Object.assign(f.link, { stage: "closed", updated, prUrl: pr, review, outcome: "Closed without merging" });
+    Object.assign(f.run, { stage: "closed", updated });
+    const result = await f.read(input);
+    const [binding] = result.bindings;
+    const [snapshot] = result.snapshots;
+    assert.equal(snapshot.state, "cancelled", action);
+    const activity = {
+      status: "live",
+      viewer: owner,
+      refreshedAt: nowMs,
+      marker: { epoch: result.epoch, sequence: 1 },
+      channels: [{
+        channel,
+        directory: "ops",
+        name: "ops",
+        canPost: true,
+        threads: [{
+          root,
+          lastAt: nowSecs - 60,
+          openable: true,
+          messages: 1,
+          starter: { pubkey: owner },
+          agents: [],
+          rootPreview: "Closed PR thread",
+          recentReplies: [],
+        }],
+      }],
+    };
+    const model = buildGhostKitchenCatchupBoard({
+      activity,
+      inbox: { status: "live", items: [] },
+      linkedBindings: [{
+        viewer: result.viewer,
+        epoch: result.epoch,
+        channel: result.channel,
+        root: result.root,
+        runId: binding.runId,
+        state: snapshot.state,
+        step: snapshot.step,
+        blocker: snapshot.blocker,
+        outcome: snapshot.outcome,
+        updatedAt: snapshot.updatedAt,
+        prUrl: binding.prUrl,
+        prOpenUnmerged: false,
+        review: binding.review,
+      }],
+      catchupState: { checked: {} },
+      nowMs,
+      localDayStartMs: nowMs - 7_200_000,
+    });
+    assert.deepEqual(model.byBucket.done_today.map((card) => card.root), [root], action);
+    assert.equal(model.byBucket.ready_to_check.length, 0, action);
+    assert.equal(model.byBucket.needs_you.length, 0, action);
+    assert.equal(model.byBucket.in_progress.length, 0, action);
+    const [card] = model.byBucket.done_today;
+    assert.equal(card.driveState, "done", action);
+    assert.doesNotMatch(card.statusLine, /^(Review|Decide on merge) PR #/, action);
   }
 });
 
