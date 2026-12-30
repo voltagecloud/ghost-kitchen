@@ -2812,4 +2812,153 @@ mod tests {
         assert!(data.get(JOB_WORKFLOW_DRAFT_ENV).is_none());
         assert!(data.get("buzz_job_event_workflow_draft").is_none());
     }
+
+    #[tokio::test]
+    async fn direct_job_workflow_draft_with_grant_pins_grant_wf_v1_and_refuses_excess_expiry() {
+        let f = TestFixture::new().await;
+        let now = Timestamp::now().as_secs();
+        let channel_id = Uuid::from_bytes([0x6c; 16]);
+        let thread_root = EventId::from_byte_array([0x9d; 32]).to_hex();
+        let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819";
+        let session = "session-grant-wf-1";
+        let attempt = "attempt-1";
+        let grant_expires = now + 1200;
+
+        let grant = buzz_sdk::job_events::ScopeGrant::sign(
+            &f.controller,
+            &f.agent.public_key(),
+            ("kitchen-1", run, session, attempt),
+            &["ghost-kitchen"],
+            grant_expires,
+        )
+        .unwrap();
+        let grant_tag = grant.to_tag().unwrap();
+
+        let make_req = |wf: &nostr::Event| {
+            json!({
+                "developer": "dev",
+                "agent_pubkey": f.agent.public_key().to_hex(),
+                "channel_id": channel_id,
+                "thread_root": thread_root,
+                "job_events": {
+                    "owner": f.controller.public_key().to_hex(),
+                    "grant": grant_tag,
+                    "scope": {
+                        "kitchen": "kitchen-1",
+                        "run": run,
+                        "session": session,
+                        "attempt": attempt,
+                        "project": "ghost-kitchen"
+                    },
+                    "repository": "voltagecloud/ghost-kitchen",
+                    "workflow_draft": wf
+                }
+            })
+        };
+
+        // 1. Workflow authorization outliving the grant by 1 second is refused with no launch.
+        let overlong_payload = workflow_draft_payload(
+            &f,
+            channel_id,
+            &thread_root,
+            run,
+            session,
+            attempt,
+            grant_expires + 1,
+        );
+        let overlong_event =
+            buzz_sdk::workflow_draft::sign_event(&f.owner, &overlong_payload, Timestamp::from(now))
+                .unwrap();
+        let (status, reply) = f
+            .post("/v1/jobs/start", Some(&f.token), make_req(&overlong_event))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "reply={reply}");
+        assert_eq!(reply["code"], "invalid_workflow_draft");
+        assert_eq!(
+            reply["error"],
+            WorkflowDraftError::ExpiryTooLong.to_string()
+        );
+        {
+            let state = f.state.lock().unwrap();
+            assert!(state.sandboxes.is_empty(), "refused job must not launch");
+            assert!(
+                state.secrets.keys().all(|k| !k.starts_with("wf-draft-")),
+                "refused job must not record replay consumption"
+            );
+        }
+
+        // 2. Workflow authorization expiring at the exact grant boundary succeeds with a
+        // valid grant-wf-v1 journal pin.
+        let valid_payload = workflow_draft_payload(
+            &f,
+            channel_id,
+            &thread_root,
+            run,
+            session,
+            attempt,
+            grant_expires,
+        );
+        let valid_event =
+            buzz_sdk::workflow_draft::sign_event(&f.owner, &valid_payload, Timestamp::from(now))
+                .unwrap();
+        let (status, reply) = f
+            .post("/v1/jobs/start", Some(&f.token), make_req(&valid_event))
+            .await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert_eq!(reply["ok"], true);
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap().to_owned();
+
+        let expected_normalized = buzz_sdk::workflow_draft::NormalizedWorkflowDraft {
+            repository: valid_payload.repository.clone(),
+            base_ref: valid_payload.base_ref.clone(),
+            base: valid_payload.base.clone(),
+            path: valid_payload.path.clone(),
+            content_sha256: valid_payload.content_sha256.clone(),
+            template_path: valid_payload.template_path.clone(),
+            run: run.to_owned(),
+            branch: valid_payload.branch.clone(),
+            owner: f.owner.public_key().to_hex(),
+            expires: grant_expires,
+            merge_mode: valid_payload.merge_mode.clone(),
+        };
+        let raw_wf = serde_json::to_string(&expected_normalized).unwrap();
+        let pin_key = serde_json::to_vec(&(
+            "grant-wf-v1",
+            f.controller.public_key(),
+            f.agent.public_key(),
+            &valid_payload.scope,
+            raw_wf.as_str(),
+        ))
+        .unwrap();
+        let developer = f.manager.config().developer_by_id("dev").unwrap();
+        let expected_pin = job_binding::journal_pin_with_key(
+            developer,
+            &channel_id.to_string(),
+            &thread_root,
+            "wss://relay.example.invalid",
+            &pin_key,
+        )
+        .unwrap();
+
+        let state = f.state.lock().unwrap();
+        let sandbox = state.sandboxes.get(&sandbox_name).expect("sandbox created");
+        assert_eq!(
+            sandbox["metadata"]["annotations"]["sandbox.voltage.cloud/job-journal"],
+            format!("job-journal-v2:{expected_pin}:isolated-v1")
+        );
+        let spec = &sandbox["spec"]["podTemplate"]["spec"];
+        let launch_secret_name = spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let data = &state.secrets[launch_secret_name]["data"];
+        assert_eq!(decode_secret_val(&data[JOB_WORKFLOW_DRAFT_ENV]), raw_wf);
+        assert_eq!(
+            decode_secret_val(&data["BUZZ_JOB_EVENT_OWNER"]),
+            f.controller.public_key().to_hex()
+        );
+        assert!(data.get("BUZZ_JOB_EVENT_GRANT").is_some());
+        assert!(data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none());
+        assert!(data.get("BUZZ_JOB_EVENT_REVISION").is_none());
+        assert!(state.secrets.keys().any(|k| k.starts_with("wf-draft-")));
+    }
 }

@@ -637,6 +637,10 @@ pub const KIND_SANDBOX_SESSION_CONTROL: u32 = 24210;
 /// ephemeral: the relay never stores it, and producers retry from their own
 /// durable outbox until the owner acknowledges.
 pub const KIND_SCOPED_JOB_EVENT: u32 = 24211;
+// Kind 24212 is reserved for owner-signed, single-use workflow draft
+// authorizations carried in direct-job HTTP requests (`buzz_sdk::workflow_draft::KIND`
+// in `crates/buzz-sdk/src/workflow_draft.rs`). It is not registered as a relay
+// kind and is never accepted by or stored on the relay.
 // Stream messaging
 /// NIP-29 group chat message kind. V1 used kind:10001 (replaceable range — wrong), then 40001.
 ///

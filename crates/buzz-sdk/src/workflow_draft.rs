@@ -806,4 +806,86 @@ mod tests {
             WorkflowDraftError::InvalidField("merge_mode")
         );
     }
+
+    #[test]
+    fn enforces_max_expires_boundary_and_rejects_excess() {
+        let owner = Keys::new(nostr::SecretKey::from_slice(&[0x11; 32]).unwrap());
+        let agent = Keys::new(nostr::SecretKey::from_slice(&[0x22; 32]).unwrap());
+        let channel_id = Uuid::from_bytes([0x33; 16]);
+        let thread_root = EventId::from_byte_array([0x44; 32]);
+        let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819".to_owned();
+        let now = 1_800_000_000;
+        let bound = now + 1800;
+        let scope = ScopeIds {
+            kitchen: "kitchen-1".into(),
+            run: run.clone(),
+            session: "session-1".into(),
+            attempt: "attempt-1".into(),
+            project: "ghost-kitchen".into(),
+        };
+        let mut payload = SignedWorkflowDraftPayload {
+            version: VERSION,
+            purpose: PURPOSE.into(),
+            developer: "dev".into(),
+            owner: owner.public_key().to_hex(),
+            agent: agent.public_key().to_hex(),
+            channel_id,
+            thread_root: thread_root.to_hex(),
+            scope: scope.clone(),
+            repository: "voltagecloud/ghost-kitchen".into(),
+            base_ref: "main".into(),
+            base: "0".repeat(40),
+            path: ".github/workflows/order-up-check.yml".into(),
+            content_sha256: "a".repeat(64),
+            template_path: None,
+            branch: expected_branch_for_run(&run),
+            expires: bound,
+            merge_mode: MERGE_MODE.into(),
+        };
+        let expected = ExpectedLaunch {
+            developer: "dev",
+            owner: owner.public_key(),
+            agent: agent.public_key(),
+            channel_id,
+            thread_root,
+            scope: &scope,
+            repository: "voltagecloud/ghost-kitchen",
+            max_expires: Some(bound),
+            now,
+        };
+
+        // At the exact max_expires boundary: accepted by both verify_event and validate.
+        let at_bound = sign_event(&owner, &payload, Timestamp::from(now)).unwrap();
+        let verified = verify_event(&at_bound, &expected).unwrap();
+        assert_eq!(verified.expires(), bound);
+        assert_eq!(
+            verified.normalized().validate(
+                &owner.public_key(),
+                &scope.run,
+                &payload.repository,
+                Some(bound),
+                now,
+            ),
+            Ok(())
+        );
+        // NormalizedWorkflowDraft::validate also refuses when max_expires is 1s below expires.
+        assert_eq!(
+            verified.normalized().validate(
+                &owner.public_key(),
+                &scope.run,
+                &payload.repository,
+                Some(bound - 1),
+                now,
+            ),
+            Err(WorkflowDraftError::ExpiryTooLong)
+        );
+
+        // Just beyond max_expires (bound + 1, still well within MAX_LIFETIME_SECS): refused.
+        payload.expires = bound + 1;
+        let beyond_bound = sign_event(&owner, &payload, Timestamp::from(now)).unwrap();
+        assert_eq!(
+            verify_event(&beyond_bound, &expected).unwrap_err(),
+            WorkflowDraftError::ExpiryTooLong
+        );
+    }
 }
