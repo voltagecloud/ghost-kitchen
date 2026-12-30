@@ -1246,8 +1246,92 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
   }).linkedBindings[0];
   assert.deepEqual(projectFinished()?.review, grant);
   assert.equal(projectFinished()?.prUrl, finished.bindings[0].prUrl);
+  assert.equal(projectFinished()?.prOpenUnmerged, true);
   finished.bindings[0].review = { ...grant, assignee: otherViewer };
-  assert.equal(projectFinished()?.review, null);
+  const otherReviewerProjected = projectFinished();
+  assert.equal(otherReviewerProjected?.review, null);
+  assert.equal(otherReviewerProjected?.prOpenUnmerged, true);
+  const otherReviewerBoard = buildGhostKitchenCatchupBoard({
+    activity: liveActivity,
+    nowMs,
+    localDayStartMs: nowMs - 3600_000,
+    linkedBindings: otherReviewerProjected ? [otherReviewerProjected] : [],
+  });
+  const otherReviewerCard = otherReviewerBoard.cards.find((c) => c.root === hex(1));
+  assert.equal(otherReviewerCard?.bucket, "done_today");
+  assert.equal(otherReviewerCard?.canCheck, false);
+  assert.equal(otherReviewerCard?.driveState, "waiting_external");
+  assert.equal(otherReviewerBoard.attentionCount, 0);
+  assert.equal(otherReviewerBoard.driveCounts.waiting_external, 1);
+
+  finished.bindings[0].review = { ...grant, assignee: otherViewer, state: "closed" };
+  const closedOtherProjected = projectFinished();
+  assert.equal(closedOtherProjected?.review, null);
+  assert.equal(closedOtherProjected?.prOpenUnmerged, false);
+  const closedOtherBoard = buildGhostKitchenCatchupBoard({
+    activity: liveActivity,
+    nowMs,
+    localDayStartMs: nowMs - 3600_000,
+    linkedBindings: closedOtherProjected ? [closedOtherProjected] : [],
+  });
+  assert.equal(closedOtherBoard.cards.find((c) => c.root === hex(1))?.driveState, "done");
+  assert.equal(closedOtherBoard.driveCounts.waiting_external, 0);
+
+  finished.bindings[0].review = null;
+  const missingReviewProjected = projectFinished();
+  assert.equal(missingReviewProjected?.review, null);
+  assert.equal(missingReviewProjected?.prOpenUnmerged, false);
+  const missingReviewBoard = buildGhostKitchenCatchupBoard({
+    activity: liveActivity,
+    nowMs,
+    localDayStartMs: nowMs - 3600_000,
+    linkedBindings: missingReviewProjected ? [missingReviewProjected] : [],
+  });
+  assert.equal(missingReviewBoard.cards.find((c) => c.root === hex(1))?.driveState, "done");
+  assert.equal(missingReviewBoard.driveCounts.waiting_external, 0);
+
+  // Revoked channel and mismatched viewer drop prOpenUnmerged completely (no review/attention/waiting leak).
+  finished.bindings[0].review = { ...grant, assignee: otherViewer };
+  const revokedAct = structuredClone(liveActivity);
+  revokedAct.channels[0].canPost = false;
+  assert.equal(
+    projectVerifiedBoardLinks({
+      activity: revokedAct,
+      reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: finished }],
+      nowSecs, getActivity: () => revokedAct, isStillMounted: () => true, currentGeneration: () => 0,
+    }).linkedBindings.length,
+    0,
+  );
+  const mismatchedViewerFinished = { ...finished, viewer: otherViewer };
+  assert.equal(
+    projectVerifiedBoardLinks({
+      activity: liveActivity,
+      reads: [{ parentId: parentA, channel: opsChannel, root: hex(1), generation: 0, read: mismatchedViewerFinished }],
+      nowSecs, getActivity: () => liveActivity, isStillMounted: () => true, currentGeneration: () => 0,
+    }).linkedBindings.length,
+    0,
+  );
+  if (otherReviewerProjected) {
+    const revokedDirectBoard = buildGhostKitchenCatchupBoard({
+      activity: revokedAct,
+      nowMs,
+      localDayStartMs: nowMs - 3600_000,
+      linkedBindings: [otherReviewerProjected],
+    });
+    assert.equal(revokedDirectBoard.cards.find((c) => c.root === hex(1))?.driveState, "done");
+    assert.equal(revokedDirectBoard.driveCounts.waiting_external, 0);
+    assert.equal(revokedDirectBoard.attentionCount, 0);
+
+    const wrongViewerDirectBoard = buildGhostKitchenCatchupBoard({
+      activity: liveActivity,
+      nowMs,
+      localDayStartMs: nowMs - 3600_000,
+      linkedBindings: [{ ...otherReviewerProjected, viewer: otherViewer }],
+    });
+    assert.equal(wrongViewerDirectBoard.cards.find((c) => c.root === hex(1))?.driveState, "done");
+    assert.equal(wrongViewerDirectBoard.driveCounts.waiting_external, 0);
+    assert.equal(wrongViewerDirectBoard.attentionCount, 0);
+  }
 
   const guestActivity = structuredClone(liveActivity);
   guestActivity.channels[0].canPost = false;
@@ -2490,6 +2574,187 @@ test("an older open in flight never replaces a newer seen result on screen", asy
     void store.check({ key, channel: "channel", root: "root", activityMs, watermarkId: `result:summary:${"a".repeat(64)}` });
     assert.equal(store.getSnapshot().effective.watermarks[seen], newer);
     assert.equal(store.getSnapshot().effective.checked[seen], 2000);
+  }
+});
+
+test("Engineering drill-down renders Order Up Expediter status without polluting workspace sidebar counts", { timeout: 10_000 }, async () => {
+  const emptyActivity = {
+    status: "live",
+    marker: { epoch: "epoch-exp", sequence: 1 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You"],
+        threads: [],
+      },
+    ],
+  };
+  const emptyInbox = { status: "live", error: null, supported: true, items: [] };
+  const makeHarness = (expediter) => {
+    const screens = new Map();
+    const sidebarItems = new Map();
+    const client = {
+      addScreen(entry) {
+        screens.set(entry.id, entry);
+        return () => screens.delete(entry.id);
+      },
+      addSidebarHeaderItem(entry) {
+        sidebarItems.set(entry.id, entry);
+        return () => sidebarItems.delete(entry.id);
+      },
+      rpc: async (contract) => {
+        if (contract.name === "channels.catchup.state") {
+          return contracts.catchupStateSnapshot.parse({
+            checked: {},
+            watermarks: {},
+            updatedAt: nowMs,
+            orderUp: {
+              reachable: true,
+              webUrl: "https://order-up.example",
+              summary: {
+                needsYouCount: 2,
+                hostAlias: "lab",
+                fleetEnabled: false,
+                expediter,
+              },
+            },
+          });
+        }
+        return {};
+      },
+    };
+    const stop = contributeCatchupBoard(client, () => emptyActivity, () => emptyInbox);
+    return { screens, sidebarItems, stop };
+  };
+
+  // 1. Healthy shadow mode renders mode, scope boundary, and aggregate counts while sidebar stays clean ("Board").
+  const shadow = makeHarness({
+    mode: "shadow",
+    corrupt: false,
+    pendingProposalsCount: 2,
+    driveCounts: { driving: 3, waitingExternal: 4, needsOwner: 1, done: 8, parked: 0 },
+  });
+  let tree;
+  let sidebarTree;
+  try {
+    const Screen = shadow.screens.get(BOARD_SCREEN).Component;
+    const Sidebar = shadow.sidebarItems.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1" },
+          layout: { compact: false },
+          navigation: { navigate: () => {} },
+        }),
+      );
+      sidebarTree = create(
+        React.createElement(Sidebar, {
+          openScreen: () => {},
+          currentScreen: null,
+          host: { id: "h1" },
+        }),
+      );
+    });
+    const sidebarRow = sidebarTree.root.findByType("SidebarRow");
+    assert.equal(sidebarRow.props.label, "Board", "Order Up Expediter must not pollute workspace sidebar counts");
+
+    const engToggle = tree.root
+      .findAllByType("Pressable")
+      .find((node) => /Engineering/.test(textContent(node)));
+    assert.ok(engToggle, "Engineering toggle rendered");
+    await act(async () => {
+      engToggle.props.onPress();
+    });
+
+    const expCard = tree.root.findByProps({ testID: "gk-engineering-expediter" });
+    const rendered = textContent(expCard);
+    assert.match(rendered, /Order Up Expediter \(shadow\)/);
+    assert.match(rendered, /Keeps active work moving · Status & follow-ups only — start new work in a workspace thread/);
+    assert.match(rendered, /3 driving · 4 waiting · 1 need attention · 0 parked · 2 shadow proposals/);
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    if (sidebarTree) await act(async () => { sidebarTree.unmount(); });
+    shadow.stop();
+  }
+
+  // 2. Partial healthy shadow summary (driveCounts: null, pendingProposalsCount > 0) still renders proposal total.
+  const partialShadow = makeHarness({
+    mode: "shadow",
+    corrupt: false,
+    pendingProposalsCount: 1,
+    driveCounts: null,
+  });
+  let partialTree;
+  try {
+    const Screen = partialShadow.screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      partialTree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1" },
+          layout: { compact: false },
+          navigation: { navigate: () => {} },
+        }),
+      );
+    });
+    const engToggle = partialTree.root
+      .findAllByType("Pressable")
+      .find((node) => /Engineering/.test(textContent(node)));
+    assert.ok(engToggle, "Engineering toggle rendered for partial shadow summary");
+    await act(async () => {
+      engToggle.props.onPress();
+    });
+    const expText = textContent(partialTree.root.findByProps({ testID: "gk-engineering-expediter" }));
+    assert.match(expText, /Order Up Expediter \(shadow\)/);
+    assert.match(expText, /1 shadow proposal/);
+    assert.doesNotMatch(expText, /driving ·/);
+  } finally {
+    if (partialTree) await act(async () => { partialTree.unmount(); });
+    partialShadow.stop();
+  }
+
+  // 3. Corrupt ledger renders safe fixed label with no counts or proposals.
+  const corrupt = makeHarness({
+    mode: "shadow",
+    corrupt: true,
+    pendingProposalsCount: 0,
+    driveCounts: null,
+  });
+  let corruptTree;
+  try {
+    const Screen = corrupt.screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      corruptTree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1" },
+          layout: { compact: false },
+          navigation: { navigate: () => {} },
+        }),
+      );
+    });
+    const engToggle = corruptTree.root
+      .findAllByType("Pressable")
+      .find((node) => /Engineering/.test(textContent(node)));
+    assert.ok(engToggle, "Engineering toggle rendered for corrupt ledger");
+    await act(async () => {
+      engToggle.props.onPress();
+    });
+    const expText = textContent(corruptTree.root.findByProps({ testID: "gk-engineering-expediter" }));
+    assert.match(expText, /Order Up Expediter · corrupt ledger/);
+    assert.doesNotMatch(expText, /driving ·/);
+    assert.doesNotMatch(expText, /proposal/);
+  } finally {
+    if (corruptTree) await act(async () => { corruptTree.unmount(); });
+    corrupt.stop();
   }
 });
 

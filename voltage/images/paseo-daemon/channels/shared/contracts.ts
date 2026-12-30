@@ -500,6 +500,21 @@ export const preview = defineRpc({
   }),
 });
 
+export const orderUpExpediterDriveCounts = z.object({
+  driving: z.number().int().nonnegative(),
+  waitingExternal: z.number().int().nonnegative(),
+  needsOwner: z.number().int().nonnegative(),
+  done: z.number().int().nonnegative(),
+  parked: z.number().int().nonnegative(),
+});
+
+export const orderUpExpediterSummary = z.object({
+  mode: z.enum(["shadow", "active", "off"]),
+  corrupt: z.boolean(),
+  driveCounts: orderUpExpediterDriveCounts.nullable(),
+  pendingProposalsCount: z.number().int().nonnegative(),
+});
+
 export const catchupStateSnapshot = z.object({
   checked: z.record(z.string().max(180), z.number().int().nonnegative()),
   watermarks: z.record(z.string().max(180), z.string().max(160)).default({}),
@@ -511,6 +526,7 @@ export const catchupStateSnapshot = z.object({
       needsYouCount: z.number().int().nonnegative(),
       hostAlias: z.string().nullable(),
       fleetEnabled: z.boolean(),
+      expediter: orderUpExpediterSummary.nullable().optional(),
     }).nullable(),
   }).nullable(),
 });
