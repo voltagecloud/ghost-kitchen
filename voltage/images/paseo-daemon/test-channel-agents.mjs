@@ -665,8 +665,8 @@ test("Board: preview coverage keeps redundant active and blocked rows out of the
   for (const state of ["working", "waiting", "blocked"]) {
     const agents = crowd.map((pubkey) => ({ pubkey, owner }));
     const { thread, card } = await boardOver([
-      { ...agents[0], state, text: "Visible update" }, ...agents.slice(1),
-      { pubkey: last, owner, state, at: nowSecs - 60, text: "Redundant update" },
+      { ...agents[0], state, at: state === "working" ? nowSecs - 60 : nowSecs - 600, text: "Visible update" }, ...agents.slice(1),
+      { pubkey: last, owner, state, at: state === "working" ? nowSecs - 600 : nowSecs - 60, text: "Redundant update" },
     ], { starter: owner });
     assert.equal(card.bucket, state === "blocked" ? "needs_you" : "in_progress");
     assert.equal(card.receipt, "Visible update");
@@ -817,6 +817,81 @@ test("Board: a waiting agent 17 holds In progress after the preview's working su
   assert.equal(later.bucket, "in_progress");
   assert.equal(later.receipt, "Waiting for CI");
 });
+
+test("Board: a newer working agent 17 shows the latest update and holds In progress after visible work expires", async () => {
+  const [first, ...rest] = stoppedCrowd();
+  const roster = [
+    { ...first, state: "working", at: nowSecs - 598, text: "Visible update" }, ...rest,
+    { pubkey: last, owner, state: "working", at: nowSecs - 60, text: "Newer working update" },
+  ];
+  const run = await boardOver(roster);
+  const snapshot = run.feed.current();
+  assert.equal(run.thread.agents.length, 16);
+  assert.ok(!run.thread.agents.some((agent) => agent.pubkey === last));
+  assert.equal(run.thread.agentFacts.active?.pubkey, last);
+  assert.equal(run.card.bucket, "in_progress");
+  assert.equal(run.card.receipt, "Newer working update");
+  assert.equal(run.card.actor.pubkey, last);
+  const later = await run.board(snapshot, nowSecs + 5);
+  assert.equal(later.bucket, "in_progress");
+  assert.equal(later.receipt, "Newer working update");
+  assert.equal(later.actor.pubkey, last);
+  const expired = await run.board(snapshot, nowSecs + 541);
+  assert.notEqual(expired.bucket, "in_progress");
+
+  const paused = await boardOver(roster, {
+    addReplies(root, events) { events.push(control(sam, nowSecs - 30, root.id, "stop")); },
+  });
+  assert.equal(paused.thread.paused?.pubkey, sam);
+  assert.notEqual(paused.card.bucket, "in_progress");
+});
+
+test("Board: an already-visible newest working agent keeps older clipped working rows out of the snapshot", async () => {
+  const [first, second, ...rest] = stoppedCrowd();
+  const run = await boardOver([
+    { ...first, state: "working", at: nowSecs - 598, text: "Older visible update" },
+    { ...second, state: "working", at: nowSecs - 60, text: "Newest visible update" },
+    ...rest,
+    { pubkey: last, owner, state: "working", at: nowSecs - 120, text: "Older clipped update" },
+  ]);
+  assert.equal(run.thread.agents.length, 16);
+  assert.equal(run.thread.agentFacts.active, null);
+  assert.ok(!JSON.stringify(run.thread).includes("Older clipped update"));
+  assert.equal(run.card.bucket, "in_progress");
+  assert.equal(run.card.receipt, "Newest visible update");
+  assert.equal(run.card.actor.pubkey, second.pubkey);
+  const later = await run.board(run.feed.current(), nowSecs + 5);
+  assert.equal(later.bucket, "in_progress");
+  assert.equal(later.receipt, "Newest visible update");
+});
+
+for (const kind of ["private", "unchecked", "unverified"]) {
+  test(`Board: ${kind} newer working agent 17 cannot replace or extend expiring visible work`, async () => {
+    const [first, ...rest] = stoppedCrowd();
+    const run = await boardOver([
+      { ...first, state: "working", at: nowSecs - 598, text: "Visible update" }, ...rest,
+      { pubkey: last, owner: kind === "private" ? avery : owner, state: "working", at: nowSecs - 60, text: "Hidden working update" },
+    ], {
+      shared: (key) => kind !== "private" || key !== avery,
+      unchecked: kind === "unchecked" ? [last] : [],
+      unverified: kind === "unverified" ? [last] : [],
+    });
+    assert.equal(run.thread.agentFacts.active, null);
+    if (kind === "unchecked") assert.equal(run.thread.agentFacts.complete, false);
+    assert.equal(run.card.bucket, "in_progress");
+    assert.equal(run.card.receipt, "Visible update");
+    const later = await run.board(run.feed.current(), nowSecs + 5);
+    assert.notEqual(later.bucket, "in_progress");
+    const sent = JSON.stringify([run.thread, run.card, later]);
+    assert.ok(!sent.includes("Hidden working update"));
+    if (kind === "unverified") {
+      assert.deepEqual(run.thread.agents.filter((row) => row.pubkey === last).map(({ state, at, text }) => ({ state, at, text })),
+        [{ state: "unknown", at: null, text: "" }]);
+    } else {
+      assert.ok(!sent.includes(last));
+    }
+  });
+}
 
 test("Board and linked feed: only the viewer's PR decisions reach Ready to check, and a failed feed hides it", async () => {
   // The linked read checks freshness against the wall clock, so this fixture does too.

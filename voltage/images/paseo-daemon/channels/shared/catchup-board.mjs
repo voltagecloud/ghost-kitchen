@@ -947,6 +947,17 @@ function classifyThreadAgents(agents, viewer, nowSecs, paused) {
     }
   }
 
+  active.sort((a, b) => {
+    const rank = (entry) => (entry.resolved.state === "working" ? 0 : 1);
+    const byState = rank(a) - rank(b);
+    if (byState !== 0) return byState;
+    const byAt = (Number(b.agent.at) || 0) - (Number(a.agent.at) || 0);
+    if (byAt !== 0) return byAt;
+    const aId = typeof a.agent.summaryId === "string" ? a.agent.summaryId : "";
+    const bId = typeof b.agent.summaryId === "string" ? b.agent.summaryId : "";
+    return bId > aId ? 1 : bId < aId ? -1 : 0;
+  });
+
   const all = [...needsYou, ...blocked, ...active, ...pausedList, ...stopped, ...other];
   const pickPrimary = () =>
     needsYou[0] ?? blocked[0] ?? active[0] ?? pausedList[0] ?? stopped[0] ?? other[0] ?? null;
