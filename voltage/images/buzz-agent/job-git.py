@@ -163,19 +163,23 @@ class Forge:
         self.default_token = settings['token']
         self.tokens = settings.get('tokens', {})
         self.policy_base = None
+        self.protected = set()
         self.repair = None
         if 'publish_policy' in settings:
             policy = settings['publish_policy']
             check(isinstance(policy, dict) and 'workflow_draft' not in policy
+                  and 'parent_pr' not in policy
                   and isinstance(policy.get('base'), str)
                   and re.fullmatch(OID, policy['base']), 'invalid publish base')
             rules = policy.get('protected_paths')
             check(isinstance(rules, list) and 0 < len(rules) <= 128
-                  and all(isinstance(rule, str) and 0 < len(rule) <= 256 and rule.strip('/')
+                  and all(isinstance(rule, str) and 0 < len(rule) <= 256
+                          and not rule.startswith('/') and '\0' not in rule and rule.strip('/')
                           for rule in rules), 'invalid protected path list')
             self.repair = policy.get('repair')
             if self.repair is not None:
-                check(isinstance(self.repair, dict) and type(self.repair.get('number')) is int
+                check(isinstance(self.repair, dict)
+                      and type(self.repair.get('number')) is int and 0 < self.repair['number'] < 10**10
                       and isinstance(self.repair.get('branch'), str) and re.fullmatch(BRANCH, self.repair['branch'])
                       and isinstance(self.repair.get('head'), str) and re.fullmatch(OID, self.repair['head']),
                       'invalid draft repair settings')
@@ -212,6 +216,18 @@ class Forge:
         if self.workflow_draft is not None:
             check(self.revision is None and self.repair is None and not self.allow_open_revision,
                   'workflow draft is limited to a single new draft PR')
+        self.parent_pr = parse_parent_pr(settings.get('parent_pr'))
+        self._resolved_parent = None
+        if self.parent_pr is not None:
+            check(self.policy_base is not None and bool(self.protected),
+                  'stacked parent PR requires a valid publish policy')
+            check(not self.allow_open_revision, 'stacked parent PR is draft-only')
+            check(self.revision is None, 'stacked parent PR cannot combine with PR revision')
+            check(self.workflow_draft is None, 'stacked parent PR cannot combine with workflow draft')
+            if self.repair is not None:
+                check(self.repair['number'] != self.parent_pr['number']
+                      and self.repair['branch'] == self.branch,
+                      'invalid draft repair settings')
         mirror_dir = settings.get('mirror_dir')
         if mirror_dir is not None:
             check(isinstance(mirror_dir, str) and bool(mirror_dir) and '\0' not in mirror_dir,
@@ -266,16 +282,132 @@ class Forge:
         except urllib.error.HTTPError as e:
             raise Refused('GitHub rejected the request (HTTP %d)' % e.code) from None
 
+    def resolve_parent_pr(self):
+        """Resolve and verify the pinned parent PR live from GitHub."""
+        self.live()
+        number = self.parent_pr['number']
+        expected_sha = self.parent_pr['expected_sha']
+        pr = self.api(f'repos/{self.repo}/pulls/{number}')
+        check(isinstance(pr, dict) and pr.get('number') == number, 'invalid parent pull request metadata')
+        check(pr.get('state') == 'open'
+              and type(pr.get('merged', False)) is bool and not pr.get('merged', False),
+              'parent pull request must be open and unmerged')
+        base, head = pr.get('base') or {}, pr.get('head') or {}
+        base_repo, head_repo = base.get('repo') or {}, head.get('repo') or {}
+        check(base_repo.get('full_name') == self.repo
+              and head_repo.get('full_name') == self.repo
+              and (('id' not in base_repo and 'id' not in head_repo)
+                   or base_repo.get('id') == head_repo.get('id'))
+              and not (head_repo.get('fork') is True and base_repo.get('fork') is not True),
+              'parent pull request must be a same-repository nonfork PR')
+        check(base.get('ref') == self.base, 'parent pull request base does not match enrolled default')
+        parent_branch = head.get('ref')
+        check(isinstance(parent_branch, str) and re.fullmatch(BASE_REF, parent_branch, re.ASCII)
+              and '..' not in parent_branch and '//' not in parent_branch
+              and not parent_branch.endswith(('/', '.lock'))
+              and parent_branch != self.base and parent_branch != self.branch,
+              'invalid parent pull request branch')
+        check(head.get('sha') == expected_sha, 'parent pull request head does not match pinned commit')
+        if self._resolved_parent is not None:
+            check(parent_branch == self._resolved_parent['branch'], 'parent pull request branch changed')
+        resolved = {'number': number, 'branch': parent_branch, 'head': expected_sha, 'base': self.base}
+        self._resolved_parent = resolved
+        return resolved
+
+    def _verify_parent_ancestry(self, parent, *, child_branch=None, child_head=None):
+        """Verify parent branch head, full ancestry to trusted default, and child ancestry."""
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            work = Path(scratch)
+
+            def g(*args, **kw):
+                return self.git(*args, cwd=work, limit=MAX_SOURCE_PACK, **kw)
+
+            def fetch(*refs, depth):
+                g('fetch', '--quiet', f'--depth={depth}', '--no-tags', '--no-recurse-submodules',
+                  self.url, *refs, remote=True, timeout=SOURCE_TIMEOUT)
+
+            def covered(target_commit):
+                text = (work / 'shallow').read_bytes() if (work / 'shallow').exists() else b''
+                check(len(text) <= MAX_BOUNDARY_BYTES, 'ancestry not provable within bounds')
+                edge = text.decode('ascii', 'strict').split()
+                check(len(edge) <= MAX_BOUNDARY and all(re.fullmatch(OID, item) for item in edge),
+                      'ancestry not provable within bounds')
+                if not edge:
+                    return True
+                stdin = ''.join(item + '\n' for item in edge) + '^' + target_commit + '\n'
+                return not g('rev-list', '--max-count=1', '--stdin', data=stdin.encode())
+
+            g('init', '--bare', '--quiet')
+            for name, value in [('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),
+                                ('protocol.allow', 'never'), ('protocol.https.allow', 'always'),
+                                ('fetch.recurseSubmodules', 'false'), ('submodule.recurse', 'false')]:
+                g('config', '--local', name, value)
+
+            bases = []
+            default_tip = None
+            for depth in SOURCE_DEPTHS:
+                fetch(f'+refs/heads/{self.base}:refs/verify/base',
+                      f'+refs/heads/{parent["branch"]}:refs/verify/parent',
+                      depth=depth)
+                actual_parent = g('rev-parse', '--verify', 'refs/verify/parent^{commit}').decode().strip()
+                check(actual_parent == parent['head'], 'parent pull request branch head moved')
+                default_tip = g('rev-parse', '--verify', 'refs/verify/base^{commit}').decode().strip()
+                try:
+                    bases = g('merge-base', '--all', 'refs/verify/base', 'refs/verify/parent').decode().split()
+                except Refused:
+                    bases = []
+                if bases and (len(bases) > 1 or covered(bases[0])):
+                    break
+                bases = []
+            check(bases, 'parent pull request ancestry to default not provable within bounds')
+            check(len(bases) == 1, 'ambiguous parent pull request merge base')
+            merge_base = bases[0]
+            compare = self.api(
+                f"repos/{self.repo}/compare/{urllib.parse.quote(self.base, safe='/')}...{parent['head']}")
+            check((compare.get('merge_base_commit') or {}).get('sha') == merge_base
+                  and (compare.get('base_commit') or {}).get('sha') == default_tip,
+                  'parent pull request ancestry could not be verified or default moved')
+
+            if child_head is not None:
+                check(child_branch == self.branch, 'child branch mismatch')
+                descends = False
+                for depth in SOURCE_DEPTHS:
+                    fetch(f'+refs/heads/{child_branch}:refs/verify/child', depth=depth)
+                    actual_child = g('rev-parse', '--verify', 'refs/verify/child^{commit}').decode().strip()
+                    check(actual_child == child_head, 'child draft branch head moved')
+                    try:
+                        g('merge-base', '--is-ancestor', parent['head'], child_head)
+                        descends = True
+                        break
+                    except Refused:
+                        self.live()
+                        continue
+                check(descends, 'child draft branch does not descend from pinned parent commit')
+            return default_tip
+
     def pull(self, number):
         check(type(number) is int and 0 < number < 10**10)
+        stacked = self.parent_pr is not None
+        if stacked:
+            check(number != self.parent_pr['number'], 'cannot target parent pull request')
+            check(self._resolved_parent is not None, 'parent pull request not resolved')
+            target_base = self._resolved_parent['branch']
+        else:
+            target_base = self.base
         pr = self.api(f'repos/{self.repo}/pulls/{number}')
         draft = pr['draft']
-        draft_ok = draft is True or (self.allow_open_revision and draft is False)
+        draft_ok = draft is True or (not stacked and self.allow_open_revision and draft is False)
         branch_ok = (re.fullmatch(BRANCH, pr['head']['ref'])
-                     and ((draft is True and self.revision is None) or pr['head']['ref'] == self.branch))
+                     and ((draft is True and self.revision is None and not stacked)
+                          or pr['head']['ref'] == self.branch))
+        base_repo = (pr.get('base') or {}).get('repo')
+        base_repo_ok = ((base_repo or {}).get('full_name') == self.repo) if (stacked or base_repo is not None) else True
         check(pr['state'] == 'open' and draft_ok and pr['number'] == number
-              and pr['base']['ref'] == self.base and pr['head']['repo']['full_name'] == self.repo
-              and branch_ok and re.fullmatch(OID, pr['head']['sha'])
+              and type(pr.get('merged', False)) is bool and not pr.get('merged', False)
+              and pr['base']['ref'] == target_base and base_repo_ok
+              and (pr['head'].get('repo') or {}).get('full_name') == self.repo
+              and branch_ok and pr['head']['ref'] != target_base
+              and re.fullmatch(OID, pr['head']['sha'])
               and pr['user']['id'] == self.api('user')['id'],
               'expected your open Order Up PR in the assigned repository'
               if self.allow_open_revision
@@ -727,12 +859,16 @@ class Forge:
         if action == 'tooling':
             return self.tooling_deliver(req, pack)
         check('id' not in req and 'number' not in req and 'expected_sha' not in req
-              and 'workflow_draft' not in req, 'request refused')
+              and 'workflow_draft' not in req and 'parent_pr' not in req, 'request refused')
         number = req.get('pr')
         if self.workflow_draft is not None:
             check(number is None, 'workflow draft is limited to a single new draft PR')
         if self.revision is not None and (number is not None or action != 'status'):
             check(number == self.revision['number'], 'expected the assigned revision PR')
+        parent_info = self.resolve_parent_pr() if self.parent_pr is not None else None
+        target_base = parent_info['branch'] if parent_info is not None else self.base
+        if parent_info is not None and number is not None:
+            check(number != parent_info['number'], 'cannot target parent pull request')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
         if self.revision is not None and number is not None:
             # Pin the start of the update. confirm_push must see the new signed head.
@@ -741,6 +877,8 @@ class Forge:
             check(number == self.repair['number'] and branch == self.repair['branch']
                   and parent == self.repair['head'], 'expected the original rejected draft and head')
         info = dict(branch=branch, repository=self.repo, base=self.base)
+        if parent_info is not None:
+            info.update(target_base=target_base, parent_pr=dict(parent_info))
         if number is not None:
             info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
         if action == 'status':
@@ -759,18 +897,43 @@ class Forge:
         if action == 'publish' and self.workflow_draft is not None:
             check(not self._workflow_draft_used, 'workflow draft scope already used')
             check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired')
-        source = branch if number is not None else self.base
+        source = branch if number is not None else target_base
         head = self.fetch(source)
+        if parent_info is not None and number is None:
+            check(head == parent_info['head'], 'parent pull request head moved')
         check(parent is None or parent == head, 'draft branch moved')
         if action == 'checkout':
+            if parent_info is not None:
+                self._verify_parent_ancestry(
+                    parent_info,
+                    child_branch=branch if number is not None else None,
+                    child_head=parent,
+                )
+                check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed')
             self.git('pack-objects', '--stdout', '--revs', data=(head + '\n').encode(), output=pack)
+            self.live()
             check(0 < pack.tell() <= MAX_PACK, 'checkout too large')
             return dict(info, head=head, source=source, size=pack.tell())
         check(req['parent'] == head, 'source moved, check out again and reapply changes')
         if self.workflow_draft is not None:
             check(head == self.workflow_draft['base'], 'workflow draft base moved')
-        signed = self.commit(head, req, patch)
+        default_tip = (self._verify_parent_ancestry(
+            parent_info,
+            child_branch=branch if number is not None else None,
+            child_head=parent,
+        ) if parent_info is not None else None)
+        signed = self.commit(head, req, patch, default_tip=default_tip)
         # Re-check eligibility after preparing the commit. Never rewrite history, even on retries.
+        if parent_info is not None:
+            check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed')
+            reverified_default = self._verify_parent_ancestry(
+                parent_info,
+                child_branch=branch if number is not None else None,
+                child_head=parent,
+            )
+            check(reverified_default == default_tip, 'default branch moved during publish')
+            check(branch == self.branch and branch != target_base and branch != self.base,
+                  'refusing to push to parent or default branch')
         if number is not None:
             check(self.pull(number) == (branch, head), 'draft branch moved')
         else:
@@ -782,13 +945,15 @@ class Forge:
             check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired')
             self._workflow_draft_used = True
         ref = 'refs/heads/' + branch
-        # A revision is a direct child of the pinned head. Require that exact
-        # old value at the remote too, including if a merge deleted the ref.
-        lease = ['--force-with-lease=' + ref + ':' + head] if self.revision is not None else []
+        # A revision or stacked child update is a direct child of the pinned head.
+        # Require that exact old value at the remote too, including if a merge deleted the ref.
+        lease = (['--force-with-lease=' + ref + ':' + head]
+                 if (self.revision is not None or (parent_info is not None and number is not None))
+                 else [])
         self.git('push', '--quiet', *lease, self.url, signed + ':' + ref, remote=True)
         if number is None:
             try:
-                created = self.api(f'repos/{self.repo}/pulls', dict(head=branch, base=self.base,
+                created = self.api(f'repos/{self.repo}/pulls', dict(head=branch, base=target_base,
                                    draft=True, title=req['message'].splitlines()[0], body=req['body']))
                 number = created['number']
             except Exception:
@@ -885,7 +1050,7 @@ class Forge:
             check(not any(path == rule or path.startswith(rule + b'/') for rule in self.protected),
                   'protected policy change; compare the staged tree with the Order Up base')
 
-    def commit(self, head, req, patch):
+    def commit(self, head, req, patch, *, default_tip=None):
         message = req['message']
         check(isinstance(message, str) and 0 < len(message.strip()) <= 4096
               and 0 < len(message.splitlines()[0].strip()) <= 200 and '\0' not in message)
@@ -901,10 +1066,28 @@ class Forge:
             changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', head, tree)
             check(changed and not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
                                       for p in changed.split(b'\0')), 'empty or restricted changes')
+            if default_tip is not None:
+                if default_tip != head:
+                    self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, default_tip, remote=True)
+                from_default = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', default_tip, tree)
+                check(not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
+                              for p in from_default.split(b'\0')), 'empty or restricted changes')
         self.check_policy(head, tree)
         signer = self.git('var', 'GIT_COMMITTER_IDENT').decode().rsplit(' ', 2)[0]
         body = message.strip() + '\n\nSigned-off-by: ' + signer + '\n'
         return self.git('commit-tree', '-S', tree, '-p', head, data=body.encode()).decode().strip()
+
+
+def parse_parent_pr(raw):
+    """Validate a controller-pinned parent PR for draft-only stacked child branches."""
+    if raw is None:
+        return None
+    check(isinstance(raw, dict) and set(raw) == {'number', 'expected_sha'}, 'invalid parent PR scope')
+    number, expected_sha = raw['number'], raw['expected_sha']
+    check(type(number) is int and 0 < number < 10**10
+          and isinstance(expected_sha, str) and re.fullmatch(OID, expected_sha),
+          'invalid parent PR scope')
+    return {'number': number, 'expected_sha': expected_sha}
 
 
 def _valid_template_path(path):

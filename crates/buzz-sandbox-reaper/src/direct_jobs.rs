@@ -182,6 +182,8 @@ pub struct DirectJobEvents {
     pub allow_open_revision: Option<bool>,
     #[serde(default)]
     pub revision: Option<DirectPrRevision>,
+    #[serde(default)]
+    pub parent_pr: Option<job_binding::ParentPrPin>,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
 }
@@ -649,6 +651,25 @@ async fn handle_start(
         None
     };
 
+    let parent_pr = if let Some(pin) = &req.job_events.parent_pr {
+        if !req.job_events.isolated
+            || req.job_events.revision.is_some()
+            || req.job_events.allow_open_revision == Some(true)
+            || repository.is_none()
+            || !pin.is_valid()
+        {
+            return Err(ApiError::bad_request(
+                "invalid_parent_pr",
+                "invalid parent_pr scope",
+            ));
+        }
+        Some(serde_json::to_string(pin).map_err(|_| {
+            ApiError::bad_request("invalid_parent_pr", "could not encode parent_pr")
+        })?)
+    } else {
+        None
+    };
+
     let ingest = match (&req.job_events.ingest_url, &req.job_events.ingest_token) {
         (Some(url), Some(token)) => {
             let url = validate_ingest_url(url)?;
@@ -756,8 +777,15 @@ async fn handle_start(
     if let Some(pin) = revision {
         target_env.insert("BUZZ_JOB_EVENT_REVISION".into(), pin);
     }
-    if req.job_events.allow_open_revision.unwrap_or(true) {
+    if req
+        .job_events
+        .allow_open_revision
+        .unwrap_or(parent_pr.is_none())
+    {
         target_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
+    }
+    if let Some(pin) = parent_pr {
+        target_env.insert("BUZZ_JOB_EVENT_PARENT_PR".into(), pin);
     }
     if let Some(repo) = repository {
         target_env.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), repo);
@@ -2314,5 +2342,109 @@ mod tests {
             "mention on live direct-job thread must succeed cleanly: {reply}"
         );
         assert_eq!(reply["already_running"], true);
+    }
+
+    #[tokio::test]
+    async fn parent_pr_start_validates_strictly_and_enforces_draft_only_env() {
+        let f = TestFixture::new().await;
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0xcd; 32]).to_hex();
+        let expected_sha = "0123456789abcdef0123456789abcdef01234567";
+        let base_body = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "owner_pubkey": f.owner.public_key().to_hex(),
+            "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &f.agent.public_key(), "").unwrap(),
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": "7ef97d08-d2d5-4106-a84a-1441aa47e98a",
+                    "session": "session-1",
+                    "attempt": "attempt-1",
+                    "project": "ghost-kitchen"
+                },
+                "repository": "voltagecloud/ghost-kitchen",
+                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                "ingest_token": "scoped-http-ingest-token",
+                "parent_pr": {
+                    "number": 280,
+                    "expected_sha": expected_sha
+                }
+            },
+            "env": {
+                "BUZZ_JOB_EVENT_PARENT_PR": "{\"number\":999,\"expected_sha\":\"ffffffffffffffffffffffffffffffffffffffff\"}"
+            }
+        });
+
+        // Rejection paths: unknown field (caller ref), invalid number, uppercase SHA,
+        // missing repository, non-isolated, open revision, or revision pin.
+        let mut bad_ref = base_body.clone();
+        bad_ref["job_events"]["parent_pr"]["ref"] = json!("feat/untrusted");
+        let mut bad_num = base_body.clone();
+        bad_num["job_events"]["parent_pr"]["number"] = json!(0);
+        let mut bad_upper = base_body.clone();
+        bad_upper["job_events"]["parent_pr"]["expected_sha"] = json!(expected_sha.to_uppercase());
+        let mut bad_short = base_body.clone();
+        bad_short["job_events"]["parent_pr"]["expected_sha"] = json!("a".repeat(39));
+        let mut no_repo = base_body.clone();
+        no_repo["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repository");
+        let mut non_isolated = base_body.clone();
+        non_isolated["job_events"]["isolated"] = json!(false);
+        let mut open_rev = base_body.clone();
+        open_rev["job_events"]["allow_open_revision"] = json!(true);
+        let mut with_rev = base_body.clone();
+        with_rev["job_events"]["revision"] = json!({
+            "number": 42,
+            "branch": "order-up/previous",
+            "head": expected_sha
+        });
+
+        for rejected in [
+            bad_ref,
+            bad_num,
+            bad_upper,
+            bad_short,
+            no_repo,
+            non_isolated,
+            open_rev,
+            with_rev,
+        ] {
+            let (status, _) = f.post("/v1/jobs/start", Some(&f.token), rejected).await;
+            assert!(
+                status.is_client_error(),
+                "expected 4xx for rejected parent_pr request, got {status}"
+            );
+        }
+
+        // Positive path: valid parent_pr succeeds, sets BUZZ_JOB_EVENT_PARENT_PR,
+        // strips untrusted env, and omits BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION.
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), base_body).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap();
+        let state = f.state.lock().unwrap();
+        let sandbox = state.sandboxes.get(sandbox_name).expect("sandbox created");
+        let launch_secret_name = sandbox["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"]
+            [0]["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let data = &state.secrets.get(launch_secret_name).unwrap()["data"];
+        assert_eq!(
+            serde_json::from_str::<Value>(&decode_secret_val(&data["BUZZ_JOB_EVENT_PARENT_PR"]))
+                .unwrap(),
+            json!({"number": 280, "expected_sha": expected_sha})
+        );
+        assert_eq!(
+            decode_secret_val(&data["BUZZ_JOB_EVENT_REPOSITORY"]),
+            "voltagecloud/ghost-kitchen"
+        );
+        assert!(
+            data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none(),
+            "parent_pr job must never enable open-PR revision"
+        );
     }
 }

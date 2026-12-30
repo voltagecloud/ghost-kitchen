@@ -532,6 +532,37 @@ def claude_runner_token(command, arguments):
     return value
 
 
+def _validate_publish_policy(raw, *, branch=None, parent_pr=None):
+    try:
+        policy = json.loads(raw)
+    except ValueError:
+        raise Refused('Invalid publish policy') from None
+    require(isinstance(policy, dict) and 'workflow_draft' not in policy
+            and 'parent_pr' not in policy
+            and isinstance(policy.get('base'), str)
+            and re.fullmatch(r'[0-9a-f]{40}', policy['base']) is not None,
+            'Invalid publish policy')
+    rules = policy.get('protected_paths')
+    require(isinstance(rules, list) and 0 < len(rules) <= 128
+            and all(isinstance(rule, str) and 0 < len(rule) <= 256
+                    and not rule.startswith('/') and '\0' not in rule and bool(rule.strip('/'))
+                    for rule in rules),
+            'Invalid publish policy')
+    repair = policy.get('repair')
+    if repair is not None:
+        require(isinstance(repair, dict)
+                and type(repair.get('number')) is int and 0 < repair['number'] < 10**10
+                and isinstance(repair.get('branch'), str)
+                and re.fullmatch(r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}', repair['branch']) is not None
+                and isinstance(repair.get('head'), str)
+                and re.fullmatch(r'[0-9a-f]{40}', repair['head']) is not None,
+                'Invalid draft repair settings')
+        if parent_pr is not None:
+            require(repair['number'] != parent_pr['number'] and repair['branch'] == branch,
+                    'Invalid draft repair settings')
+    return policy
+
+
 def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories.json')):
     """Only managed, isolated launches with an operator-pinned controller and project."""
     # The provider strips its journal pin and isolation marker before
@@ -563,6 +594,8 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     require(fields.startswith(expected) and fields[len(expected):].isdecimal(), 'Invalid job Git scope')
     allow_open = events.get('BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION')
     require(allow_open in (None, '1'), 'Invalid job Git authority')
+    allow_parent_pr = target.get('allow_parent_pr')
+    require(allow_parent_pr is None or type(allow_parent_pr) is bool, 'Invalid job Git authority')
     short = scope['run'][:8]
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
                     branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
@@ -571,6 +604,22 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
         require(allow_open == '1' and events.get('BUZZ_JOB_EVENT_REPOSITORY') == target['repository'],
                 'Invalid job Git revision scope')
         settings['revision'] = json.loads(events['BUZZ_JOB_EVENT_REVISION'])
+    if 'BUZZ_JOB_EVENT_PARENT_PR' in events:
+        require(allow_parent_pr is True, 'Stacked parent PR support is disabled for this project')
+        require('BUZZ_JOB_EVENT_REVISION' not in events and allow_open != '1'
+                and events.get('BUZZ_JOB_EVENT_REPOSITORY') == target['repository'],
+                'Invalid job Git parent PR scope')
+        try:
+            parent_pr = json.loads(events['BUZZ_JOB_EVENT_PARENT_PR'])
+        except ValueError:
+            raise Refused('Invalid job Git parent PR scope') from None
+        require(isinstance(parent_pr, dict) and set(parent_pr) == {'number', 'expected_sha'}
+                and type(parent_pr['number']) is int and 0 < parent_pr['number'] < 10**10
+                and isinstance(parent_pr['expected_sha'], str)
+                and re.fullmatch(r'[0-9a-f]{40}', parent_pr['expected_sha']) is not None,
+                'Invalid job Git parent PR scope')
+        settings['parent_pr'] = parent_pr
+        settings['allow_open_revision'] = False
     if profile['github'].get('tokens'):
         settings['tokens'] = profile['github']['tokens']
     # Scoped owner-authorized workflow drafts require trusted controller and
@@ -581,10 +630,13 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
             'Workflow draft publication is disabled pending trusted controller scope integration')
     # Only launch settings can add pre-signing restrictions, never a tools request.
     if 'ORDER_UP_PUBLISH_POLICY' in os.environ:
-        publish_policy = json.loads(os.environ['ORDER_UP_PUBLISH_POLICY'])
-        require(isinstance(publish_policy, dict) and 'workflow_draft' not in publish_policy,
-                'Invalid publish policy')
-        settings['publish_policy'] = publish_policy
+        settings['publish_policy'] = _validate_publish_policy(
+            os.environ['ORDER_UP_PUBLISH_POLICY'],
+            branch=settings['branch'],
+            parent_pr=settings.get('parent_pr'),
+        )
+    elif 'parent_pr' in settings:
+        raise Refused('Stacked parent PR requires a valid publish policy')
     # Read-only sources come only from the root-owned operator policy. Absent means denied.
     if target.get('sources') is not None:
         settings['sources'] = target['sources']
