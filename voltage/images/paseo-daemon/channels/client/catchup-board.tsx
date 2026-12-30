@@ -15,6 +15,7 @@ import type { ActivitySnapshot, InboxSnapshot } from "../shared/contracts";
 import {
   BUCKET_META,
   type CatchupBucket as Bucket,
+  EXPEDITER_SCOPE_LINE,
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
   groupCatchupCards,
@@ -1086,6 +1087,63 @@ export function contributeCatchupBoard(
                   Fleet is available in the standalone order up plugin in the Paseo sidebar.
                 </Text>
               )}
+              {model.orderUpSummary?.expediter && (() => {
+                const expediter = model.orderUpSummary.expediter;
+                const metricParts: string[] = [];
+                if (!expediter.corrupt) {
+                  if (expediter.driveCounts) {
+                    metricParts.push(
+                      `${expediter.driveCounts.driving} driving · ${expediter.driveCounts.waitingExternal} waiting · ${expediter.driveCounts.needsOwner} need attention · ${expediter.driveCounts.parked} parked`,
+                    );
+                  }
+                  if (expediter.pendingProposalsCount > 0) {
+                    const noun = expediter.pendingProposalsCount === 1 ? "proposal" : "proposals";
+                    metricParts.push(
+                      expediter.mode === "shadow"
+                        ? `${expediter.pendingProposalsCount} shadow ${noun}`
+                        : `${expediter.pendingProposalsCount} pending ${noun}`,
+                    );
+                  }
+                }
+                return (
+                  <View
+                    testID="gk-engineering-expediter"
+                    style={{
+                      marginTop: 8,
+                      paddingTop: 8,
+                      borderTopWidth: 1,
+                      borderTopColor: c.border,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: expediter.corrupt ? c.statusWarning : c.foreground,
+                        fontSize: 12.5,
+                        fontWeight: "700",
+                      }}
+                    >
+                      {expediter.corrupt
+                        ? "Order Up Expediter · corrupt ledger"
+                        : `Order Up Expediter (${expediter.mode})`}
+                    </Text>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
+                      {EXPEDITER_SCOPE_LINE}
+                    </Text>
+                    {metricParts.length > 0 && (
+                      <Text
+                        style={{
+                          color: c.foregroundMuted,
+                          fontSize: 12,
+                          marginTop: 4,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {metricParts.join(" · ")}
+                      </Text>
+                    )}
+                  </View>
+                );
+              })()}
             </View>
           )}
 

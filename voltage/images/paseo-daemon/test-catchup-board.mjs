@@ -5,14 +5,17 @@ import path from "node:path";
 import test from "node:test";
 import {
   CATCHUP_BUCKETS,
+  EXPEDITER_SCOPE_LINE,
   MAX_BLOCKS_PER_CARD,
   MAX_SHOW_ROWS_PER_BLOCK,
   MAX_SOURCE_EXCERPT_LEN,
   MAX_WATERMARK_SEGMENT_LEN,
+  THREAD_DRIVE_STATES,
   blockWatermarkSegment,
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
   cleanReceiptText,
+  deriveThreadDriveState,
   groupCatchupCards,
   hasBlockingBlock,
   indexVerifiedLinkedBindings,
@@ -26,12 +29,14 @@ import {
   scopedThreadCheckKey,
   scrubCatchupText,
 } from "./channels/shared/catchup-board.mjs";
+import { isOrderUpExpediterText, isOrderUpWorkerText } from "./channels/shared/threads.mjs";
 import { summarize } from "./channels/server/activity.mjs";
 import {
   MAX_RESPONSE_BYTES,
   MAX_STORE_ENTRIES,
   RETENTION_MS,
   createCatchupStore,
+  parseOrderUpExpediterSummary,
   pruneChecked,
   readCatchupStateFile,
   readOrderUpSummary,
@@ -2012,11 +2017,27 @@ test("only a verified pending PR review adds attention and a check action", () =
     inbox: { status: "live", items: [{ channel: opsChannel, root_id: root, unread: true,
       latest_event_time: thread.lastAt, preview: "FYI" }] },
   });
-  for (const link of [null, { ...binding, review: undefined }, { ...binding, prUrl: null },
-    ...[{ merged: true }, { merged: undefined }, { state: "closed" }, { state: null },
-      { assignee: otherViewer }, { requestId: "" }].map(change => ({ ...binding, review: { ...review, ...change } }))]) {
+  for (const [link, expectedDriveState] of [
+    [null, "done"],
+    [{ ...binding, review: undefined }, "done"],
+    [{ ...binding, prUrl: null }, "done"],
+    [{ ...binding, review: { ...review, merged: true } }, "done"],
+    [{ ...binding, review: { ...review, merged: undefined } }, "done"],
+    [{ ...binding, review: { ...review, state: "closed" } }, "done"],
+    [{ ...binding, review: { ...review, state: "closed" }, prOpenUnmerged: true }, "done"],
+    [{ ...binding, review: { ...review, state: null } }, "done"],
+    [{ ...binding, review: null, prOpenUnmerged: true }, "waiting_external"],
+    [{ ...binding, review: { ...review, assignee: otherViewer } }, "waiting_external"],
+    [{ ...binding, review: { ...review, requestId: "" } }, "waiting_external"],
+  ]) {
     const board = build(link);
     assert.equal(board.cards[0].bucket, "done_today");
+    assert.equal(board.cards[0].driveState, expectedDriveState);
+    assert.equal(board.driveCounts[expectedDriveState], 1);
+    assert.equal(
+      board.driveCounts.waiting_external,
+      expectedDriveState === "waiting_external" ? 1 : 0,
+    );
     assert.equal(board.cards[0].canCheck, false);
     assert.doesNotMatch(board.cards[0].statusLine, /Checked/);
     assert.equal(board.attentionCount, 0);
@@ -2063,11 +2084,22 @@ test("only a verified pending PR review adds attention and a check action", () =
   assert.deepEqual(build(null).buckets, ["needs_you", "in_progress", "done_today"]);
   assert.deepEqual(board.buckets, CATCHUP_BUCKETS);
   const saved = { checked: { [card.key]: card.activityMs }, watermarks: { [card.key]: card.watermarkId } };
-  const closed = build({ ...binding, review: { ...review, state: "closed" } }, saved).cards[0];
+  const closedBoard = build({ ...binding, review: { ...review, state: "closed" } }, saved);
+  const closed = closedBoard.cards[0];
   assert.equal(closed.checkedAtMs, null);
   assert.doesNotMatch(closed.statusLine, /Checked/);
+  assert.equal(closed.driveState, "done");
+  assert.deepEqual(closedBoard.driveCounts, {
+    driving: 0,
+    waiting_external: 0,
+    needs_owner: 0,
+    done: 1,
+    parked: 0,
+  });
   thread.lastAt++;
-  assert.equal(build(binding, saved).cards[0].bucket, "done_today");
+  const checkedBoard = build(binding, saved);
+  assert.equal(checkedBoard.cards[0].bucket, "done_today");
+  assert.equal(checkedBoard.cards[0].driveState, "done");
   for (const change of [{ head: "b" }, { requestId: "2" }, { action: "merge" }]) {
     assert.equal(build({ ...binding, review: { ...review, ...change } }, saved).cards[0].bucket, "ready_to_check");
   }
@@ -2240,4 +2272,290 @@ test("viewer results, mentions and team updates keep independent visibility and 
   activity.channels[0].canPost = false;
   assert.equal(read().newResult, null);
   assert.equal(build(saved).cards.some(c => c.teamActivity), false);
+});
+
+test("ThreadDriveState projects all 5 states, keeps needs_owner === attentionCount, and excludes Order Up Expediter threads", () => {
+  assert.deepEqual(THREAD_DRIVE_STATES, ["driving", "waiting_external", "needs_owner", "done", "parked"]);
+  assert.ok(EXPEDITER_SCOPE_LINE.includes("Keeps active work moving"));
+  assert.equal(isOrderUpExpediterText("You are the **Order Up Expediter** thread — keeps active work moving"), true);
+  assert.equal(isOrderUpExpediterText("**Order Up Expediter** (shadow): 1 new proposal"), true);
+  assert.equal(isOrderUpWorkerText("Order Up Expediter · shadow digest"), true);
+  assert.equal(isOrderUpExpediterText("Regular workspace thread"), false);
+
+  assert.equal(deriveThreadDriveState({ isNeedsYou: true, paused: true, hasWorkingAgent: true }), "needs_owner");
+  assert.equal(deriveThreadDriveState({ ready: true }), "needs_owner");
+  assert.equal(deriveThreadDriveState({ paused: true, hasWorkingAgent: true }), "parked");
+  assert.equal(deriveThreadDriveState({ hasWorkingAgent: true }), "driving");
+  assert.equal(deriveThreadDriveState({ linkedState: "running" }), "driving");
+  assert.equal(deriveThreadDriveState({ hasWaitingAgent: true }), "waiting_external");
+  assert.equal(deriveThreadDriveState({ hasOpenUnmergedPr: true }), "waiting_external");
+  assert.equal(deriveThreadDriveState({}), "done");
+
+  const rNeeds = hex(61);
+  const rDriving = hex(62);
+  const rWaiting = hex(63);
+  const rParked = hex(64);
+  const rDone = hex(65);
+  const rExpediter = hex(66);
+  const rExpediterInbox = hex(67);
+
+  const activity = {
+    status: "live",
+    marker: { epoch, sequence: 10 },
+    refreshedAt: NOW,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You"],
+        threads: [
+          {
+            root: rNeeds,
+            messages: 2,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 60,
+            lastAuthor: hex(201),
+            lastPreview: "Approve rollout?",
+            rootPreview: "Rollout approval",
+            agents: [
+              { pubkey: hex(201), name: "Ops", owner: { pubkey: viewer, name: "You" }, state: "needs-you", reason: "", source: "summary", at: NOW_SECS - 60, text: "Approve rollout?" },
+            ],
+          },
+          {
+            root: rDriving,
+            messages: 2,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 90,
+            lastAuthor: hex(202),
+            lastPreview: "Running tests",
+            rootPreview: "Active build",
+            agents: [
+              { pubkey: hex(202), name: "Coder", owner: { pubkey: viewer, name: "You" }, state: "working", reason: "", source: "summary", at: NOW_SECS - 90, text: "Running tests" },
+            ],
+          },
+          {
+            root: rWaiting,
+            messages: 2,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 120,
+            lastAuthor: hex(203),
+            lastPreview: "Waiting on CI",
+            rootPreview: "Waiting PR",
+            agents: [
+              { pubkey: hex(203), name: "Reviewer", owner: { pubkey: viewer, name: "You" }, state: "waiting", reason: "", source: "summary", at: NOW_SECS - 120, text: "Waiting on CI" },
+            ],
+          },
+          {
+            root: rParked,
+            messages: 2,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 150,
+            lastAuthor: viewer,
+            lastPreview: "Paused for now",
+            rootPreview: "Parked task",
+            paused: { pubkey: viewer, name: "You" },
+          },
+          {
+            root: rDone,
+            messages: 2,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 180,
+            lastAuthor: hex(204),
+            lastPreview: "All done",
+            rootPreview: "Finished task",
+            agents: [
+              { pubkey: hex(204), name: "Helper", owner: { pubkey: viewer, name: "You" }, state: "stopped", reason: "", source: "summary", at: NOW_SECS - 180, text: "All done" },
+            ],
+          },
+          {
+            root: rExpediter,
+            messages: 2,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: NOW_SECS - 30,
+            lastAuthor: hex(205),
+            lastPreview: "**Order Up Expediter** (shadow): 2 proposals",
+            rootPreview: "You are the **Order Up Expediter** thread — keeps active work moving",
+          },
+        ],
+      },
+    ],
+  };
+
+  const inbox = {
+    status: "live",
+    error: null,
+    supported: true,
+    items: [
+      {
+        type: "thread",
+        channel: opsChannel,
+        root_id: rExpediterInbox,
+        latest_event_id: hex(301),
+        latest_event_time: NOW_SECS - 20,
+        mentioning_author: hex(205),
+        mentioned_key: viewer,
+        preview: "**Order Up Expediter** (shadow): digest",
+        unread: true,
+        owner_mention: {
+          event_id: hex(301),
+          event_time: NOW_SECS - 20,
+          author: hex(205),
+          preview: "**Order Up Expediter** (shadow): digest",
+          unread: true,
+        },
+      },
+    ],
+  };
+
+  const board = buildGhostKitchenCatchupBoard({
+    activity,
+    inbox,
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+
+  // Expediter threads and inbox fallbacks must never appear as workspace cards or pollute attentionCount.
+  assert.equal(board.cards.some((c) => c.root === rExpediter || c.root === rExpediterInbox), false);
+  const byRoot = Object.fromEntries(board.cards.map((c) => [c.root, c.driveState]));
+  assert.equal(byRoot[rNeeds], "needs_owner");
+  assert.equal(byRoot[rDriving], "driving");
+  assert.equal(byRoot[rWaiting], "waiting_external");
+  assert.equal(byRoot[rParked], "parked");
+  assert.equal(byRoot[rDone], "done");
+  assert.deepEqual(board.driveCounts, {
+    driving: 1,
+    waiting_external: 1,
+    needs_owner: 1,
+    done: 1,
+    parked: 1,
+  });
+  assert.equal(board.driveCounts.needs_owner, board.attentionCount);
+});
+
+test("readOrderUpSummary and parseOrderUpExpediterSummary strictly parse aggregate expediter telemetry", async () => {
+  assert.equal(parseOrderUpExpediterSummary(null), null);
+  assert.equal(parseOrderUpExpediterSummary({ mode: "bogus" }), null);
+  assert.equal(parseOrderUpExpediterSummary({ mode: "shadow", corrupt: "true" }), null);
+  assert.equal(parseOrderUpExpediterSummary({ mode: "shadow", pendingProposalsCount: -1 }), null);
+  assert.equal(
+    parseOrderUpExpediterSummary({
+      mode: "shadow",
+      pendingProposalsCount: 1,
+      pending_proposals_count: 2,
+    }),
+    null,
+  );
+  assert.equal(
+    parseOrderUpExpediterSummary({
+      mode: "shadow",
+      driveCounts: { driving: 1, waitingExternal: 0, needsOwner: 0, done: 0, parked: 0 },
+      drive_counts: { driving: 1, waiting_external: 0, needs_owner: 0, done: 0, parked: 0 },
+    }),
+    null,
+  );
+  assert.equal(
+    parseOrderUpExpediterSummary({
+      mode: "shadow",
+      drive_counts: { driving: 1, waiting_external: -2, needs_owner: 0, done: 0, parked: 0 },
+    }),
+    null,
+  );
+
+  // Valid snake_case payload from Rust server.
+  assert.deepEqual(
+    parseOrderUpExpediterSummary({
+      mode: "shadow",
+      corrupt: false,
+      pending_proposals_count: 3,
+      drive_counts: { driving: 2, waiting_external: 4, needs_owner: 1, done: 9, parked: 0 },
+    }),
+    {
+      mode: "shadow",
+      corrupt: false,
+      pendingProposalsCount: 3,
+      driveCounts: { driving: 2, waitingExternal: 4, needsOwner: 1, done: 9, parked: 0 },
+    },
+  );
+
+  // Corrupt ledger scrubs counts to null/0 and preserves corrupt=true without passing untrusted error strings.
+  assert.deepEqual(
+    parseOrderUpExpediterSummary({
+      mode: "shadow",
+      corrupt: true,
+      pendingProposalsCount: 99,
+      driveCounts: { driving: 5, waitingExternal: 5, needsOwner: 5, done: 5, parked: 5 },
+    }),
+    {
+      mode: "shadow",
+      corrupt: true,
+      pendingProposalsCount: 0,
+      driveCounts: null,
+    },
+  );
+
+  // Full loopback probe through readOrderUpSummary preserves backwards compatibility and strict validation.
+  const okWithExpediter = await readOrderUpSummary({
+    env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741" },
+    fetchImpl: async () => ({
+      ok: true,
+      text: async () =>
+        JSON.stringify({
+          needsYouCount: 1,
+          hostAlias: "lab",
+          fleetEnabled: true,
+          expediter: {
+            mode: "shadow",
+            corrupt: false,
+            pending_proposals_count: 2,
+            drive_counts: { driving: 3, waiting_external: 1, needs_owner: 1, done: 5, parked: 0 },
+          },
+        }),
+    }),
+  });
+  assert.deepEqual(okWithExpediter?.summary?.expediter, {
+    mode: "shadow",
+    corrupt: false,
+    pendingProposalsCount: 2,
+    driveCounts: { driving: 3, waitingExternal: 1, needsOwner: 1, done: 5, parked: 0 },
+  });
+
+  // Malformed expediter block degrades gracefully to expediter: null without dropping summary.
+  const malformedExpediter = await readOrderUpSummary({
+    env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741" },
+    fetchImpl: async () => ({
+      ok: true,
+      text: async () =>
+        JSON.stringify({
+          needsYouCount: 0,
+          hostAlias: "lab",
+          fleetEnabled: false,
+          expediter: { mode: "unknown" },
+        }),
+    }),
+  });
+  assert.equal(malformedExpediter?.summary?.needsYouCount, 0);
+  assert.equal(malformedExpediter?.summary?.expediter, null);
 });

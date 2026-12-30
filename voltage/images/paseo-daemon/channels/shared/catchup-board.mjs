@@ -10,6 +10,7 @@ import { freshness } from "./thread-status.mjs";
 import { isOrderUpWorkerText } from "./threads.mjs";
 
 /** @typedef {"needs_you" | "ready_to_check" | "in_progress" | "done_today"} CatchupBucket */
+/** @typedef {"driving" | "waiting_external" | "needs_owner" | "done" | "parked"} ThreadDriveState */
 /** @typedef {"priority" | "container" | "actor"} CatchupGroupBy */
 /** @typedef {"llm" | "summary" | "excerpt" | "status"} CatchupReceiptSource */
 /** @typedef {"loading" | "error" | "stale" | "live"} CatchupFeedHealth */
@@ -35,6 +36,7 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   goal?: string | null;
  *   step?: string | null;
  *   prUrl?: string | null;
+ *   prOpenUnmerged?: boolean;
  *   review?: { state: string; merged: boolean; assignee: string; action: "review" | "merge"; head: string; requestId: string } | null;
  *   updatedAt?: string | null;
  *   blocker?: string | null;
@@ -99,6 +101,7 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  * @typedef {{
  *   key: string;
  *   bucket: CatchupBucket;
+ *   driveState: ThreadDriveState;
  *   priority: number;
  *   containerKey: string;
  *   containerLabel: string;
@@ -145,6 +148,7 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   cards: CatchupCard[];
  *   byBucket: Record<CatchupBucket, CatchupCard[]>;
  *   counts: Record<CatchupBucket, number>;
+ *   driveCounts: Record<ThreadDriveState, number>;
  *   buckets: readonly CatchupBucket[];
  *   catchupCount: number;
  *   attentionCount: number;
@@ -152,7 +156,17 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   feedHealth: CatchupFeedHealth;
  *   orderUpReachable: boolean;
  *   orderUpWebUrl: string | null;
- *   orderUpSummary: { needsYouCount: number; hostAlias: string | null; fleetEnabled: boolean } | null;
+ *   orderUpSummary: {
+ *     needsYouCount: number;
+ *     hostAlias: string | null;
+ *     fleetEnabled: boolean;
+ *     expediter?: {
+ *       mode: "shadow" | "active" | "off";
+ *       corrupt: boolean;
+ *       driveCounts: { driving: number; waitingExternal: number; needsOwner: number; done: number; parked: number } | null;
+ *       pendingProposalsCount: number;
+ *     } | null;
+ *   } | null;
  * }} CatchupBoardModel
  */
 
@@ -163,6 +177,45 @@ export const CATCHUP_BUCKETS = [
   "ready_to_check",
   "done_today",
 ];
+
+/** @type {readonly ThreadDriveState[]} */
+export const THREAD_DRIVE_STATES = Object.freeze([
+  "driving",
+  "waiting_external",
+  "needs_owner",
+  "done",
+  "parked",
+]);
+
+export const EXPEDITER_SCOPE_LINE =
+  "Keeps active work moving · Status & follow-ups only — start new work in a workspace thread";
+
+/**
+ * Projects a Ghost Kitchen board thread into the unified `ThreadDriveState`
+ * contract shared with Order Up's `Order Up Expediter`:
+ * - `needs_owner`: blocked on owner decision, unread owner mention, failed/waiting run, or pending review/merge
+ * - `parked`: explicitly paused (and not blocked on owner)
+ * - `driving`: actively worked by an agent or running/pending Order Up run
+ * - `waiting_external`: agent waiting on external input or open unmerged PR awaiting external checks/review
+ * - `done`: completed or routine update today
+ * @returns {ThreadDriveState}
+ */
+export function deriveThreadDriveState({
+  isNeedsYou = false,
+  hasBlocking = false,
+  ready = false,
+  paused = false,
+  hasWorkingAgent = false,
+  hasWaitingAgent = false,
+  linkedState = null,
+  hasOpenUnmergedPr = false,
+} = {}) {
+  if (isNeedsYou || hasBlocking || ready) return "needs_owner";
+  if (paused) return "parked";
+  if (hasWorkingAgent || linkedState === "running" || linkedState === "pending") return "driving";
+  if (hasWaitingAgent || hasOpenUnmergedPr) return "waiting_external";
+  return "done";
+}
 
 export const MAX_RECEIPT_LEN = 220;
 export const MAX_WATERMARK_LEN = 160;
@@ -1648,11 +1701,33 @@ export function buildGhostKitchenCatchupBoard({
         result.ms > (previousReview ?? 0) &&
         (result.ms > seenAt || revised));
 
+      const hasWorkingAgent = agentInfo.active.some((e) => e.resolved.state === "working");
+      const hasWaitingAgent = agentInfo.active.some((e) => e.resolved.state === "waiting");
+      const hasOpenUnmergedPr = Boolean(
+        linked?.state === "succeeded" &&
+          linkedPrUrl &&
+          !checked &&
+          (linked?.review !== undefined && linked?.review !== null
+            ? linked.review.state === "open" && linked.review.merged === false
+            : linked?.prOpenUnmerged === true),
+      );
+      const driveState = deriveThreadDriveState({
+        isNeedsYou,
+        hasBlocking,
+        ready: Boolean(ready),
+        paused,
+        hasWorkingAgent,
+        hasWaitingAgent,
+        linkedState: linked?.state ?? null,
+        hasOpenUnmergedPr,
+      });
+
       cards.push({
         key: checkKey ?? `thread:${tKey}`,
         newResult: newResult ? { activityMs: result.ms, watermarkId: result.token } : null,
         teamActivity,
         bucket,
+        driveState,
         priority: newResult ? 19 : teamActivity ? 21 : priority,
         containerKey,
         containerLabel: channelLabel,
@@ -1765,6 +1840,7 @@ export function buildGhostKitchenCatchupBoard({
       cards.push({
         key: checkKey ?? `mention:${tKey}`,
         bucket: "needs_you",
+        driveState: "needs_owner",
         priority: 1,
         containerKey: `channel:${chInfo.channel.toLowerCase()}`,
         containerLabel: chInfo.label,
@@ -1820,10 +1896,25 @@ export function buildGhostKitchenCatchupBoard({
     done_today: byBucket.done_today.length,
   };
 
+  /** @type {Record<ThreadDriveState, number>} */
+  const driveCounts = {
+    driving: 0,
+    waiting_external: 0,
+    needs_owner: 0,
+    done: 0,
+    parked: 0,
+  };
+  for (const card of cards) {
+    if (Object.hasOwn(driveCounts, card.driveState)) {
+      driveCounts[card.driveState] += 1;
+    }
+  }
+
   return {
     cards,
     byBucket,
     counts,
+    driveCounts,
     buckets: CATCHUP_BUCKETS.filter(id => id !== "ready_to_check" ||
       cards.some(card => card.canCheck || card.checkedAtMs !== null)),
     catchupCount: counts.needs_you + counts.ready_to_check + counts.in_progress,
