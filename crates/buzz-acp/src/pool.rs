@@ -1069,6 +1069,8 @@ impl ChannelInfoResolver {
 }
 
 pub struct PromptContext {
+    #[cfg(unix)]
+    pub(crate) job_usage: Option<crate::job_events::UsageSink>,
     pub mcp_servers: Vec<McpServer>,
     pub initial_message: Option<String>,
     pub idle_timeout: Duration,
@@ -6190,19 +6192,8 @@ fn acp_stop_to_core(r: &StopReason) -> buzz_core::agent_turn_metric::StopReason 
     }
 }
 
-/// Build the `(turn, cumulative)` `TokenCounts` pair for a NIP-AM kind-44200
-/// payload from a completed `TurnUsage`.
-///
-/// Extracted as a pure function so the mapping logic can be tested independently
-/// of relay/crypto infrastructure. `publish_agent_turn_metric` is the only
-/// production caller.
-///
-/// - `turn` is `None` when `delta_reliable` is false; otherwise it carries the
-///   per-turn i/o/total/cost deltas for this turn.
-/// - `cumulative` always carries the session-aggregate i/o/cost totals.
-///   `total_tokens` is `Some` only when the session accumulated a genuine
-///   provider-reported total on every turn — never derived from i/o sums
-///   (NIP-AM MUST NOT).
+/// Build NIP-AM turn and cumulative counts. Omit unreliable deltas and
+/// preserve provider totals without synthesizing them from input and output.
 pub(crate) fn build_turn_metric_counts(
     usage: &crate::usage::TurnUsage,
 ) -> (
@@ -6281,13 +6272,8 @@ fn build_agent_turn_metric_payload(
     }
 }
 
-/// Best-effort: build and publish a `kind:44200` NIP-AM agent turn metric event.
-///
-/// Does nothing when `usage` is `None` (goose emitted no usage notification
-/// for this turn) or when `owner_pubkey` is unconfigured (no NIP-AO identity).
-/// Errors are logged at WARN and never surface to the caller — metric
-/// publishing must never fail a turn.
-async fn publish_agent_turn_metric(
+/// Publish optional job accounting independently of owner-only NIP-AM metrics.
+pub(crate) async fn publish_agent_turn_metric(
     ctx: &PromptContext,
     usage: Option<crate::usage::TurnUsage>,
     channel_id: Option<uuid::Uuid>,
@@ -6297,9 +6283,13 @@ async fn publish_agent_turn_metric(
 ) {
     use nostr::{EventBuilder, Kind, Tag};
 
-    let (usage, owner_pk) = match (usage, ctx.agent_owner_pubkey.as_ref()) {
-        (Some(u), Some(pk)) => (u, pk),
-        _ => return,
+    let Some(usage) = usage else { return };
+    #[cfg(unix)]
+    if let Some(sink) = &ctx.job_usage {
+        sink.record(turn_id, &usage).await;
+    }
+    let Some(owner_pk) = ctx.agent_owner_pubkey.as_ref() else {
+        return;
     };
 
     let payload = build_agent_turn_metric_payload(
@@ -11539,6 +11529,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             max_turns_per_session: 0,
             permission_mode: PermissionMode::Default,
             agent_keys: agent_keys.clone(),
+            #[cfg(unix)]
+            job_usage: None,
             agent_owner_pubkey: owner_pubkey,
             memory_enabled: false,
             shared_memory_enabled: false,
