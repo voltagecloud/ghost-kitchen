@@ -48,6 +48,8 @@ export type VerifiedBoardBinding = {
   readonly root: string;
   readonly runId: string;
   readonly state: "pending" | "running" | "waiting" | "succeeded" | "failed" | "cancelled";
+  /** True when a non-viewer waiting decision is neutrally projected as `running` (never implies active work/stall). */
+  readonly maskedWait?: boolean;
   readonly step?: string | null;
   readonly blocker?: string | null;
   readonly outcome?: string | null;
@@ -338,8 +340,8 @@ function evaluateVerifiedBoardLinks({
 
       // Isolate non-viewer waiting decisions: never page THIS viewer or leak another user's question.
       const isViewerDecision = goal.state === "waiting" && goal.mine;
-      const projectedState: VerifiedBoardBinding["state"] =
-        goal.state === "waiting" && !isViewerDecision ? "running" : goal.state;
+      const isMaskedWait = goal.state === "waiting" && !isViewerDecision;
+      const projectedState: VerifiedBoardBinding["state"] = isMaskedWait ? "running" : goal.state;
       const blocker = isViewerDecision
         ? (goal.question ?? goal.blocker ?? null)
         : goal.state === "waiting"
@@ -366,13 +368,14 @@ function evaluateVerifiedBoardLinks({
           root: read.root,
           runId: rawBinding.runId,
           state: projectedState,
-          step: goal.step,
+          ...(isMaskedWait ? { maskedWait: true } : {}),
+          step: isMaskedWait ? null : goal.step,
           blocker,
-          outcome: goal.outcome,
+          outcome: isMaskedWait ? null : goal.outcome,
           updatedAt: goal.updatedAt,
           prUrl,
           prOpenUnmerged,
-          review: rawBinding.review?.assignee === read.viewer ? rawBinding.review : null,
+          review: isMaskedWait ? null : rawBinding.review?.assignee === read.viewer ? rawBinding.review : null,
         },
         goal,
       });

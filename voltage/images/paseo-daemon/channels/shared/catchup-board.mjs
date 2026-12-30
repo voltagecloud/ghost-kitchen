@@ -33,6 +33,7 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   root: string;
  *   runId: string;
  *   state: "pending" | "running" | "waiting" | "succeeded" | "failed" | "cancelled";
+ *   maskedWait?: boolean;
  *   goal?: string | null;
  *   step?: string | null;
  *   prUrl?: string | null;
@@ -97,6 +98,19 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  * }} CatchupUnstickBlock
  */
 /** @typedef {CatchupShowBlock | CatchupAskBlock | CatchupUnstickBlock} CatchupBlock */
+/** @typedef {"fresh" | "warming" | "overdue" | "stalled" | "quiet"} CatchupAgingTier */
+/**
+ * @typedef {{
+ *   workMs: number | null;
+ *   waitMs: number | null;
+ *   activeMs: number | null;
+ *   silenceMs: number | null;
+ *   agingTier: CatchupAgingTier;
+ *   label: string | null;
+ *   waitRatio: number | null;
+ *   isStalled: boolean;
+ * }} CatchupCardTiming
+ */
 /**
  * @typedef {{
  *   key: string;
@@ -114,6 +128,13 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   receipt: string | null;
  *   receiptSource: CatchupReceiptSource | null;
  *   activityMs: number;
+ *   displayActivityMs?: number;
+ *   workStartedAtMs: number | null;
+ *   waitingSinceMs: number | null;
+ *   completedAtMs?: number | null;
+ *   hasWorkEvidence?: boolean;
+ *   hasCompletionEvidence?: boolean;
+ *   isStopped?: boolean;
  *   watermarkId: string | null;
  *   ageText: string | null;
  *   unseen: boolean;
@@ -152,6 +173,13 @@ import { isOrderUpWorkerText } from "./threads.mjs";
  *   buckets: readonly CatchupBucket[];
  *   catchupCount: number;
  *   attentionCount: number;
+ *   nowMs: number;
+ *   stoppedCount: number;
+ *   waitingCount: number;
+ *   oldestWaiting: { title: string; waitMs: number; bucket: "needs_you" | "ready_to_check" } | null;
+ *   oldestNeedsYouWaitMs: number | null;
+ *   oldestReadyWaitMs: number | null;
+ *   stalledActiveCount: number;
  *   hasPersonaActors: boolean;
  *   feedHealth: CatchupFeedHealth;
  *   orderUpReachable: boolean;
@@ -314,6 +342,38 @@ function latestResult(thread, agents) {
   // A row may have no revision. Its timestamp remains a lower bound.
   const revision = latest.summaryId ?? sha256Hex(JSON.stringify([latest.at, latest.pubkey])).slice(0, 32);
   return { ms: latest.at * 1000, token: `result:summary:${revision}` };
+}
+
+/**
+ * Trustworthy agent-derived completion evidence for `done_today`:
+ * requires a complete, non-pending roster where every agent (including any clipped
+ * `agentFacts.latest`) is a verified stopped summary with a valid positive timestamp.
+ * Returns `{ completedAtMs }` or `null` when partial, stale/unknown, private/unverified,
+ * pending, or inconsistent.
+ */
+function verifiedAgentCompletion(thread, agentInfo, channel) {
+  if (channel?.agentsPending) return null;
+  const facts = thread?.agentFacts;
+  if (facts?.complete !== true || facts?.allStopped !== true) return null;
+  if (facts.viewerBlocked || facts.active) return null;
+  if (agentInfo.all.length === 0 || agentInfo.stopped.length !== agentInfo.all.length) return null;
+
+  const latest = facts.latest;
+  if (!latest || latest.source !== "summary" || latest.state !== "stopped") return null;
+  const latestAtMs = (Number(latest.at) || 0) * 1000;
+  if (!Number.isFinite(latestAtMs) || latestAtMs <= 0) return null;
+
+  let maxStoppedAtMs = 0;
+  for (const entry of agentInfo.stopped) {
+    const ag = entry?.agent;
+    if (!ag || ag.source !== "summary" || ag.state !== "stopped") return null;
+    const atMs = (Number(ag.at) || 0) * 1000;
+    if (!Number.isFinite(atMs) || atMs <= 0) return null;
+    if (atMs > maxStoppedAtMs) maxStoppedAtMs = atMs;
+  }
+
+  if (maxStoppedAtMs !== latestAtMs) return null;
+  return { completedAtMs: latestAtMs };
 }
 
 /** @type {Record<CatchupBucket, { label: string; shortLabel: string; emptyText: string; tone: "danger" | "warning" | "accent" | "success" }>} */
@@ -721,6 +781,220 @@ export function startOfLocalDayMs(nowMs) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
+export const CATCHUP_AGING_THRESHOLDS = Object.freeze({
+  needsYouWarmingMs: 30 * 60_000,
+  needsYouOverdueMs: 4 * 60 * 60_000,
+  readyWarmingMs: 2 * 60 * 60_000,
+  readyOverdueMs: 24 * 60 * 60_000,
+  inProgressStalledMs: 20 * 60_000,
+});
+
+/** @param {number} ms */
+export function formatDurationCompact(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "<1m";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 1) return "<1m";
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+function validPositiveMs(ts) {
+  return typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : null;
+}
+
+/**
+ * Pure Toyota Value-Stream (Process Time vs. Wait Time) and Andon aging derivation.
+ * Keeps normal work quiet, makes waiting waste legible in one phrase, and flags
+ * silent in-progress work (Jidoka) without adding extra rows or charts.
+ * @param {Pick<CatchupCard, "bucket" | "activityMs" | "displayActivityMs" | "workStartedAtMs" | "waitingSinceMs" | "completedAtMs" | "hasWorkEvidence" | "hasCompletionEvidence" | "checkedAtMs" | "ageText" | "orderUpState" | "statusLine">} card
+ * @param {number} nowMs
+ * @returns {CatchupCardTiming}
+ */
+export function deriveCardTiming(card, nowMs) {
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : 0;
+  const activity = validPositiveMs(card?.activityMs);
+  const displayActivity = validPositiveMs(card?.displayActivityMs) ?? activity;
+  const workStart = validPositiveMs(card?.workStartedAtMs);
+  // Explicit `waitingSinceMs: null` (e.g. a review binding without `updatedAt`) intentionally
+  // declines to infer review wait duration from incidental thread activity.
+  const waitStart =
+    card?.waitingSinceMs === null
+      ? null
+      : (validPositiveMs(card?.waitingSinceMs) ?? displayActivity);
+  const checkedAt = validPositiveMs(card?.checkedAtMs);
+
+  if (card?.bucket === "needs_you" || card?.bucket === "ready_to_check") {
+    const waitMs = waitStart !== null && safeNow >= waitStart ? safeNow - waitStart : null;
+    const workMs =
+      workStart !== null && waitStart !== null && waitStart > workStart
+        ? waitStart - workStart
+        : null;
+
+    /** @type {CatchupAgingTier} */
+    let agingTier = "fresh";
+    if (waitMs !== null) {
+      if (card.bucket === "needs_you") {
+        if (waitMs >= CATCHUP_AGING_THRESHOLDS.needsYouOverdueMs) agingTier = "overdue";
+        else if (waitMs >= CATCHUP_AGING_THRESHOLDS.needsYouWarmingMs) agingTier = "warming";
+      } else {
+        if (waitMs >= CATCHUP_AGING_THRESHOLDS.readyOverdueMs) agingTier = "overdue";
+        else if (waitMs >= CATCHUP_AGING_THRESHOLDS.readyWarmingMs) agingTier = "warming";
+      }
+    }
+
+    const waitText =
+      waitMs === null
+        ? null
+        : waitMs < 60_000
+          ? "waiting now"
+          : `waiting ${formatDurationCompact(waitMs)}`;
+    let label;
+    if (workMs !== null && workMs >= 60_000 && waitText) {
+      label = `${formatDurationCompact(workMs)} work · ${waitText}`;
+    } else if (waitText) {
+      label = waitText;
+    } else {
+      label = card.ageText ?? null;
+    }
+
+    const waitRatio =
+      workMs !== null && workMs > 0 && waitMs !== null && waitMs > workMs
+        ? waitMs / (workMs + waitMs)
+        : null;
+
+    return {
+      workMs,
+      waitMs,
+      activeMs: null,
+      silenceMs: null,
+      agingTier,
+      label,
+      waitRatio,
+      isStalled: false,
+    };
+  }
+
+  if (card?.bucket === "in_progress") {
+    const isQueuedOnly =
+      workStart === null &&
+      card.hasWorkEvidence !== true &&
+      (card.orderUpState === "pending" || /\b(?:waiting|pending|queued)\b/i.test(card.statusLine ?? ""));
+    // Require actual evidence of active work (explicit `hasWorkEvidence: true` or explicit
+    // `workStartedAtMs`) before asserting `running ...` or flagging Jidoka stalls. Masked
+    // non-viewer waits projected neutrally as `running` set `hasWorkEvidence: false` and render
+    // neutral elapsed time without leaking decision state.
+    const hasActiveWork =
+      !isQueuedOnly &&
+      (card.hasWorkEvidence === true || (card.hasWorkEvidence === undefined && workStart !== null));
+    const activeMs =
+      hasActiveWork && workStart !== null && safeNow >= workStart ? safeNow - workStart : null;
+    const silenceMs =
+      displayActivity !== null && safeNow >= displayActivity ? safeNow - displayActivity : null;
+    const isStalled =
+      hasActiveWork &&
+      silenceMs !== null &&
+      silenceMs >= CATCHUP_AGING_THRESHOLDS.inProgressStalledMs;
+    /** @type {CatchupAgingTier} */
+    const agingTier = isStalled ? "stalled" : "quiet";
+
+    let label = null;
+    if (isQueuedOnly) {
+      label =
+        silenceMs !== null
+          ? silenceMs < 60_000
+            ? "queued now"
+            : `queued ${formatDurationCompact(silenceMs)}`
+          : card.ageText ?? null;
+    } else if (isStalled && silenceMs !== null) {
+      label =
+        activeMs !== null && activeMs > silenceMs + 60_000
+          ? `running ${formatDurationCompact(activeMs)} · quiet ${formatDurationCompact(silenceMs)}`
+          : `quiet ${formatDurationCompact(silenceMs)}`;
+    } else if (activeMs !== null) {
+      label = `running ${formatDurationCompact(activeMs)}`;
+    } else {
+      label =
+        card.ageText ??
+        (displayActivity !== null && safeNow >= displayActivity
+          ? formatAgeMs(displayActivity, safeNow)
+          : null);
+    }
+
+    return {
+      workMs: null,
+      waitMs: null,
+      activeMs,
+      silenceMs,
+      agingTier,
+      label,
+      waitRatio: null,
+      isStalled,
+    };
+  }
+
+  // `done_today` stays calm and quiet. Ghost Kitchen persists `checkedAtMs` as the observed
+  // activity watermark (not a separate wall-clock ack), so omit synthetic wait subtraction here.
+  // Require both actual completion evidence AND a trustworthy completion timestamp (`completedAtMs`,
+  // separate from latest thread/reply activity) for completion wording ("done ...") and work-duration
+  // labels; parked/paused threads, ordinary updates, check/ack timestamps alone, and ambiguous
+  // completion timestamps fall back to neutral activity age only.
+  const hasCompleted = card?.hasCompletionEvidence === true;
+  const completedAt = hasCompleted ? validPositiveMs(card?.completedAtMs) : null;
+  if (!hasCompleted || completedAt === null) {
+    const label =
+      displayActivity !== null && safeNow >= displayActivity
+        ? formatAgeMs(displayActivity, safeNow)
+        : (card?.ageText ?? null);
+    return {
+      workMs: null,
+      waitMs: null,
+      activeMs: null,
+      silenceMs: null,
+      agingTier: "quiet",
+      label,
+      waitRatio: null,
+      isStalled: false,
+    };
+  }
+
+  const workMs =
+    workStart !== null && completedAt > workStart ? completedAt - workStart : null;
+  const completedAge = safeNow >= completedAt ? formatAgeMs(completedAt, safeNow) : null;
+  const updatedAge =
+    displayActivity !== null && displayActivity > completedAt && safeNow >= displayActivity
+      ? formatAgeMs(displayActivity, safeNow)
+      : null;
+  const laterUpdateSuffix =
+    updatedAge && updatedAge !== completedAge ? ` · updated ${updatedAge}` : "";
+
+  let label = null;
+  if (workMs !== null && workMs >= 60_000) {
+    label = `done · ${formatDurationCompact(workMs)} work${laterUpdateSuffix}`;
+  } else if (safeNow >= completedAt) {
+    const age = safeNow - completedAt;
+    const baseDone = age < 60_000 ? "done now" : `done ${formatDurationCompact(age)} ago`;
+    label = `${baseDone}${laterUpdateSuffix}`;
+  } else {
+    label =
+      displayActivity !== null && safeNow >= displayActivity
+        ? formatAgeMs(displayActivity, safeNow)
+        : (card?.ageText ?? null);
+  }
+
+  return {
+    workMs,
+    waitMs: null,
+    activeMs: null,
+    silenceMs: null,
+    agingTier: "quiet",
+    label,
+    waitRatio: null,
+    isStalled: false,
+  };
+}
+
 function formatAgeMs(tsMs, nowMs) {
   if (!tsMs || !Number.isFinite(tsMs) || tsMs <= 0) return null;
   const mins = Math.max(0, Math.round((nowMs - tsMs) / 60_000));
@@ -1011,7 +1285,7 @@ function pickNewestReceipt(thread, agentInfo, mention, linked) {
     });
   }
 
-  const linkedText = cleanReceiptText(linked?.outcome);
+  const linkedText = linked?.maskedWait ? null : cleanReceiptText(linked?.outcome);
   if (linkedText) {
     candidates.push({ atMs: parseIsoMs(linked?.updatedAt), rank: 2, text: linkedText, source: "summary", agentEntry: null });
   }
@@ -1125,7 +1399,22 @@ export function indexVerifiedLinkedBindings(linkedBindings, activity, nowSecs) {
 
   for (const { rKey, runKey, binding, visible } of eligible) {
     if (visible && routeCounts.get(rKey) === 1 && runCounts.get(runKey) === 1) {
-      result.set(rKey, binding);
+      // Centrally normalize masked non-viewer waiting bindings without mutating caller input,
+      // stripping all decision-bearing fields before any board consumer (receipts, Ask blocks,
+      // evidence rows, review projection, timing) can read them.
+      const normalized =
+        binding.maskedWait === true
+          ? {
+              ...binding,
+              state: binding.state === "waiting" ? "running" : binding.state,
+              step: null,
+              outcome: null,
+              blocker: null,
+              prOpenUnmerged: false,
+              review: null,
+            }
+          : binding;
+      result.set(rKey, normalized);
     }
   }
   return result;
@@ -1309,7 +1598,7 @@ function buildThreadNeedsYouBlocks({
       value: linkedPrTag ? `${linked.state} · ${linkedPrTag}` : linked.state,
       tone: linked.state === "failed" ? "danger" : "warning",
     });
-    if (linked.step) {
+    if (linked.step && !linked.maskedWait) {
       showRows.push({ label: "Step", value: linked.step });
     }
   }
@@ -1617,6 +1906,9 @@ export function buildGhostKitchenCatchupBoard({
       /** @type {CatchupReceiptSource | null} */
       let receiptSource = null;
 
+      let agentCompletion = null;
+      let linkedSucceeded = false;
+
       if (isNeedsYou) {
         bucket = "needs_you";
         priority = agentInfo.needsYou.length > 0 ? 0 : unreadOwnerMention ? 1 : 2;
@@ -1656,14 +1948,19 @@ export function buildGhostKitchenCatchupBoard({
         const base = lead ? stateWords(lead, nowSecs, paused) : `Run · ${linked?.state ?? "running"}`;
         statusLine = linkedPrTag ? `${base} · ${linkedPrTag}` : base;
         const newestReply = newestReplyOf(thread);
+        const linkedStep = linked?.maskedWait ? null : linked?.step;
         receipt = allowPreviewText
-          ? cleanReceiptText(lead?.text || linked?.step || newestReply?.preview || thread.lastPreview)
+          ? cleanReceiptText(lead?.text || linkedStep || newestReply?.preview || thread.lastPreview)
           : null;
-        receiptSource = receipt ? (lead?.text ? "summary" : linked?.step ? "status" : "excerpt") : null;
+        receiptSource = receipt ? (lead?.text ? "summary" : linkedStep ? "status" : "excerpt") : null;
       } else {
         bucket = ready ? "ready_to_check" : "done_today";
         priority = ready ? 8 : 20;
         statusTone = ready ? "warning" : "muted";
+        if (bucket === "done_today" && !paused) {
+          agentCompletion = verifiedAgentCompletion(thread, agentInfo, ch);
+          linkedSucceeded = linked?.state === "succeeded";
+        }
         const pausedByYou = Boolean(
           paused &&
             viewer &&
@@ -1672,7 +1969,7 @@ export function buildGhostKitchenCatchupBoard({
         );
         const baseStatus = paused
           ? `Paused by ${plainText(pausedByYou ? "you" : thread.paused?.name || "owner", 24)}`
-          : agentInfo.stopped.length > 0
+          : agentCompletion || linkedSucceeded
             ? "Finished"
             : liveMention?.unread
               ? "Unread reply"
@@ -1734,6 +2031,74 @@ export function buildGhostKitchenCatchupBoard({
         hasOpenUnmergedPr,
       });
 
+      // Derive `waitingSinceMs` for `needs_you` from the earliest unresolved mention/decision/blocker
+      // timestamp (latest activity only fallback), and for `ready_to_check` strictly from `linked.updatedAt`
+      // without inferring review wait from incidental thread activity, while keeping `activityMs`/`watermarkId`
+      // strictly tracking latest thread/review state.
+      let waitingSinceMs = null;
+      if (bucket === "needs_you") {
+        const waitTriggers = [];
+        if (unreadOwnerMention) {
+          const mentionAtMs = (Number(liveMention?.owner_mention?.event_time) || 0) * 1000;
+          if (mentionAtMs > 0) waitTriggers.push(mentionAtMs);
+        }
+        for (const entry of agentInfo.needsYou) {
+          const atMs = (Number(entry?.agent?.at) || 0) * 1000;
+          if (atMs > 0) waitTriggers.push(atMs);
+        }
+        for (const entry of agentInfo.blocked) {
+          const atMs = (Number(entry?.agent?.at) || 0) * 1000;
+          if (atMs > 0) waitTriggers.push(atMs);
+        }
+        if (linkedNeedsDecision) {
+          const linkedAtMs = parseIsoMs(linked?.updatedAt);
+          if (linkedAtMs > 0) waitTriggers.push(linkedAtMs);
+        }
+        waitingSinceMs =
+          waitTriggers.length > 0
+            ? Math.min(...waitTriggers)
+            : displayActivityMs > 0
+              ? displayActivityMs
+              : null;
+      } else if (bucket === "ready_to_check") {
+        const linkedAtMs = parseIsoMs(linked?.updatedAt);
+        waitingSinceMs = linkedAtMs > 0 ? linkedAtMs : null;
+      }
+
+      // A human thread root (`thread.startedAt`) is NOT evidence of agent/run work duration,
+      // and a masked non-viewer wait projected neutrally as `running` (or a waiting agent alone)
+      // cannot imply active work or Jidoka stalls. Require actual active work evidence before
+      // stalling; omit fabricated work start times so cards show neutral elapsed time instead.
+      const hasWorkEvidence =
+        bucket === "in_progress" &&
+        (hasWorkingAgent || (linked?.state === "running" && linked?.maskedWait !== true));
+      const hasCompletionEvidence = Boolean(
+        bucket === "done_today" && !paused && (agentCompletion || linkedSucceeded),
+      );
+      // Derive `completedAtMs` strictly from verified completion sources:
+      // - complete, consistent, non-pending all-stopped agent roster (`agentCompletion`)
+      // - independently verified succeeded linked run (`linked.updatedAt`)
+      // Never infer completion timestamps from partial/stale agents, later human replies,
+      // mentions, or check watermarks; leave `null` when a required timestamp is missing/ambiguous.
+      let completedAtMs = null;
+      if (hasCompletionEvidence) {
+        const linkedCompletedAtMs = linkedSucceeded ? parseIsoMs(linked?.updatedAt) || null : null;
+        if (agentCompletion && linkedSucceeded) {
+          completedAtMs =
+            linkedCompletedAtMs !== null
+              ? Math.max(agentCompletion.completedAtMs, linkedCompletedAtMs)
+              : null;
+        } else if (agentCompletion) {
+          completedAtMs = agentCompletion.completedAtMs;
+        } else if (linkedSucceeded) {
+          completedAtMs = linkedCompletedAtMs;
+        }
+      }
+      const isStopped =
+        bucket === "needs_you" &&
+        (agentInfo.needsYou.length > 0 || agentInfo.blocked.length > 0 || linkedNeedsDecision);
+      const workStartedAtMs = null;
+
       cards.push({
         key: checkKey ?? `thread:${tKey}`,
         newResult: newResult ? { activityMs: result.ms, watermarkId: result.token } : null,
@@ -1752,6 +2117,13 @@ export function buildGhostKitchenCatchupBoard({
         receipt,
         receiptSource: receipt ? receiptSource : null,
         activityMs: threadActivityMs,
+        displayActivityMs,
+        workStartedAtMs,
+        waitingSinceMs,
+        completedAtMs,
+        hasWorkEvidence,
+        hasCompletionEvidence,
+        isStopped,
         watermarkId: review?.watermark ?? watermarkId,
         ageText: formatAgeMs(displayActivityMs, nowMs),
         unseen: bucket === "needs_you" || bucket === "ready_to_check",
@@ -1865,6 +2237,13 @@ export function buildGhostKitchenCatchupBoard({
         receipt,
         receiptSource: receipt ? "excerpt" : null,
         activityMs: mentionMs,
+        displayActivityMs: mentionMs,
+        workStartedAtMs: null,
+        waitingSinceMs: mentionMs > 0 ? mentionMs : null,
+        completedAtMs: null,
+        hasWorkEvidence: false,
+        hasCompletionEvidence: false,
+        isStopped: false,
         watermarkId: null,
         ageText: formatAgeMs(mentionMs, nowMs),
         unseen: true,
@@ -1884,9 +2263,29 @@ export function buildGhostKitchenCatchupBoard({
     }
   }
 
+  const timingByKey = new Map();
+  for (const card of cards) {
+    timingByKey.set(card.key, deriveCardTiming(card, nowMs));
+  }
+
   cards.sort((a, b) => {
     const bd = CATCHUP_BUCKETS.indexOf(a.bucket) - CATCHUP_BUCKETS.indexOf(b.bucket);
     if (bd !== 0) return bd;
+    if (a.bucket === "needs_you" || a.bucket === "ready_to_check") {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      // FIFO inside waiting buckets: longest waiting first prevents starvation.
+      const aWait = timingByKey.get(a.key)?.waitMs ?? -1;
+      const bWait = timingByKey.get(b.key)?.waitMs ?? -1;
+      if (bWait !== aWait) return bWait - aWait;
+      if (b.activityMs !== a.activityMs) return b.activityMs - a.activityMs;
+      return a.title.localeCompare(b.title);
+    }
+    if (a.bucket === "in_progress") {
+      // Jidoka: stalled active cards bubble above smoothly flowing ones.
+      const aStalled = timingByKey.get(a.key)?.isStalled ? 0 : 1;
+      const bStalled = timingByKey.get(b.key)?.isStalled ? 0 : 1;
+      if (aStalled !== bStalled) return aStalled - bStalled;
+    }
     if (a.priority !== b.priority) return a.priority - b.priority;
     if (b.activityMs !== a.activityMs) return b.activityMs - a.activityMs;
     return a.title.localeCompare(b.title);
@@ -1907,6 +2306,39 @@ export function buildGhostKitchenCatchupBoard({
     in_progress: byBucket.in_progress.length,
     done_today: byBucket.done_today.length,
   };
+
+  /** @type {{ title: string; waitMs: number; bucket: "needs_you" | "ready_to_check" } | null} */
+  let oldestWaiting = null;
+  /** @type {number | null} */
+  let oldestNeedsYouWaitMs = null;
+  /** @type {number | null} */
+  let oldestReadyWaitMs = null;
+  for (const card of byBucket.needs_you) {
+    const waitMs = timingByKey.get(card.key)?.waitMs ?? null;
+    if (waitMs !== null && waitMs >= 0) {
+      if (oldestNeedsYouWaitMs === null || waitMs > oldestNeedsYouWaitMs) {
+        oldestNeedsYouWaitMs = waitMs;
+      }
+      if (!oldestWaiting || waitMs > oldestWaiting.waitMs) {
+        oldestWaiting = { title: card.title, waitMs, bucket: "needs_you" };
+      }
+    }
+  }
+  for (const card of byBucket.ready_to_check) {
+    const waitMs = timingByKey.get(card.key)?.waitMs ?? null;
+    if (waitMs !== null && waitMs >= 0) {
+      if (oldestReadyWaitMs === null || waitMs > oldestReadyWaitMs) {
+        oldestReadyWaitMs = waitMs;
+      }
+      if (!oldestWaiting || waitMs > oldestWaiting.waitMs) {
+        oldestWaiting = { title: card.title, waitMs, bucket: "ready_to_check" };
+      }
+    }
+  }
+  const stoppedCount = byBucket.needs_you.filter((card) => card.isStopped === true).length;
+  const stalledActiveCount = byBucket.in_progress.filter(
+    (card) => timingByKey.get(card.key)?.isStalled,
+  ).length;
 
   /** @type {Record<ThreadDriveState, number>} */
   const driveCounts = {
@@ -1931,6 +2363,13 @@ export function buildGhostKitchenCatchupBoard({
       cards.some(card => card.canCheck || card.checkedAtMs !== null)),
     catchupCount: counts.needs_you + counts.ready_to_check + counts.in_progress,
     attentionCount: counts.needs_you + counts.ready_to_check,
+    nowMs,
+    stoppedCount,
+    waitingCount: counts.needs_you + counts.ready_to_check,
+    oldestWaiting,
+    oldestNeedsYouWaitMs,
+    oldestReadyWaitMs,
+    stalledActiveCount,
     hasPersonaActors: cards.some((c) => c.actor?.kind === "persona"),
     feedHealth,
     orderUpReachable: Boolean(orderUp?.reachable),
