@@ -9,6 +9,7 @@
 
 pub mod lifecycle;
 pub mod provider;
+pub mod staging_test;
 pub mod watch;
 pub mod wire;
 

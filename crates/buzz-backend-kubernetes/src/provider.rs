@@ -185,6 +185,17 @@ pub fn check_managed_defaults(
             "the session manager derives provider_config.{field} itself"
         ));
     }
+    if defaults
+        .get("pod_options")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|options| options.contains_key("staging_test_profile"))
+    {
+        return Err(
+            "the session manager selects pod_options.staging_test_profile per authorized session, \
+             never in global defaults"
+                .into(),
+        );
+    }
     let mut config = defaults.clone();
     config.insert("namespace".into(), "defaults-check".into());
     config::parse(&serde_json::Value::Object(config)).map(|_| ())
@@ -348,6 +359,7 @@ impl Target {
         {
             options.remove("eks_irsa");
             options.remove("brain_reader_accounts");
+            options.remove("staging_test_profile");
         }
         // Only the manager's routing selects an enrolled account volume.
         config.remove("claude_account");

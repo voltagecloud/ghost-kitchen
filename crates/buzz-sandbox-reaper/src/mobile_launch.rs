@@ -500,11 +500,19 @@ pub(crate) struct Start {
     /// older than the harness's 15-minute default.
     replay_max_age: Option<u64>,
     apps: crate::connectors::Apps,
+    /// Explicit opt-in staging test profile name, accepted ONLY on direct
+    /// owner-signed `Op::Start` (`Start::admit`). Never populated by mentions,
+    /// gateways, shared tasks, direct jobs, swarms, or continuations.
+    staging_test_profile: Option<String>,
 }
 
 impl Start {
     pub(crate) fn scope(&self) -> &Value {
         &self.scope
+    }
+
+    pub(crate) fn staging_test_profile(&self) -> Option<&str> {
+        self.staging_test_profile.as_deref()
     }
 }
 
@@ -546,6 +554,8 @@ struct StartPayload {
     agent_pubkey: PublicKey,
     relay_url: String,
     trigger: Event,
+    #[serde(default)]
+    staging_test_profile: Option<String>,
 }
 
 /// Fresh gateway authority, optionally carrying the relay identity needed to
@@ -565,6 +575,9 @@ impl Start {
         request_time: u64,
     ) -> Result<Self, Value> {
         let parsed = StartPayload::deserialize(payload.borrow()).map_err(|_| invalid())?;
+        if parsed.staging_test_profile.is_some() {
+            return Err(invalid());
+        }
         Self::gateway_event(
             parsed.agent_pubkey,
             &parsed.relay_url,
@@ -652,6 +665,7 @@ impl Start {
             authority: Authority::Managed,
             apps: Default::default(),
             replay_max_age: None,
+            staging_test_profile: None,
         })
     }
 
@@ -662,14 +676,26 @@ impl Start {
         request_time: u64,
     ) -> Result<Self, Value> {
         let parsed = StartPayload::deserialize(payload.borrow()).map_err(|_| invalid())?;
-        Self::admit_signed_event(
+        let staging_test_profile = match parsed.staging_test_profile {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed != raw {
+                    return Err(invalid());
+                }
+                Some(raw)
+            }
+        };
+        let mut start = Self::admit_signed_event(
             parsed.agent_pubkey,
             &parsed.relay_url,
             &parsed.trigger,
             owner,
             owner,
             request_time,
-        )
+        )?;
+        start.staging_test_profile = staging_test_profile;
+        Ok(start)
     }
 
     /// Direct-event variant of [`Self::admit`] avoiding JSON Value round-trips.
@@ -697,6 +723,9 @@ impl Start {
             return Err(invalid());
         }
         let parsed = StartPayload::deserialize(payload.borrow()).map_err(|_| invalid())?;
+        if parsed.staging_test_profile.is_some() {
+            return Err(invalid());
+        }
         Self::admit_signed_event(
             parsed.agent_pubkey,
             &parsed.relay_url,
@@ -794,6 +823,7 @@ impl Start {
             authority: Authority::Interactive,
             apps: crate::connectors::requested(&event.content),
             replay_max_age: None,
+            staging_test_profile: None,
         })
     }
 
@@ -825,6 +855,7 @@ impl Start {
             authority: Authority::inherited(owner_started),
             apps: Default::default(),
             replay_max_age: Some(crate::continuation::MAX_FLOOR_AGE),
+            staging_test_profile: None,
         })
     }
 
@@ -853,6 +884,7 @@ impl Start {
             authority: Authority::Managed,
             apps: Default::default(),
             replay_max_age: None,
+            staging_test_profile: None,
         })
     }
 
@@ -884,6 +916,7 @@ impl Start {
             authority: Authority::Managed,
             apps: Default::default(),
             replay_max_age: None,
+            staging_test_profile: None,
         })
     }
 
@@ -915,6 +948,50 @@ impl Start {
         routing: &crate::routing::Policy,
     ) -> Result<Launch, Value> {
         self.deploy(client, namespace, routing, None, None).await
+    }
+
+    /// Build a fresh, unrouted launch from the registered worker Secret for an
+    /// authorized staging-test recording session. Skips work-account routing so
+    /// no routed profile, AWS Secrets Manager ARN, or account volume is attached.
+    pub(crate) async fn request_staging_test(
+        &self,
+        client: kube::Client,
+        namespace: &str,
+    ) -> Result<Launch, Value> {
+        let (saved, _) = self.saved(client, namespace).await?;
+        let mut payload = json!({
+            "op": "deploy",
+            "agent": saved.payload,
+            "provider_config": {
+                "sandbox": self.scope.clone(),
+                "identity_policy": {"agent_pubkey": self.agent, "owner_pubkey": self.owner},
+            }
+        });
+        for tier in ["env", "policy_env"] {
+            if let Some(env) = payload
+                .get_mut("agent")
+                .and_then(|a| a.get_mut("launch"))
+                .and_then(|launch| launch.get_mut(tier))
+                .and_then(Value::as_object_mut)
+            {
+                env.retain(|key, _| {
+                    !key.eq_ignore_ascii_case("BUZZ_ACP_REPLAY_FLOOR")
+                        && !key.eq_ignore_ascii_case("BUZZ_ACP_REPLAY_FLOOR_MAX_AGE")
+                });
+            }
+        }
+        payload["agent"]["launch"]["env"]["BUZZ_ACP_REPLAY_FLOOR"] =
+            self.replay_floor.to_string().into();
+        let request = provider::parse(&payload).map_err(|_| store_failed())?;
+        let wire::Request::Deploy(deploy) = &request else {
+            return Err(store_failed());
+        };
+        provider::check_sandbox_request(deploy).map_err(|_| store_failed())?;
+        Ok(Launch {
+            request,
+            delivery: None,
+            authority: self.authority,
+        })
     }
 
     /// The same launch as [`Start::request`], as a checkpoint recovery of the

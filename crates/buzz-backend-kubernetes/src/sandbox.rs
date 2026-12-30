@@ -705,7 +705,36 @@ pub(crate) async fn deploy_gated<O: crate::provider::BindObserver>(
     if cfg.pod_options.active_deadline_seconds.is_none() {
         return Err("Sandbox requires pod_options.active_deadline_seconds".into());
     }
+    if cfg.pod_options.staging_test_profile.is_some() {
+        if journal.is_some() {
+            return Err("staging_test_profile cannot be used with controller job journals".into());
+        }
+        if matches!(scope, Options::Thread { swarm: Some(_), .. }) {
+            return Err("staging_test_profile cannot be used for swarm workers".into());
+        }
+        if scope.recovery().is_some() {
+            return Err(ProviderError::refused(
+                ErrorCode::ConfigDiffers,
+                "staging_test_profile requires a fresh isolated session and cannot recover an ended Sandbox",
+            ));
+        }
+        if let Some(forbidden) = env
+            .keys()
+            .find(|key| crate::staging_test::is_forbidden_staging_test_env_key(key))
+        {
+            return Err(format!(
+                "staging_test_profile refuses credential, profile, checkpoint, or TLS-override env var {forbidden}"
+            )
+            .into());
+        }
+    }
     let checkpointing = apply_session_env(scope, &mut env)?;
+    if cfg.pod_options.staging_test_profile.is_some() && checkpointing {
+        return Err(
+            "staging_test_profile requires BUZZ_SANDBOX_CHECKPOINT=disabled and no checkpoint storage"
+                .into(),
+        );
+    }
     let fingerprints = Fingerprints::for_launch(cfg, &env, journal);
     let session = Session::new(client, &cfg.namespace, identity, scope, owner, fingerprints);
     let mut existing = session
@@ -723,6 +752,12 @@ pub(crate) async fn deploy_gated<O: crate::provider::BindObserver>(
             }
             existing = Some(tombstone);
         }
+    }
+    if cfg.pod_options.staging_test_profile.is_some() && existing.is_some() {
+        return Err(ProviderError::refused(
+            ErrorCode::ConfigDiffers,
+            "staging_test_profile requires a fresh isolated thread with no existing Sandbox",
+        ));
     }
     let sandbox = match (existing, scope.recovery()) {
         (Some(tombstone), Some(recovery)) => {
@@ -983,22 +1018,39 @@ async fn recover(
     // volume. Never accept a new PVC UID for the same attempt, even if the
     // manager has rediscovered the claim by name.
     check_journal(&tombstone)?;
+    if cfg.pod_options.staging_test_profile.is_some() {
+        return Err(ProviderError::refused(
+            ErrorCode::ConfigDiffers,
+            "staging_test_profile requires a fresh isolated session and cannot recover an ended Sandbox",
+        ));
+    }
     let previous = annotation(&tombstone, GENERATION)
         .ok_or("ended Sandbox has no generation")?
         .to_string();
     let restore = match recovery.mode {
         RecoveryMode::Fresh => None,
-        RecoveryMode::Checkpoint => Some(
-            annotation(&tombstone, CHECKPOINT)
-                .filter(|key| is_checkpoint_key(key))
-                .ok_or_else(|| {
-                    ProviderError::refused(
-                        ErrorCode::NoCheckpoint,
-                        "this session has no verified checkpoint; start fresh instead",
-                    )
-                })?
-                .to_string(),
-        ),
+        RecoveryMode::Checkpoint => {
+            if tombstone
+                .labels()
+                .contains_key(crate::staging_test::STAGING_TEST_PROFILE_LABEL)
+            {
+                return Err(ProviderError::refused(
+                    ErrorCode::NoCheckpoint,
+                    "staging-test sessions never produce checkpoints for standard session recovery",
+                ));
+            }
+            Some(
+                annotation(&tombstone, CHECKPOINT)
+                    .filter(|key| is_checkpoint_key(key))
+                    .ok_or_else(|| {
+                        ProviderError::refused(
+                            ErrorCode::NoCheckpoint,
+                            "this session has no verified checkpoint; start fresh instead",
+                        )
+                    })?
+                    .to_string(),
+            )
+        }
     };
     // Persist the recovery pointer before deleting its only durable source.
     // A retry can resume even if deletion succeeds and creation never runs.

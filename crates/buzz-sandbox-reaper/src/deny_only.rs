@@ -373,7 +373,11 @@ pub(crate) async fn thread_ran_full(
 }
 
 /// Whether any live session of `agent` runs deny-only. A failed read counts.
-async fn any_deny_only(client: &kube::Client, developer: &Developer, agent: PublicKey) -> bool {
+pub(crate) async fn any_deny_only(
+    client: &kube::Client,
+    developer: &Developer,
+    agent: PublicKey,
+) -> bool {
     let Some(sandbox) = developer.deny_only.as_ref() else {
         return false;
     };

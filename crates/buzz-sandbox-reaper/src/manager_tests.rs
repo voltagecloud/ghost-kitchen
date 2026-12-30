@@ -15,6 +15,8 @@ mod private_workers;
 mod routing;
 #[path = "manager_tests/shared.rs"]
 mod shared;
+#[path = "manager_tests/staging_test.rs"]
+mod staging_test;
 
 const NAMESPACE: &str = "buzz-agent-staging-dev";
 
