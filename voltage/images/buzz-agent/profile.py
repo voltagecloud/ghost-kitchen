@@ -563,6 +563,8 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     require(fields.startswith(expected) and fields[len(expected):].isdecimal(), 'Invalid job Git scope')
     allow_open = events.get('BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION')
     require(allow_open in (None, '1'), 'Invalid job Git authority')
+    allow_parent_pr = target.get('allow_parent_pr')
+    require(allow_parent_pr is None or type(allow_parent_pr) is bool, 'Invalid job Git authority')
     short = scope['run'][:8]
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
                     branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
@@ -571,6 +573,19 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
         require(allow_open == '1' and events.get('BUZZ_JOB_EVENT_REPOSITORY') == target['repository'],
                 'Invalid job Git revision scope')
         settings['revision'] = json.loads(events['BUZZ_JOB_EVENT_REVISION'])
+    if 'BUZZ_JOB_EVENT_PARENT_PR' in events:
+        require(allow_parent_pr is True, 'Stacked parent PR support is disabled for this project')
+        require('BUZZ_JOB_EVENT_REVISION' not in events and allow_open != '1'
+                and events.get('BUZZ_JOB_EVENT_REPOSITORY') == target['repository'],
+                'Invalid job Git parent PR scope')
+        parent_pr = json.loads(events['BUZZ_JOB_EVENT_PARENT_PR'])
+        require(isinstance(parent_pr, dict) and set(parent_pr) == {'number', 'expected_sha'}
+                and type(parent_pr['number']) is int and 0 < parent_pr['number'] < 10**10
+                and isinstance(parent_pr['expected_sha'], str)
+                and re.fullmatch(r'[0-9a-f]{40}', parent_pr['expected_sha']) is not None,
+                'Invalid job Git parent PR scope')
+        settings['parent_pr'] = parent_pr
+        settings['allow_open_revision'] = False
     if profile['github'].get('tokens'):
         settings['tokens'] = profile['github']['tokens']
     # Scoped owner-authorized workflow drafts require trusted controller and
@@ -582,7 +597,8 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     # Only launch settings can add pre-signing restrictions, never a tools request.
     if 'ORDER_UP_PUBLISH_POLICY' in os.environ:
         publish_policy = json.loads(os.environ['ORDER_UP_PUBLISH_POLICY'])
-        require(isinstance(publish_policy, dict) and 'workflow_draft' not in publish_policy,
+        require(isinstance(publish_policy, dict) and 'workflow_draft' not in publish_policy
+                and 'parent_pr' not in publish_policy,
                 'Invalid publish policy')
         settings['publish_policy'] = publish_policy
     # Read-only sources come only from the root-owned operator policy. Absent means denied.

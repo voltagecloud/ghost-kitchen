@@ -869,6 +869,96 @@ integration lands.
   `test_workflow_draft_stays_disabled_until_trusted_integration` in
   `test-tool-isolation.py`.
 
+#### Pinned parent PRs for draft-only stacked child branches (opt-in, disabled by default)
+
+Isolated jobs can optionally target a controller-pinned parent pull request in
+the assigned repository (`parent_pr`), opening or revising only a **draft**
+child PR on a distinct job-owned `order-up/*` branch targeting the verified
+parent branch. Support is opt-in and disabled by default until both the
+matching Order Up controller and per-project operator opt-in
+(`"allow_parent_pr": true` in root-owned `/etc/buzz-agent/job-repositories.json`)
+are enabled. Ordinary jobs without `parent_pr` are unaffected.
+
+- **Enqueue and authenticated job metadata (`parent_pr`):**
+  - `POST /v1/jobs/start` (`job_events.parent_pr`) and `Op::JobBind`
+    (`parent_pr`, paired with `repository`) accept an optional object with
+    strictly two fields (`deny_unknown_fields`):
+    - `number`: positive integer (`1..10_000_000_000`)
+    - `expected_sha`: full lowercase 40-hex commit SHA (`[0-9a-f]{40}`)
+  - Caller-supplied refs/branches are rejected. `parent_pr` requires
+    `isolated: true`, a non-empty `repository`, and cannot be combined with
+    `allow_open_revision: true` or `revision`. The manager injects
+    `BUZZ_JOB_EVENT_PARENT_PR` (and never `BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION`)
+    only into manager-owned launch env; `buzz-backend-kubernetes` confines all
+    `BUZZ_JOB_EVENT_*` keys to manager-only and `buzz-acp` strips them from
+    child processes.
+- **Wire example (`POST /v1/jobs/start`):**
+
+```json
+{
+  "developer": "alice",
+  "agent_pubkey": "<64 lowercase hex>",
+  "channel_id": "11111111-2222-4333-8444-555555555555",
+  "thread_root": "<64 lowercase hex>",
+  "job_events": {
+    "scope": {
+      "kitchen": "kitchen-1",
+      "run": "7ef97d08-d2d5-4106-a84a-1441aa47e98a",
+      "session": "session-1",
+      "attempt": "attempt-1",
+      "project": "ghost-kitchen"
+    },
+    "repository": "voltagecloud/ghost-kitchen",
+    "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+    "ingest_token": "<scoped observer token>",
+    "parent_pr": {
+      "number": 280,
+      "expected_sha": "30893d94982e8efefd0947705425c5f3b0d9c21b"
+    }
+  }
+}
+```
+
+- **Provider launch and isolated Git enforcement (`profile.py`, `job-git.py`):**
+  - `profile.py` fails closed when `BUZZ_JOB_EVENT_PARENT_PR` is present unless
+    the project entry in root-owned `job-repositories.json` explicitly sets
+    `"allow_parent_pr": true` and `BUZZ_JOB_EVENT_REPOSITORY` matches the
+    enrolled `repository`. Worker environment variables (e.g.
+    `ORDER_UP_PARENT_PR`) and `ORDER_UP_PUBLISH_POLICY.parent_pr` are ignored
+    or refused; there is no silent fallback to the default branch.
+  - `job-git.py` resolves the parent branch live from GitHub, requiring an
+    open, unmerged, same-repository nonfork PR whose `base.ref` equals the
+    enrolled default (`self.base`), whose `head.sha` equals `expected_sha`, and
+    whose `head.ref` is distinct from both `self.base` and the child
+    `order-up/*` branch.
+  - Full ancestry checks verify a single provable merge-base between the parent
+    branch and the trusted default branch (cross-checked via GitHub's compare
+    API with bounded depth) and, for child revisions, that the child draft
+    descends from `expected_sha`. Manifest, workflow (`.github/workflows/`,
+    `.gitmodules`), and `publish_policy` protected paths remain enforced
+    against the trusted default base.
+  - Only a draft child PR (`draft=True`) on the job-owned `order-up/*` branch
+    targeting the verified parent branch (`target_base`) is permissible.
+    `--pr <parent_number>`, non-draft PRs, closed/retargeted PRs, mid-flight
+    head/base movement, stale grants, and unsupported socket peers fail closed
+    before pushing. `buzz-job-git status` reports `base` (enrolled default),
+    `target_base` (resolved parent branch), and `parent_pr`.
+  - No promotion, automatic or manual merge, or merge-queue path is provided
+    for stacked work.
+- **Remaining dependencies before end-to-end activation:**
+  1. **Order Up controller (`tee8z/order-up`):** emit `job_events.parent_pr`
+     (and `repository`) at enqueue/bind for stacked tasks, keep stacked child
+     PRs draft-only and excluded from promotion/auto-merge/queue paths, and
+     handle stacked verification/re-pinning when the parent PR advances.
+  2. **Operator opt-in & image rollout:** build and roll out the updated
+     `buzz-sandbox-reaper` and `buzz-agent` images, then add
+     `"allow_parent_pr": true` per opted-in project in private
+     `/etc/buzz-agent/job-repositories.json`.
+- **Offline tests:** `test-job-git-parent-pr.py` (with `JOB_GIT_UNDER_TEST`),
+  `test_parent_pr_opt_in_and_fail_closed` in `test-tool-isolation.py`, plus
+  Rust unit tests in `buzz-sandbox-reaper` (`direct_jobs`, `job_binding`),
+  `buzz-backend-kubernetes` (`provider`), and `buzz-acp` (`job_events`).
+
 ### Depot build cache
 
 Every developer's agents share one Depot organization token, kept in the development vault.

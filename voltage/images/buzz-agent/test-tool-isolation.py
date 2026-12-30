@@ -278,6 +278,82 @@ class ToolIsolation(unittest.TestCase):
                     profile.start_job_git(record, events, policy)
                 spawn.assert_not_called()
 
+    def test_parent_pr_opt_in_and_fail_closed(self):
+        profile = load('agent_profile', 'profile.py')
+        owner = 'd' * 64
+        run = '7ef97d08-d2d5-4106-a84a-1441aa47e98a'
+        sha = '0123456789abcdef0123456789abcdef01234567'
+        fields = f'v=1&kitchen=k&run={run}&session=s&attempt=1&projects=p&exp=2000000000'
+        events = dict(BUZZ_JOB_EVENT_OWNER=owner,
+                      BUZZ_JOB_EVENT_SCOPE=json.dumps(dict(project='p', kitchen='k', run=run, session='s', attempt='1')),
+                      BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+                      BUZZ_JOB_EVENT_GRANT=json.dumps(['scope', owner, fields, 'sig']),
+                      BUZZ_JOB_EVENT_REPOSITORY='org/project')
+        parent_pin = dict(number=101, expected_sha=sha)
+        parent_events = dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps(parent_pin))
+        record = dict(developer='fixture', git={}, github={'token': 'fixture-value'}, models={'other': 'private'})
+        policy = Path(self.dir.name) / 'parent-pr-pin.json'
+        base_project = dict(repository='org/project', base='main')
+        policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={'p': base_project})}))
+
+        with patch.object(profile.os.path, 'ismount', return_value=True), \
+                patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock',
+                                        'ORDER_UP_PARENT_PR': json.dumps(parent_pin)}):
+            # Untrusted worker env vars cannot enable parent_pr on ordinary jobs.
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertNotIn('parent_pr', launch)
+
+            # Disabled by default: fails closed with no silent fallback to default.
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(profile.Refused, 'disabled for this project'):
+                    profile.start_job_git(record, parent_events, policy)
+                spawn.assert_not_called()
+
+            # Non-bool allow_parent_pr fails closed even for ordinary jobs.
+            policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={
+                'p': dict(base_project, allow_parent_pr='yes')})}))
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, events, policy)
+                spawn.assert_not_called()
+
+            # Enabled opt-in: launches with parent_pr and forces allow_open_revision=False.
+            policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={
+                'p': dict(base_project, allow_parent_pr=True, allow_open_revision=True)})}))
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, parent_events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertEqual(launch['parent_pr'], parent_pin)
+                self.assertIs(launch['allow_open_revision'], False)
+
+            # Smuggling parent_pr via ORDER_UP_PUBLISH_POLICY fails closed.
+            smuggled = dict(base='a' * 40, protected_paths=['AGENTS.md'], parent_pr=parent_pin)
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps(smuggled)}), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, events, policy)
+                spawn.assert_not_called()
+
+            # Mismatched repo, open revision, revision pin, or malformed parent_pr fail closed.
+            for invalid in (
+                dict(parent_events, BUZZ_JOB_EVENT_REPOSITORY='org/other'),
+                {k: v for k, v in parent_events.items() if k != 'BUZZ_JOB_EVENT_REPOSITORY'},
+                dict(parent_events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'),
+                dict(parent_events, BUZZ_JOB_EVENT_REVISION=json.dumps({'number': 1, 'branch': 'order-up/x', 'head': sha})),
+                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 101, 'expected_sha': sha, 'ref': 'feat/x'})),
+                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 101, 'expected_sha': sha.upper()})),
+                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 0, 'expected_sha': sha})),
+                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': True, 'expected_sha': sha})),
+            ):
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, invalid, policy)
+                    spawn.assert_not_called()
+
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())
 

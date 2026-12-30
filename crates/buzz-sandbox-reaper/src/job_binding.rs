@@ -46,6 +46,48 @@ fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
     out
 }
 
+const MAX_REPOSITORY_BYTES: usize = 256;
+
+/// Controller-pinned parent PR for a draft-only stacked child branch.
+///
+/// The parent branch ref is always resolved server-side from GitHub; callers
+/// never supply a branch ref.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParentPrPin {
+    /// Positive GitHub pull request number in the assigned repository.
+    pub number: u64,
+    /// Full lowercase 40-character hex commit SHA of the pinned parent PR head.
+    pub expected_sha: String,
+}
+
+impl ParentPrPin {
+    /// Validate that the PR number is a positive GitHub PR integer and
+    /// `expected_sha` is a full lowercase 40-hex commit SHA.
+    pub fn is_valid(&self) -> bool {
+        (1..10_000_000_000).contains(&self.number)
+            && self.expected_sha.len() == 40
+            && self
+                .expected_sha
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+pub(crate) fn validate_repository(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.len() > MAX_REPOSITORY_BYTES
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Signed `Op::JobBind` payload sent by a developer's configured job controller.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +102,10 @@ pub(crate) struct JobBindRequest {
     pub isolated: bool,
     #[serde(default)]
     pub allow_open_revision: bool,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub parent_pr: Option<ParentPrPin>,
 }
 
 fn default_isolated() -> bool {
@@ -84,6 +130,10 @@ struct StoredBinding {
     isolated: bool,
     #[serde(default)]
     allow_open_revision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_pr: Option<ParentPrPin>,
 }
 
 fn refused(code: &str, error: &str) -> Value {
@@ -224,6 +274,20 @@ async fn bind_inner(
     if request.channel_id.is_nil() {
         return Err(refused("job_bind_invalid", "channel_id must be non-nil"));
     }
+    if let Some(repo) = request.repository.as_deref() {
+        if validate_repository(repo).is_none() {
+            return Err(refused("job_bind_invalid", "invalid repository"));
+        }
+    }
+    if let Some(parent_pr) = &request.parent_pr {
+        if !request.isolated
+            || request.allow_open_revision
+            || request.repository.is_none()
+            || !parent_pr.is_valid()
+        {
+            return Err(refused("job_bind_invalid", "invalid parent_pr scope"));
+        }
+    }
     let grant = validate_grant(
         developer,
         controller,
@@ -261,14 +325,23 @@ async fn bind_inner(
                     && prev.claim == claim
                     && prev.isolated == request.isolated
                     && prev.allow_open_revision == request.allow_open_revision
+                    && prev.repository == request.repository
+                    && prev.parent_pr == request.parent_pr
                 {
-                    return Ok(json!({
+                    let mut reply = json!({
                         "ok": true,
                         "claim": prev.claim,
                         "expires_at": prev.expires_at,
                         "isolated": prev.isolated,
                         "allow_open_revision": prev.allow_open_revision,
-                    }));
+                    });
+                    if let Some(repo) = &prev.repository {
+                        reply["repository"] = json!(repo);
+                    }
+                    if let Some(parent_pr) = &prev.parent_pr {
+                        reply["parent_pr"] = json!(parent_pr);
+                    }
+                    return Ok(reply);
                 }
                 return Err(refused(
                     "job_binding_conflict",
@@ -296,6 +369,8 @@ async fn bind_inner(
         expires_at: grant.expires_at,
         isolated: request.isolated,
         allow_open_revision: request.allow_open_revision,
+        repository: request.repository.clone(),
+        parent_pr: request.parent_pr.clone(),
     };
     save_binding_secret(
         manager.client(),
@@ -306,13 +381,20 @@ async fn bind_inner(
     )
     .await?;
 
-    Ok(json!({
+    let mut reply = json!({
         "ok": true,
         "claim": claim,
         "expires_at": grant.expires_at,
         "isolated": request.isolated,
         "allow_open_revision": request.allow_open_revision,
-    }))
+    });
+    if let Some(repo) = &request.repository {
+        reply["repository"] = json!(repo);
+    }
+    if let Some(parent_pr) = &request.parent_pr {
+        reply["parent_pr"] = json!(parent_pr);
+    }
+    Ok(reply)
 }
 
 async fn save_binding_secret(
@@ -485,6 +567,30 @@ pub(crate) async fn apply(
     if stored.allow_open_revision {
         env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
     }
+    if let Some(repo) = stored.repository.as_deref() {
+        if validate_repository(repo).is_none() {
+            return Err(refused(
+                "job_bind_invalid",
+                "stored job binding repository is invalid",
+            ));
+        }
+        env.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), repo.to_owned());
+    }
+    if let Some(parent_pr) = &stored.parent_pr {
+        if !stored.isolated
+            || stored.allow_open_revision
+            || stored.repository.is_none()
+            || !parent_pr.is_valid()
+        {
+            return Err(refused(
+                "job_bind_invalid",
+                "stored job binding parent_pr is invalid",
+            ));
+        }
+        let parent_json = serde_json::to_string(parent_pr)
+            .map_err(|_| refused("job_bind_invalid", "could not serialize parent_pr"))?;
+        env.insert("BUZZ_JOB_EVENT_PARENT_PR".into(), parent_json);
+    }
 
     // Enable tool isolation and disable subagents per-launch so job observations
     // work uniformly across direct, Claude, Codex, and Gemini routed launches
@@ -632,6 +738,8 @@ mod tests {
             grant_tag: grant_tag.clone(),
             isolated: true,
             allow_open_revision: false,
+            repository: None,
+            parent_pr: None,
         };
         let claim = journal_pin(&test_dev, controller.public_key(), &bind_req_1, relay).unwrap();
 
@@ -1010,6 +1118,193 @@ mod tests {
                     .map(String::as_str),
                 Some("1")
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_pr_job_bind_validates_conflicts_and_propagates_draft_only() {
+        let mgr_keys = Keys::generate();
+        let owner = Keys::generate();
+        let controller = Keys::generate();
+        let agent = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0x77; 32]);
+        let relay = "wss://relay.example.invalid";
+        let now = Timestamp::now().as_secs();
+        let now_ts = Timestamp::from(now);
+        let expected_sha = "0123456789abcdef0123456789abcdef01234567";
+
+        let state = sandbox_fake::Shared::default();
+        let client = sandbox_fake::client(&state);
+        let cfg =
+            ManagerConfig::parse(&test_config(&owner, Some(&controller)).to_string()).unwrap();
+        let image = format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64));
+        let defaults: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "image": image,
+            "service_account": "agent-workspace",
+            "pod_options": {"active_deadline_seconds": 3600}
+        }))
+        .unwrap();
+        let manager = Manager::new(
+            mgr_keys.clone(),
+            cfg,
+            client.clone(),
+            crate::enroll::tests::offline(Default::default()),
+        )
+        .with_sandbox_defaults(defaults.clone());
+
+        let grant = ScopeGrant::sign(
+            &controller,
+            &agent.public_key(),
+            ("k", "7ef97d08-d2d5-4106-a84a-1441aa47e98a", "s", "1"),
+            &["ghost-kitchen"],
+            now + 1800,
+        )
+        .unwrap();
+        let scope = grant.ids_for("ghost-kitchen").unwrap();
+        let grant_tag = grant.to_tag().unwrap().to_vec();
+        let valid_payload = json!({
+            "agent": agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root.to_hex(),
+            "relay_url": relay,
+            "scope": scope,
+            "grant_tag": grant_tag,
+            "isolated": true,
+            "allow_open_revision": false,
+            "repository": "voltagecloud/ghost-kitchen",
+            "parent_pr": {
+                "number": 280,
+                "expected_sha": expected_sha
+            }
+        });
+
+        // Rejection paths: open revision, non-isolated, missing repo, bad number,
+        // uppercase SHA, or caller-supplied ref.
+        let mut open_rev = valid_payload.clone();
+        open_rev["allow_open_revision"] = json!(true);
+        let mut non_iso = valid_payload.clone();
+        non_iso["isolated"] = json!(false);
+        let mut no_repo = valid_payload.clone();
+        no_repo.as_object_mut().unwrap().remove("repository");
+        let mut bad_num = valid_payload.clone();
+        bad_num["parent_pr"]["number"] = json!(0);
+        let mut upper_sha = valid_payload.clone();
+        upper_sha["parent_pr"]["expected_sha"] = json!(expected_sha.to_uppercase());
+        let mut caller_ref = valid_payload.clone();
+        caller_ref["parent_pr"]["ref"] = json!("feat/untrusted");
+
+        for (idx, bad) in [open_rev, non_iso, no_repo, bad_num, upper_sha, caller_ref]
+            .into_iter()
+            .enumerate()
+        {
+            let ev = build_request(
+                &controller,
+                &mgr_keys.public_key(),
+                None,
+                &Envelope::new(Op::JobBind, format!("req-bad-{idx}"), bad),
+                now_ts,
+            )
+            .unwrap();
+            let reply = match manager.admit(&ev, now_ts) {
+                Admission::Done { response, .. } => response,
+                Admission::Start { job, .. } => job.work.run(&manager).await,
+                Admission::Ignore { .. } | Admission::Joined { .. } => {
+                    panic!("unexpected admission for case {idx}")
+                }
+            };
+            assert_eq!(
+                reply["ok"], false,
+                "expected refusal for case {idx}: {reply}"
+            );
+            assert_eq!(reply["code"], "job_bind_invalid");
+        }
+
+        // Valid bind succeeds and is idempotent.
+        for req_id in ["req-parent-1", "req-parent-2"] {
+            let ev = build_request(
+                &controller,
+                &mgr_keys.public_key(),
+                None,
+                &Envelope::new(Op::JobBind, req_id, valid_payload.clone()),
+                now_ts,
+            )
+            .unwrap();
+            let Admission::Start { job, .. } = manager.admit(&ev, now_ts) else {
+                panic!("expected admit");
+            };
+            let reply = job.work.run(&manager).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(
+                reply["parent_pr"],
+                json!({"number": 280, "expected_sha": expected_sha})
+            );
+        }
+
+        // Conflicting parent_pr on the same thread returns job_binding_conflict.
+        let mut conflict = valid_payload.clone();
+        conflict["parent_pr"]["number"] = json!(281);
+        let ev_conflict = build_request(
+            &controller,
+            &mgr_keys.public_key(),
+            None,
+            &Envelope::new(Op::JobBind, "req-parent-conflict", conflict),
+            now_ts,
+        )
+        .unwrap();
+        let Admission::Start { job, .. } = manager.admit(&ev_conflict, now_ts) else {
+            panic!("expected admit");
+        };
+        let conflict_reply = job.work.run(&manager).await;
+        assert_eq!(conflict_reply["code"], "job_binding_conflict");
+
+        // Applying the stored binding injects repository + parent_pr and never allow_open_revision.
+        let developer = Developer {
+            id: "dev".into(),
+            owner: owner.public_key(),
+            namespace: "agent-ns-dev".into(),
+            profile_secret_arn: "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf".into(),
+            region: "us-west-2".into(),
+            deny_only: None,
+            job_controller: Some(controller.public_key()),
+        };
+        let deploy_req: Request = serde_json::from_value(json!({
+            "op": "deploy",
+            "agent": {
+                "relay_url": relay,
+                "private_key_nsec": agent.secret_key().to_bech32().unwrap(),
+                "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap(),
+                "launch": { "owner_pubkey": owner.public_key().to_hex(), "env": {} }
+            },
+            "provider_config": {
+                "sandbox": {
+                    "channel_id": channel_id.to_string(),
+                    "thread_root": thread_root.to_hex()
+                }
+            }
+        }))
+        .unwrap();
+        let mut target = Target::Managed {
+            client: client.clone(),
+            namespace: "agent-ns-dev".into(),
+            agent: agent.public_key(),
+            owner: owner.public_key(),
+            defaults,
+            env: BTreeMap::from([("BUZZ_DEVELOPER_ID".into(), "dev".into())]),
+            gate: None,
+        };
+        apply(&developer, &deploy_req, &mut target).await.unwrap();
+        if let Target::Managed { env, .. } = target {
+            assert_eq!(
+                env.get("BUZZ_JOB_EVENT_REPOSITORY").map(String::as_str),
+                Some("voltagecloud/ghost-kitchen")
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(env.get("BUZZ_JOB_EVENT_PARENT_PR").unwrap())
+                    .unwrap(),
+                json!({"number": 280, "expected_sha": expected_sha})
+            );
+            assert!(!env.contains_key("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION"));
         }
     }
 }
