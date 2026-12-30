@@ -573,9 +573,18 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
         settings['revision'] = json.loads(events['BUZZ_JOB_EVENT_REVISION'])
     if profile['github'].get('tokens'):
         settings['tokens'] = profile['github']['tokens']
+    # Scoped owner-authorized workflow drafts require trusted controller and
+    # Sandbox manager scope verification that is not yet wired. Fail closed so
+    # live workflow publication stays disabled until that integration lands.
+    require(target.get('workflow_draft') is None
+            and 'BUZZ_JOB_EVENT_WORKFLOW_DRAFT' not in events,
+            'Workflow draft publication is disabled pending trusted controller scope integration')
     # Only launch settings can add pre-signing restrictions, never a tools request.
     if 'ORDER_UP_PUBLISH_POLICY' in os.environ:
-        settings['publish_policy'] = json.loads(os.environ['ORDER_UP_PUBLISH_POLICY'])
+        publish_policy = json.loads(os.environ['ORDER_UP_PUBLISH_POLICY'])
+        require(isinstance(publish_policy, dict) and 'workflow_draft' not in publish_policy,
+                'Invalid publish policy')
+        settings['publish_policy'] = publish_policy
     # Read-only sources come only from the root-owned operator policy. Absent means denied.
     if target.get('sources') is not None:
         settings['sources'] = target['sources']
