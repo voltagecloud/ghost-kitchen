@@ -922,10 +922,14 @@ are enabled. Ordinary jobs without `parent_pr` are unaffected.
 - **Provider launch and isolated Git enforcement (`profile.py`, `job-git.py`):**
   - `profile.py` fails closed when `BUZZ_JOB_EVENT_PARENT_PR` is present unless
     the project entry in root-owned `job-repositories.json` explicitly sets
-    `"allow_parent_pr": true` and `BUZZ_JOB_EVENT_REPOSITORY` matches the
-    enrolled `repository`. Worker environment variables (e.g.
-    `ORDER_UP_PARENT_PR`) and `ORDER_UP_PUBLISH_POLICY.parent_pr` are ignored
-    or refused; there is no silent fallback to the default branch.
+    `"allow_parent_pr": true`, `BUZZ_JOB_EVENT_REPOSITORY` matches the enrolled
+    `repository`, and a valid controller-supplied `ORDER_UP_PUBLISH_POLICY`
+    (trusted default `base` OID and nonempty validated `protected_paths`) is
+    present. `job-git.py` enforces the same `publish_policy` requirement in
+    `Forge.__init__` before initializing any Git state. Worker environment
+    variables (e.g. `ORDER_UP_PARENT_PR`), tool request overrides, and
+    `ORDER_UP_PUBLISH_POLICY.parent_pr` are ignored or refused; there is no
+    fallback, invented policy, or silent default-branch fallback.
   - `job-git.py` resolves the parent branch live from GitHub, requiring an
     open, unmerged, same-repository nonfork PR whose `base.ref` equals the
     enrolled default (`self.base`), whose `head.sha` equals `expected_sha`, and

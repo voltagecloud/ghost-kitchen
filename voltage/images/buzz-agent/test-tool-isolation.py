@@ -291,6 +291,7 @@ class ToolIsolation(unittest.TestCase):
                       BUZZ_JOB_EVENT_REPOSITORY='org/project')
         parent_pin = dict(number=101, expected_sha=sha)
         parent_events = dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps(parent_pin))
+        valid_policy = dict(base='a' * 40, protected_paths=['AGENTS.md', 'scripts/'])
         record = dict(developer='fixture', git={}, github={'token': 'fixture-value'}, models={'other': 'private'})
         policy = Path(self.dir.name) / 'parent-pr-pin.json'
         base_project = dict(repository='org/project', base='main')
@@ -299,15 +300,18 @@ class ToolIsolation(unittest.TestCase):
         with patch.object(profile.os.path, 'ismount', return_value=True), \
                 patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock',
                                         'ORDER_UP_PARENT_PR': json.dumps(parent_pin)}):
-            # Untrusted worker env vars cannot enable parent_pr on ordinary jobs.
+            # Untrusted worker env vars cannot enable parent_pr on ordinary jobs,
+            # and ordinary jobs still work without ORDER_UP_PUBLISH_POLICY.
             with patch.object(profile.subprocess, 'Popen') as spawn:
                 spawn.return_value.stdout.readline.return_value = b'ready\n'
                 profile.start_job_git(record, events, policy)
                 launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
                 self.assertNotIn('parent_pr', launch)
+                self.assertNotIn('publish_policy', launch)
 
             # Disabled by default: fails closed with no silent fallback to default.
-            with patch.object(profile.subprocess, 'Popen') as spawn:
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps(valid_policy)}), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
                 with self.assertRaisesRegex(profile.Refused, 'disabled for this project'):
                     profile.start_job_git(record, parent_events, policy)
                 spawn.assert_not_called()
@@ -320,15 +324,72 @@ class ToolIsolation(unittest.TestCase):
                     profile.start_job_git(record, events, policy)
                 spawn.assert_not_called()
 
-            # Enabled opt-in: launches with parent_pr and forces allow_open_revision=False.
+            # Enabled opt-in still fails closed when ORDER_UP_PUBLISH_POLICY is missing, null, empty, or malformed.
             policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={
                 'p': dict(base_project, allow_parent_pr=True, allow_open_revision=True)})}))
             with patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(profile.Refused, 'requires a valid publish policy'):
+                    profile.start_job_git(record, parent_events, policy)
+                spawn.assert_not_called()
+
+            child_branch = f'order-up/pa-{run[:8]}-{run[:8]}'
+            for bad_raw in (
+                '',
+                'null',
+                '{}',
+                '{not-json',
+                '[]',
+                json.dumps({'protected_paths': ['AGENTS.md']}),
+                json.dumps({'base': None, 'protected_paths': ['AGENTS.md']}),
+                json.dumps({'base': 'main', 'protected_paths': ['AGENTS.md']}),
+                json.dumps({'base': 'A' * 40, 'protected_paths': ['AGENTS.md']}),
+                json.dumps({'base': 'a' * 39, 'protected_paths': ['AGENTS.md']}),
+                json.dumps({'base': 'a' * 40}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': None}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': []}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': ['']}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': ['///']}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': ['/scripts']}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': ['a\0b']}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': ['AGENTS.md'],
+                            'repair': {'number': 101, 'branch': child_branch, 'head': sha}}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': ['AGENTS.md'],
+                            'repair': {'number': 502, 'branch': 'order-up/pa-other-other', 'head': sha}}),
+                json.dumps({'base': 'a' * 40, 'protected_paths': ['AGENTS.md'],
+                            'repair': {'number': 0, 'branch': child_branch, 'head': sha}}),
+            ):
+                with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': bad_raw}), \
+                        patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, parent_events, policy)
+                    spawn.assert_not_called()
+
+            # Malformed ORDER_UP_PUBLISH_POLICY also fails closed on ordinary jobs before spawning.
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps({'base': 'a' * 40, 'protected_paths': []})}), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, events, policy)
+                spawn.assert_not_called()
+
+            # Enabled opt-in with valid publish_policy: launches with parent_pr, publish_policy,
+            # and forces allow_open_revision=False.
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps(valid_policy)}), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
                 spawn.return_value.stdout.readline.return_value = b'ready\n'
                 profile.start_job_git(record, parent_events, policy)
                 launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
                 self.assertEqual(launch['parent_pr'], parent_pin)
+                self.assertEqual(launch['publish_policy'], valid_policy)
                 self.assertIs(launch['allow_open_revision'], False)
+
+            # Enabled opt-in with valid stacked draft repair policy launches cleanly.
+            repair_policy = dict(valid_policy, repair=dict(number=502, branch=child_branch, head='c' * 40))
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps(repair_policy)}), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, parent_events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertEqual(launch['publish_policy'], repair_policy)
 
             # Smuggling parent_pr via ORDER_UP_PUBLISH_POLICY fails closed.
             smuggled = dict(base='a' * 40, protected_paths=['AGENTS.md'], parent_pr=parent_pin)
@@ -339,20 +400,22 @@ class ToolIsolation(unittest.TestCase):
                 spawn.assert_not_called()
 
             # Mismatched repo, open revision, revision pin, or malformed parent_pr fail closed.
-            for invalid in (
-                dict(parent_events, BUZZ_JOB_EVENT_REPOSITORY='org/other'),
-                {k: v for k, v in parent_events.items() if k != 'BUZZ_JOB_EVENT_REPOSITORY'},
-                dict(parent_events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'),
-                dict(parent_events, BUZZ_JOB_EVENT_REVISION=json.dumps({'number': 1, 'branch': 'order-up/x', 'head': sha})),
-                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 101, 'expected_sha': sha, 'ref': 'feat/x'})),
-                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 101, 'expected_sha': sha.upper()})),
-                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 0, 'expected_sha': sha})),
-                dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': True, 'expected_sha': sha})),
-            ):
-                with patch.object(profile.subprocess, 'Popen') as spawn:
-                    with self.assertRaises(profile.Refused):
-                        profile.start_job_git(record, invalid, policy)
-                    spawn.assert_not_called()
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps(valid_policy)}):
+                for invalid in (
+                    dict(parent_events, BUZZ_JOB_EVENT_REPOSITORY='org/other'),
+                    {k: v for k, v in parent_events.items() if k != 'BUZZ_JOB_EVENT_REPOSITORY'},
+                    dict(parent_events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'),
+                    dict(parent_events, BUZZ_JOB_EVENT_REVISION=json.dumps({'number': 1, 'branch': 'order-up/x', 'head': sha})),
+                    dict(events, BUZZ_JOB_EVENT_PARENT_PR='{not-json'),
+                    dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 101, 'expected_sha': sha, 'ref': 'feat/x'})),
+                    dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 101, 'expected_sha': sha.upper()})),
+                    dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 0, 'expected_sha': sha})),
+                    dict(events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': True, 'expected_sha': sha})),
+                ):
+                    with patch.object(profile.subprocess, 'Popen') as spawn:
+                        with self.assertRaises(profile.Refused):
+                            profile.start_job_git(record, invalid, policy)
+                        spawn.assert_not_called()
 
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())

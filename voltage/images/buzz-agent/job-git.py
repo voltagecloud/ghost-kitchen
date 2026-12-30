@@ -163,6 +163,7 @@ class Forge:
         self.default_token = settings['token']
         self.tokens = settings.get('tokens', {})
         self.policy_base = None
+        self.protected = set()
         self.repair = None
         if 'publish_policy' in settings:
             policy = settings['publish_policy']
@@ -172,11 +173,13 @@ class Forge:
                   and re.fullmatch(OID, policy['base']), 'invalid publish base')
             rules = policy.get('protected_paths')
             check(isinstance(rules, list) and 0 < len(rules) <= 128
-                  and all(isinstance(rule, str) and 0 < len(rule) <= 256 and rule.strip('/')
+                  and all(isinstance(rule, str) and 0 < len(rule) <= 256
+                          and not rule.startswith('/') and '\0' not in rule and rule.strip('/')
                           for rule in rules), 'invalid protected path list')
             self.repair = policy.get('repair')
             if self.repair is not None:
-                check(isinstance(self.repair, dict) and type(self.repair.get('number')) is int
+                check(isinstance(self.repair, dict)
+                      and type(self.repair.get('number')) is int and 0 < self.repair['number'] < 10**10
                       and isinstance(self.repair.get('branch'), str) and re.fullmatch(BRANCH, self.repair['branch'])
                       and isinstance(self.repair.get('head'), str) and re.fullmatch(OID, self.repair['head']),
                       'invalid draft repair settings')
@@ -216,6 +219,8 @@ class Forge:
         self.parent_pr = parse_parent_pr(settings.get('parent_pr'))
         self._resolved_parent = None
         if self.parent_pr is not None:
+            check(self.policy_base is not None and bool(self.protected),
+                  'stacked parent PR requires a valid publish policy')
             check(not self.allow_open_revision, 'stacked parent PR is draft-only')
             check(self.revision is None, 'stacked parent PR cannot combine with PR revision')
             check(self.workflow_draft is None, 'stacked parent PR cannot combine with workflow draft')
@@ -906,6 +911,7 @@ class Forge:
                 )
                 check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed')
             self.git('pack-objects', '--stdout', '--revs', data=(head + '\n').encode(), output=pack)
+            self.live()
             check(0 < pack.tell() <= MAX_PACK, 'checkout too large')
             return dict(info, head=head, source=source, size=pack.tell())
         check(req['parent'] == head, 'source moved, check out again and reapply changes')
@@ -920,11 +926,12 @@ class Forge:
         # Re-check eligibility after preparing the commit. Never rewrite history, even on retries.
         if parent_info is not None:
             check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed')
-            self._verify_parent_ancestry(
+            reverified_default = self._verify_parent_ancestry(
                 parent_info,
                 child_branch=branch if number is not None else None,
                 child_head=parent,
             )
+            check(reverified_default == default_tip, 'default branch moved during publish')
             check(branch == self.branch and branch != target_base and branch != self.base,
                   'refusing to push to parent or default branch')
         if number is not None:

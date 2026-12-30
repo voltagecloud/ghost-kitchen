@@ -19,8 +19,8 @@ Forge, Refused = lib['Forge'], lib['Refused']
 def refused(fn, *args, **kwargs):
     try:
         fn(*args, **kwargs)
-    except Refused:
-        return
+    except Refused as err:
+        return err
     raise AssertionError('unsafe stacked parent PR operation accepted')
 
 
@@ -227,6 +227,52 @@ with tempfile.TemporaryDirectory() as tmp:
             'repair': {'number': 101, 'branch': 'order-up/pa-7ef97d08-7ef97d08', 'head': parent_sha},
         },
     })
+    refused(make_forge, 'repair-wrong-branch', good_pin, extra={
+        'publish_policy': {
+            'base': main_tip,
+            'protected_paths': ['AGENTS.md'],
+            'repair': {'number': 502, 'branch': 'order-up/pa-other-other', 'head': parent_sha},
+        },
+    })
+
+    # 1b. Missing, null, empty, or malformed publish_policy fails closed before side effects.
+    def assert_init_refused_no_side_effects(label, *, policy_base=main_tip, extra=None):
+        priv = root / f'priv-{label}'
+        priv.mkdir()
+        refused(make_forge, label, good_pin, policy_base=policy_base, extra=extra)
+        assert list(priv.iterdir()) == [], f'unexpected side effects in {priv}: {list(priv.iterdir())}'
+
+    assert_init_refused_no_side_effects('missing-policy', policy_base=None)
+    for idx, bad_policy in enumerate((
+        None,
+        {},
+        [],
+        'invalid',
+        123,
+        {'protected_paths': ['AGENTS.md']},
+        {'base': None, 'protected_paths': ['AGENTS.md']},
+        {'base': '', 'protected_paths': ['AGENTS.md']},
+        {'base': 'main', 'protected_paths': ['AGENTS.md']},
+        {'base': main_tip.upper(), 'protected_paths': ['AGENTS.md']},
+        {'base': 'a' * 39, 'protected_paths': ['AGENTS.md']},
+        {'base': 'g' * 40, 'protected_paths': ['AGENTS.md']},
+        {'base': main_tip},
+        {'base': main_tip, 'protected_paths': None},
+        {'base': main_tip, 'protected_paths': []},
+        {'base': main_tip, 'protected_paths': 'AGENTS.md'},
+        {'base': main_tip, 'protected_paths': ['']},
+        {'base': main_tip, 'protected_paths': ['///']},
+        {'base': main_tip, 'protected_paths': ['/scripts']},
+        {'base': main_tip, 'protected_paths': ['a\0b']},
+        {'base': main_tip, 'protected_paths': [123]},
+        {'base': main_tip, 'protected_paths': ['a' * 257]},
+        {'base': main_tip, 'protected_paths': ['p'] * 129},
+        {'base': main_tip, 'protected_paths': ['AGENTS.md'],
+         'repair': {'number': 0, 'branch': 'order-up/pa-7ef97d08-7ef97d08', 'head': parent_sha}},
+        {'base': main_tip, 'protected_paths': ['AGENTS.md'],
+         'repair': {'number': True, 'branch': 'order-up/pa-7ef97d08-7ef97d08', 'head': parent_sha}},
+    )):
+        assert_init_refused_no_side_effects(f'bad-policy-{idx}', extra={'publish_policy': bad_policy})
 
     # 2. Positive flow: status -> checkout -> publish new draft child -> revise draft child.
     forge = make_forge('happy', good_pin)
@@ -252,9 +298,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert git(work, 'symbolic-ref', '--short', 'HEAD').decode().strip() == 'order-up/pa-7ef97d08-7ef97d08'
     assert (work / 'parent.txt').read_text() == 'parent change\n'
 
-    # Protected paths are enforced against trusted default policy_base before commit-tree/push.
-    for protected_file in ('AGENTS.md', 'nested/AGENTS.md', 'scripts/check', '.github/workflows/ci.yml', '.gitmodules'):
-        bad_req, bad_data, _ = stage_publish(work, protected_file, 'blocked\n', parent_sha)
+    # Protected paths are enforced against trusted default policy_base before commit-tree/push,
+    # and tool-side publish_policy fields cannot override or bypass enforcement.
+    for protected_file, override in (
+        ('AGENTS.md', None),
+        ('nested/AGENTS.md', {'publish_policy': {}}),
+        ('scripts/check', {'publish_policy': None}),
+        ('Makefile', {'publish_policy': {'base': parent_sha, 'protected_paths': ['other']}}),
+        ('.github/workflows/ci.yml', None),
+        ('.gitmodules', None),
+    ):
+        bad_req, bad_data, _ = stage_publish(work, protected_file, 'blocked\n', parent_sha, extra=override)
         with patch.object(forge, 'git', wraps=forge.git) as calls:
             refused(dispatch, forge, bad_req, bad_data)
             assert not any(c.args[0] in ('commit-tree', 'push') for c in calls.call_args_list)
@@ -350,6 +404,28 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not any(c.args[0] == 'push' for c in git_calls.call_args_list)
     assert not git(remote, 'branch', '--list', 'order-up/pa-11111111-11111111')
 
+    # 5b. Mid-flight drift: default branch advances between pre-commit and post-commit -> refused, zero push!
+    f_drift = make_forge('default-drift', good_pin, extra={'branch': 'order-up/pa-12121212-12121212'})
+    work_drift = root / 'work-drift'
+    checkout(f_drift, work_drift)
+    drift_req, drift_data, _ = stage_publish(work_drift, 'drift.txt', 'drift\n', parent_sha)
+    orig_commit = f_drift.commit
+    git(repo, 'checkout', 'main')
+    moved_main_tip = commit_file(repo, 'main-drift.txt', 'moved\n', 'advance main again')
+
+    def commit_then_advance_main(*args, **kwargs):
+        res = orig_commit(*args, **kwargs)
+        git(remote, 'fetch', '--quiet', str(repo), 'refs/heads/main:refs/heads/main')
+        return res
+
+    with patch.object(f_drift, 'commit', side_effect=commit_then_advance_main), \
+            patch.object(f_drift, 'git', wraps=f_drift.git) as drift_git_calls:
+        err = refused(dispatch, f_drift, drift_req, drift_data)
+        assert 'default branch moved' in str(err)
+        assert not any(c.args[0] == 'push' for c in drift_git_calls.call_args_list)
+    assert not git(remote, 'branch', '--list', 'order-up/pa-12121212-12121212')
+    git(remote, 'update-ref', 'refs/heads/main', main_tip, moved_main_tip)
+
     # 6. Orphan parent branch (no common ancestor with trusted default) fails ancestry check.
     f_orphan = make_forge('orphan', {'number': 102, 'expected_sha': orphan_sha}, pulls={
         102: {
@@ -380,10 +456,16 @@ with tempfile.TemporaryDirectory() as tmp:
     work_prot = root / 'work-prot'
     checkout(f_prot, work_prot)
     prot_req, prot_data, _ = stage_publish(work_prot, 'clean.txt', 'ok\n', parent_prot_sha)
-    refused(dispatch, f_prot, prot_req, prot_data)
+    with patch.object(f_prot, 'git', wraps=f_prot.git) as prot_git_calls:
+        err = refused(dispatch, f_prot, prot_req, prot_data)
+        assert 'protected policy change' in str(err)
+        assert not any(c.args[0] in ('commit-tree', 'push') for c in prot_git_calls.call_args_list)
+    assert not git(remote, 'branch', '--list', 'order-up/pa-22222222-22222222')
 
+    # Parent workflow edit is independently blocked by workflow protection even when
+    # publish_policy is valid and does not list .github/ in protected_paths.
     f_wf = make_forge('parent-wf', {'number': 104, 'expected_sha': parent_wf_sha},
-                      policy_base=None,
+                      policy_base=main_tip,
                       extra={'branch': 'order-up/pa-33333333-33333333'},
                       pulls={
                           104: {
@@ -394,10 +476,15 @@ with tempfile.TemporaryDirectory() as tmp:
                                        'repo': {'id': 1, 'full_name': 'org/project', 'fork': False}},
                           },
                       })
+    assert b'.github' not in f_wf.protected
     work_wf = root / 'work-wf'
     checkout(f_wf, work_wf)
     wf_req, wf_data, _ = stage_publish(work_wf, 'clean.txt', 'ok\n', parent_wf_sha)
-    refused(dispatch, f_wf, wf_req, wf_data)
+    with patch.object(f_wf, 'git', wraps=f_wf.git) as wf_git_calls:
+        err = refused(dispatch, f_wf, wf_req, wf_data)
+        assert 'empty or restricted changes' in str(err)
+        assert not any(c.args[0] in ('commit-tree', 'push') for c in wf_git_calls.call_args_list)
+    assert not git(remote, 'branch', '--list', 'order-up/pa-33333333-33333333')
 
     # 8. Child draft branch that does not descend from pinned parent fails ancestry check.
     git(remote, 'branch', 'order-up/pa-44444444-44444444', main_tip)
@@ -414,6 +501,58 @@ with tempfile.TemporaryDirectory() as tmp:
                            },
                        })
     refused(dispatch, f_div, {'action': 'checkout', 'pr': 501})
+
+    # 8b. Stacked draft repair: restoring a protected path on an existing stacked child draft succeeds.
+    git(repo, 'checkout', '-b', 'order-up/pa-55555555-55555555', parent_sha)
+    bad_child_sha = commit_file(repo, 'scripts/check', 'unwanted child edit\n', 'bad child commit')
+    git(remote, 'fetch', '--quiet', str(repo),
+        'refs/heads/order-up/pa-55555555-55555555:refs/heads/order-up/pa-55555555-55555555')
+    f_repair = make_forge('stacked-repair', good_pin,
+                          extra={
+                              'branch': 'order-up/pa-55555555-55555555',
+                              'publish_policy': {
+                                  'base': main_tip,
+                                  'protected_paths': ['AGENTS.md', 'scripts/', 'Makefile'],
+                                  'repair': {
+                                      'number': 502,
+                                      'branch': 'order-up/pa-55555555-55555555',
+                                      'head': bad_child_sha,
+                                  },
+                              },
+                          },
+                          pulls={
+                              101: base_parent,
+                              502: {
+                                  'number': 502, 'state': 'open', 'draft': True, 'merged': False,
+                                  'user': {'id': 23}, '_live_head': True,
+                                  'base': {'ref': 'feat/parent-stack',
+                                           'repo': {'id': 1, 'full_name': 'org/project', 'fork': False}},
+                                  'head': {'ref': 'order-up/pa-55555555-55555555', 'sha': bad_child_sha,
+                                           'repo': {'id': 1, 'full_name': 'org/project', 'fork': False}},
+                              },
+                          })
+    work_repair = root / 'work-repair'
+    co_repair = checkout(f_repair, work_repair, number=502)
+    assert co_repair['head'] == bad_child_sha
+    # Must target the exact repair draft number (not a new PR).
+    refused(dispatch, f_repair, {'action': 'publish', 'pr': None})
+    # Staging an unrelated file without restoring scripts/check is still refused before commit-tree/push.
+    still_bad_req, still_bad_data, _ = stage_publish(work_repair, 'keep.txt', 'keep\n', bad_child_sha, pr=502)
+    with patch.object(f_repair, 'git', wraps=f_repair.git) as repair_git_calls:
+        refused(dispatch, f_repair, still_bad_req, still_bad_data)
+        assert not any(c.args[0] in ('commit-tree', 'push') for c in repair_git_calls.call_args_list)
+    # Restoring scripts/check to match trusted default allows the repair publish.
+    git(work_repair, 'rm', 'scripts/check')
+    repair_data = git(work_repair, 'diff', '--cached', '--binary', 'HEAD')
+    repair_tree = git(work_repair, 'write-tree').decode().strip()
+    repair_req = dict(action='publish', pr=502, parent=bad_child_sha,
+                      message='fix: restore protected path', tree=repair_tree, body='repair')
+    pub_repair, _ = dispatch(f_repair, repair_req, repair_data)
+    assert pub_repair['status'] == 'done'
+    assert pub_repair['head'] != bad_child_sha
+    assert not git(remote, 'diff', '--name-only', main_tip, pub_repair['head'], '--', 'scripts/check')
+    assert git(remote, 'rev-parse', 'refs/heads/feat/parent-stack').decode().strip() == parent_sha
+    assert git(remote, 'rev-parse', 'refs/heads/main').decode().strip() == main_tip
 
     # 9. Expired grant fails closed.
     forge.expires = 1
