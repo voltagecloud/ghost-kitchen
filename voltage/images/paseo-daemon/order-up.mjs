@@ -1,5 +1,51 @@
 import { accessSync, constants, readFileSync } from "node:fs";
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
+
+export function parseConversationOrigin(context, proof) {
+  if (typeof proof === "string" && /^[0-9a-f]{64}$/.test(proof) && typeof context === "string" && context) {
+    try {
+      const origin = JSON.parse(Buffer.from(context, "base64url").toString("utf8"));
+      if (origin?.v === 1 && [origin.owner, origin.server_id, origin.agent_id].every(
+        value => typeof value === "string" && value.trim(),
+      )) return origin;
+    } catch {}
+  }
+  throw new Error("Order Up conversation binding unavailable. Reopen the original conversation.");
+}
+
+export function updateBranchRequest(args, text, uuidPattern = UUID_PATTERN) {
+  if (!Array.isArray(args) || args.length !== 2 || text !== undefined ||
+      typeof args[0] !== "string" || !uuidPattern.test(args[0]) ||
+      typeof args[1] !== "string" || !SHA_PATTERN.test(args[1])) {
+    throw new Error("update_branch requires [original run UUID, full lowercase commit SHA] without text");
+  }
+  return { action: "update_branch", run_id: args[0], head: args[1] };
+}
+
+export function updateBranchResponse(raw, status = 200) {
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
+  }
+  if (parsed.ok === false || (typeof parsed.error === "string" && parsed.error.trim())) {
+    const detail = typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : "request rejected";
+    throw new Error(`Order Up update_branch refused: ${detail}`);
+  }
+  if (parsed.head !== undefined && parsed.head !== null &&
+      (typeof parsed.head !== "string" || !SHA_PATTERN.test(parsed.head))) {
+    throw new Error("Invalid update_branch response. Recheck run_pr before retrying.");
+  }
+  if (status === 202 && parsed.status === undefined && parsed.state === undefined) {
+    return JSON.stringify({ ...parsed, status: "pending" });
+  }
+  return JSON.stringify(parsed);
+}
+
 export function orderUpPlugins(enabled, path = "/opt/paseo-buzz/order-up", binary = "/usr/local/bin/order-up-server") {
   if (!enabled) return {};
   accessSync(binary, constants.X_OK);

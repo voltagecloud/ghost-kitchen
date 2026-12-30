@@ -28,6 +28,7 @@ let runs = [waiting(runId)];
 let detailStatus = 200;
 let replyStatus = 200;
 let snapshotStatus = 200;
+let updateBranchReply = null;
 const pendingRelease = { run: runId, approver: "tee8z", publication: "pending", deployment: "pending",
   verification: "pending", step: "workflow guard", recovery: "Require reviewed expected_sha gate",
   workflows: [], prs: [], private_log: "must not pass through" };
@@ -165,6 +166,12 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/rpc") {
+      if (body?.action === "update_branch" && updateBranchReply) {
+        const reply = updateBranchReply(body);
+        res.writeHead(reply.status, { "Content-Type": reply.contentType ?? "application/json" });
+        res.end(reply.raw ?? JSON.stringify(reply.body));
+        return;
+      }
       if (body?.head === "d".repeat(40)) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Unknown inbox action: " + body.action, token: apiToken }));
@@ -224,6 +231,19 @@ try {
       operation: "reply_question", arguments: [runId], text: JSON.stringify({ question_id: "q-1", attempt: 1, answer: "yes" }),
     } });
     assert.equal(unbound.isError, true);
+    const unboundUpdate = await client.callTool({ name: "order_up_write", arguments: {
+      operation: "update_branch", arguments: [runId, "b".repeat(40)],
+    } });
+    assert.equal(unboundUpdate.isError, true);
+    assert.match(unboundUpdate.content[0].text, /conversation binding unavailable/i);
+    assert.equal(requests.length, 0);
+  });
+  await withClient({ ORDER_UP_SERVER_API: baseUrl, ORDER_UP_ORIGIN_CONTEXT: originContext, ORDER_UP_ORIGIN_PROOF: "not-a-hex-proof" }, async client => {
+    const badProof = await client.callTool({ name: "order_up_write", arguments: {
+      operation: "update_branch", arguments: [runId, "b".repeat(40)],
+    } });
+    assert.equal(badProof.isError, true);
+    assert.match(badProof.content[0].text, /conversation binding unavailable/i);
     assert.equal(requests.length, 0);
   });
   // Non-loopback or credentialed URLs must silently keep order_up tools disabled.
@@ -445,6 +465,76 @@ try {
       assert.ok((await call("order_up_write", action, [runId, head], '{"owner":"someone"}')).isError);
       assert.equal(requests.length, count);
     }
+
+    // update_branch: signed origin required, strict [run_id, 40-hex head], no text, fail closed.
+    const updatedHead = "e".repeat(40);
+    updateBranchReply = () => ({ status: 200, body: { ok: true, action: "update_branch", status: "updated", head: updatedHead, token: apiToken } });
+    const updated = await call("order_up_write", "update_branch", [runId, head]);
+    assert.ok(!updated.isError);
+    assert.ok(!updated.content[0].text.includes(apiToken));
+    assert.equal(JSON.parse(updated.content[0].text).head, updatedHead);
+    assert.equal(requests.at(-1).url, "/api/v1/rpc");
+    assert.equal(requests.at(-1).method, "POST");
+    assert.equal(requests.at(-1).tokenHeader, apiToken);
+    assert.equal(requests.at(-1).originContextHeader, originContext);
+    assert.equal(requests.at(-1).originProofHeader, originProof);
+    assert.deepEqual(requests.at(-1).body, { action: "update_branch", run_id: runId, head });
+
+    // Accepted for processing (HTTP 202) stays pending until confirmed with a fresh head.
+    updateBranchReply = () => ({ status: 202, body: { ok: true, action: "update_branch" } });
+    const accepted = await call("order_up_write", "update_branch", [runId, head]);
+    assert.ok(!accepted.isError);
+    assert.equal(JSON.parse(accepted.content[0].text).status, "pending");
+
+    // No-op (already up to date).
+    updateBranchReply = () => ({ status: 200, body: { ok: true, action: "update_branch", status: "up_to_date", head } });
+    const noop = await call("order_up_write", "update_branch", [runId, head]);
+    assert.ok(!noop.isError);
+    assert.equal(JSON.parse(noop.content[0].text).status, "up_to_date");
+
+    // Denied (unsupported controller, policy/hold/fork/pinned-parent/queued/release, conflict), stale, and ambiguous.
+    for (const reply of [
+      { status: 400, body: { error: "Unknown inbox action: update_branch", token: apiToken } },
+      { status: 403, body: { error: "Refused: fork PR or hold active", token: apiToken } },
+      { status: 409, body: { error: "Stale head: PR ref changed", current_head: updatedHead } },
+      { status: 422, body: { error: "Merge conflict with default base" } },
+      { status: 503, body: { error: "Ambiguous upstream state" } },
+      { status: 200, body: { ok: false, error: "Pinned parent PR cannot be updated" } },
+      { status: 200, raw: "", contentType: "text/plain" },
+      { status: 200, raw: "<html>error</html>", contentType: "text/html" },
+      { status: 200, body: { ok: true, action: "update_branch", head: "not-a-sha" } },
+    ]) {
+      const beforeErr = requests.length;
+      updateBranchReply = () => reply;
+      const errRes = await call("order_up_write", "update_branch", [runId, head]);
+      assert.equal(errRes.isError, true);
+      assert.ok(!errRes.content[0].text.includes(apiToken));
+      assert.equal(requests.length, beforeErr + 1, "update_branch must not auto-retry or dispatch fallback");
+    }
+    updateBranchReply = null;
+
+    const updateRejectedBefore = requests.length;
+    assert.equal((await call("order_up_read", "update_branch", [runId, head])).isError, true);
+    for (const badArgs of [
+      [],
+      [runId],
+      ["124", head],
+      ["not-a-uuid", head],
+      [runId, "abcd"],
+      [runId, "B".repeat(40)],
+      [runId, "main"],
+      [runId, "refs/heads/main"],
+      [runId, "https://github.com/org/demo/pull/7"],
+      [runId, head, "org/demo"],
+      [runId, head, "main"],
+      [runId, head, "force"],
+    ]) {
+      assert.equal((await call("order_up_write", "update_branch", badArgs)).isError, true);
+    }
+    for (const badText of ["", "{}", '{"branch":"main"}', '{"owner":"someone"}']) {
+      assert.equal((await call("order_up_write", "update_branch", [runId, head], badText)).isError, true);
+    }
+    assert.equal(requests.length, updateRejectedBefore);
 
     const edit = { body_sha256: "e".repeat(64), old_text: "Wait for #5", new_text: "Merged in #6" };
     for (const [tool, operation, args, text, expected] of [

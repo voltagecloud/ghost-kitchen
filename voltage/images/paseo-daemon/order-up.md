@@ -22,11 +22,30 @@ Pass the original run UUID and full SHA as the two positional arguments to
 | `resume_pr` | Repeats verification and independent review once on a retained draft after a malformed review response. Keeps the same coding attempt. |
 | `publish_pr` | Queues publication for a verified run or promotes a reviewed draft. The target's review comment policy still applies. |
 | `merge_pr` | Submits the reviewed commit to the Land Queue. Report the result after checking the queue and PR. |
+| `update_branch` | Explicitly updates an out-of-date same-repo PR branch from its enrolled default base (`main`/`master`). Requires signed origin headers from the original conversation and never auto-runs. |
 
-All three actions require a forge target in review mode. Hosted controllers
+All four actions require a forge target in review mode. Hosted controllers
 also require GitHub writes and required CI checks. The read-only example
-below rejects all three actions, including recovery. To submit a live merge,
+below rejects all four actions, including recovery. To submit a live merge,
 the controller must have `land_dry_run = false`.
+
+For `update_branch`, pass `[original run UUID, full lowercase 40-hex head SHA]`
+without text. The tool rejects missing or malformed conversation origin proof
+locally before sending `POST /api/v1/rpc` with
+`{ "action": "update_branch", "run_id": "<uuid>", "head": "<40-hex>" }` and
+the signed `X-Order-Up-Origin-Context` / `X-Order-Up-Origin-Proof` headers. No
+arbitrary repository, branch, owner, or URL arguments are accepted, and GitHub
+writes remain exclusively in the trusted controller (no raw Git access is
+exposed to agents). The controller requires a trusted run-owned same-repo PR,
+enrolled default base, and current head; rechecks effective authorization and
+holds; refuses forks, conflicts, changed refs, pinned parents, queued/auto-merge
+or release work, unknown state, and unsupported controllers (fail closed);
+never targets the default branch for writes; and preserves draft state and
+human approval (no force push, PR merge, auto promotion, automatic merge queue,
+approvals, live release, or permission changes). A response accepted for
+processing (including HTTP 202) remains pending until confirmed with a fresh
+head via `run_pr`. Any head change invalidates prior verification and approval
+and requires fresh CI and independent review.
 
 If an older controller rejects an action, report the blocker in chat and
 keep the original run. Coding workers have no merge credentials.
