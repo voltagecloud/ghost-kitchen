@@ -396,6 +396,7 @@ test("updateBranchResult rejects malformed, mismatched, and contradictory bodies
 
 test("tools.mjs end-to-end validates update_branch and close_pr over stubbed transport without retries or leaking errors, preserving other actions", async () => {
   const requests = [];
+  let runStage = "pr_open";
   let nextReply = { status: 200, body: JSON.stringify(validUpdated()) };
 
   const server = http.createServer((req, res) => {
@@ -412,7 +413,7 @@ test("tools.mjs end-to-end validates update_branch and close_pr over stubbed tra
       });
       if (req.method === "GET" && req.url === `/api/v1/runs/${runId}`) {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ run: { id: runId, head, stage: "pr_open" } }));
+        res.end(JSON.stringify({ run: { id: runId, head, stage: runStage } }));
         return;
       }
       if (req.method === "POST" && req.url === "/api/v1/rpc") {
@@ -551,11 +552,14 @@ test("tools.mjs end-to-end validates update_branch and close_pr over stubbed tra
         assert.equal((await callTool("order_up_read", "close_pr", [runId, head])).isError, true);
         assert.equal(requests.length, beforeClose);
 
+        // tee8z/order-up #389 includes PR metadata. Keep the tool output allowlisted.
+        const pr = { pr_url: "https://github.com/org/demo/pull/42", branch: "order-up/demo" };
         const closed = { ok: true, action: "close_pr", run_id: runId, head,
           confirmed: true, status: "closed", changed: true, merged: false };
         for (const outcome of [closed, { ...closed, status: "already_closed", changed: false }]) {
-          nextReply = { status: 200, body: JSON.stringify({ ...outcome, detail: "drop-me" }) };
+          nextReply = { status: 200, body: JSON.stringify({ ...pr, ...outcome }) };
           const result = await close([runId, head]);
+          assert.equal(result.isError, undefined);
           assert.deepEqual(JSON.parse(result.content[0].text), outcome);
           const req = requests.at(-1);
           assert.equal(req.method, "POST");
@@ -569,12 +573,14 @@ test("tools.mjs end-to-end validates update_branch and close_pr over stubbed tra
         for (const reply of [
           { disconnect: true }, { status: 200, body: "RAW_BODY_LEAK" },
           { status: 200, body: '{"ok":true}' },
-          ...[202, 400, 403, 409, 500].map(status => ({ status, body: JSON.stringify(closed) })),
+          ...[202, 400, 403, 409, 500].map(status => ({ status, body: JSON.stringify({ ...pr, ...closed }) })),
           ...[{ ok: false }, { run_id: otherRunId }, { head: newHead }, { action: "merge_pr" },
-            { status: "pending" }, { changed: false }, { confirmed: false }, { merged: true },
+            { status: "pending" }, { changed: false }, { status: "already_closed" },
+            { changed: undefined }, { changed: "true" }, { confirmed: false },
+            { confirmed: undefined }, { confirmed: "true" }, { merged: true },
             { merged: undefined }, { closed: false }, { state: "open" }, { operation: "cancel" },
             { error: "RAW_BODY_LEAK" }, { errors: [apiToken] }]
-            .map(fields => ({ status: 200, body: JSON.stringify({ ...closed, ...fields }) })),
+            .map(fields => ({ status: 200, body: JSON.stringify({ ...pr, ...closed, ...fields }) })),
         ]) {
           nextReply = reply;
           const before = requests.length;
@@ -584,6 +590,23 @@ test("tools.mjs end-to-end validates update_branch and close_pr over stubbed tra
           assert.doesNotMatch(failed.content[0].text, /RAW_BODY_LEAK|order-up-secret-token-test/);
           assert.equal(requests.length, before + 1);
         }
+
+        // A lost response can leave reconciliation pending. A read of the same
+        // head is not proof of closure, even after earlier successful calls.
+        const beforeFailure = requests.length;
+        nextReply = { disconnect: true };
+        const uncertain = await close([runId, head]);
+        assert.equal(uncertain.isError, true);
+        assert.match(uncertain.content[0].text, /unconfirmed.*Do not repeat the write/);
+        runStage = "pending";
+        const pending = await callTool("order_up_read", "run_pr", [runId]);
+        assert.equal(pending.isError, undefined);
+        assert.deepEqual(JSON.parse(pending.content[0].text), { id: runId, head, stage: "pending" });
+        assert.deepEqual(requests.slice(beforeFailure).map(req => [req.method, req.url, req.body]), [
+          ["POST", "/api/v1/rpc", { action: "close_pr", run_id: runId, head }],
+          ["GET", `/api/v1/runs/${runId}`, null],
+        ]);
+        runStage = "pr_open";
 
         // 7. Other OrderUp read/write actions remain compatible
         const runPrRes = await callTool("order_up_read", "run_pr", [runId]);

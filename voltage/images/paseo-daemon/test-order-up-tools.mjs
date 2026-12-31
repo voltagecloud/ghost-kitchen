@@ -187,7 +187,10 @@ const mockServer = http.createServer((req, res) => {
     if (req.method === "POST" && req.url === "/api/v1/rpc") {
       if (body?.action === "close_pr") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ...body, ok: true, confirmed: true, status: "closed", changed: true, merged: false }));
+        res.end(JSON.stringify({
+          ...body, pr_url: "https://github.com/org/demo/pull/7", branch: "order-up/demo",
+          ok: true, confirmed: true, status: "closed", changed: true, merged: false,
+        }));
         return;
       }
       if (body?.action === "update_branch") {
