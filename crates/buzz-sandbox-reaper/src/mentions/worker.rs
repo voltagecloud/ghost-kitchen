@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 
 use super::journal::Journal;
 use super::registry::Identity;
+use super::trace::{Next, Skip, Source, Step, Trace};
 use super::{Error, IO_TIMEOUT};
 use crate::manager::Manager;
 use crate::mobile_launch::{GatewayRequest, Start};
@@ -209,18 +210,42 @@ pub(super) async fn session(
                     }
                     oldest = oldest.min(event.created_at.as_secs());
                 }
-                let actionable = eligible(
+                let admission = admission(
                     identity,
                     journal,
                     &event,
                     manager.sharing_enabled(),
                     Some(&gateways),
                 );
+                let actionable = admission.is_ok();
+                let source = if subscription_id == "mentions-live" {
+                    Source::Live
+                } else {
+                    Source::History
+                };
+                let trace = Trace::of(identity, &event);
+                let reports = trace.as_ref().is_some_and(|trace| trace.reports(source));
+                if let Some(trace) = trace.as_ref().filter(|_| reports) {
+                    trace.record(Step::Received(source));
+                    if let Err(skip) = admission {
+                        trace.record(Step::Skipped(skip));
+                    }
+                }
                 tracing::debug!(event_id=%event.id, agent=%identity.keys.public_key(), actionable,"received mention");
                 if actionable {
-                    let persisted = tokio::time::timeout(IO_TIMEOUT, journal.enqueue(*event))
+                    let enqueued = tokio::time::timeout(IO_TIMEOUT, journal.enqueue(*event))
                         .await
-                        .map_err(|_| Error::Deadline)??;
+                        .map_err(|_| Error::Deadline)
+                        .and_then(|enqueued| enqueued);
+                    if let Some(trace) = &trace {
+                        match enqueued {
+                            Ok(true) => trace.record(Step::Enqueued),
+                            Ok(false) if reports => trace.record(Step::AlreadyCompleted),
+                            Ok(false) => {}
+                            Err(error) => trace.record(Step::EnqueueFailed(error)),
+                        }
+                    }
+                    let persisted = enqueued?;
                     if persisted {
                         drain(manager, identity, journal, permits).await?;
                     }
@@ -312,18 +337,18 @@ fn serialized_len<T: serde::Serialize>(value: &T) -> Option<usize> {
     Some(counter.0)
 }
 
-/// Whether `event` may be journaled for launch.
+/// Whether `event` may be journaled for launch, or why not.
 ///
 /// `gateways` is the listener's current snapshot of live delegated gateways.
 /// `None` defers that judgement for an already journaled event: delivery
 /// re-verifies the delegation before any launch.
-fn eligible(
+fn admission(
     identity: &Identity,
     journal: &Journal,
     event: &Event,
     shared: bool,
     gateways: Option<&GatewayAuthors>,
-) -> bool {
+) -> Result<(), Skip> {
     // Swarm-managed root triggers are owned by the routing-layer Swarm
     // Coordinator so bursts of duplicate persona workers never head-of-line
     // block the single-slot mention inbox. Follow-up replies inside a worker
@@ -332,15 +357,18 @@ fn eligible(
     if buzz_session_control::swarm::is_swarm_root_trigger(event)
         || event.tags.iter().any(|t| t.as_slice()[0] == "buzz-coder")
     {
-        return false;
+        return Err(Skip::SwarmManaged);
     }
-    if event.created_at.as_secs() < journal.state.activated
-        || serialized_len(event).is_none_or(|len| len > MAX_EVENT_BYTES)
-    {
-        return false;
+    if event.created_at.as_secs() < journal.state.activated {
+        return Err(Skip::BeforeActivation);
+    }
+    if serialized_len(event).is_none_or(|len| len > MAX_EVENT_BYTES) {
+        return Err(Skip::Oversized);
     }
     if event.pubkey == identity.owner {
-        return conversation(identity, event).is_ok();
+        return conversation(identity, event)
+            .map(drop)
+            .map_err(|_| Skip::InvalidOwnerConversation);
     }
     let delegated = gateways.is_none_or(|gateways| {
         gateways.keys.contains(&event.pubkey)
@@ -352,15 +380,18 @@ fn eligible(
                 .is_some_and(|owner| gateways.keys.contains(&owner))
     });
     if delegated && gateway_thread(identity, event).is_ok() {
-        return true;
+        return Ok(());
     }
-    shared
-        && buzz_sdk::sharing::task::scope(
-            event,
-            identity.keys.public_key(),
-            Timestamp::now().as_secs(),
-        )
-        .is_ok()
+    if !shared {
+        return Err(Skip::NotDelegatedSharingDisabled);
+    }
+    buzz_sdk::sharing::task::scope(
+        event,
+        identity.keys.public_key(),
+        Timestamp::now().as_secs(),
+    )
+    .map(drop)
+    .map_err(|_| Skip::InvalidTaskScope)
 }
 
 /// The thread a non-owner signer's mention binds, as an owner mention would.
@@ -407,15 +438,44 @@ pub(super) async fn drain(
     journal: &mut Journal,
     permits: &Semaphore,
 ) -> Result<(), Error> {
-    while journal.state.pending.is_some() {
-        let pending = journal.state.pending.as_ref().ok_or(Error::Storage)?;
-        if !eligible(
+    // Keep the correlation even if finish takes the prompt before a failed save.
+    if let Some(pending) = &journal.state.pending {
+        let trace = Trace::of(identity, &pending.event);
+        drain_pending(manager, identity, journal, permits, trace.as_ref())
+            .await
+            .inspect_err(|&error| {
+                if let Some(trace) = &trace {
+                    trace.record(Step::Interrupted(error));
+                }
+            })?;
+    }
+    flush_notices(identity, journal).await?;
+    super::abandonment::flush(manager, identity, journal).await
+}
+
+async fn drain_pending(
+    manager: &Manager,
+    identity: &Identity,
+    journal: &mut Journal,
+    permits: &Semaphore,
+    trace: Option<&Trace>,
+) -> Result<(), Error> {
+    let record = |step: Step<'_>| {
+        if let Some(trace) = trace {
+            trace.record(step);
+        }
+    };
+    while let Some(pending) = &journal.state.pending {
+        if admission(
             identity,
             journal,
             &pending.event,
             manager.sharing_enabled(),
             None,
-        ) {
+        )
+        .is_err()
+        {
+            record(Step::PendingInadmissible);
             return Err(Error::Registration);
         }
         // A tombstone can commit while waiting for backoff or a permit.
@@ -443,6 +503,7 @@ pub(super) async fn drain(
             tokio::time::timeout(IO_TIMEOUT, journal.finish(true))
                 .await
                 .map_err(|_| Error::Deadline)??;
+            record(Step::AbandonmentConfirmed);
             continue;
         }
         if pending.notice.is_some() {
@@ -465,13 +526,16 @@ pub(super) async fn drain(
             tokio::time::timeout(IO_TIMEOUT, journal.save())
                 .await
                 .map_err(|_| Error::Deadline)??;
+            record(Step::RetryExhausted);
             continue;
         }
         pending.attempts += 1;
+        let attempt = pending.attempts;
         let event = pending.event.clone();
         tokio::time::timeout(IO_TIMEOUT, journal.save())
             .await
             .map_err(|_| Error::Deadline)??;
+        let mut no_longer_remote = false;
         let result = match channel_launch_allowed(identity, &event).await {
             // A non-owner trigger needs a fresh live delegation unless the
             // manager may still admit it as a shared task.
@@ -484,6 +548,7 @@ pub(super) async fn drain(
                 ManagerError::new(RefusalCode::GatewayNotDelegated, "").to_value()
             }
             Ok(LaunchPermission::Allowed(delegation)) => {
+                record(Step::LaunchAttempt(attempt));
                 let mut recorder = super::abandonment::Recorder::new(identity, journal);
                 tokio::time::timeout(
                     TURN_TIMEOUT,
@@ -504,61 +569,90 @@ pub(super) async fn drain(
             }
             // Deletion or retyping revokes automatic starts. Let the current
             // runtime handle the message without injecting a remote reply.
-            Ok(LaunchPermission::NoLongerRemote) => json!({"ok": true}),
+            Ok(LaunchPermission::NoLongerRemote) => {
+                no_longer_remote = true;
+                json!({"ok": true})
+            }
             Err(_) => ManagerError::new(RefusalCode::DeliveryUnconfirmed, "").to_value(),
         };
-        let status = ReplyStatus::from_value(&result);
-        let ok = status.as_ref().map(|s| matches!(s, ReplyStatus::Ok));
-        let reply_error = match status {
-            Some(ReplyStatus::Refused(error)) => Some(error),
-            _ => None,
-        };
-        tracing::debug!(
-            event_id = %event.id,
-            ok,
-            code = reply_error
+        handle_reply(identity, journal, &event, &result, no_longer_remote, trace).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn handle_reply(
+    identity: &Identity,
+    journal: &mut Journal,
+    event: &Event,
+    result: &serde_json::Value,
+    no_longer_remote: bool,
+    trace: Option<&Trace>,
+) -> Result<(), Error> {
+    let record = |step: Step<'_>| {
+        if let Some(trace) = trace {
+            trace.record(step);
+        }
+    };
+    let status = ReplyStatus::from_value(result);
+    let ok = status.as_ref().map(|s| matches!(s, ReplyStatus::Ok));
+    let reply_error = match status {
+        Some(ReplyStatus::Refused(error)) => Some(error),
+        _ => None,
+    };
+    tracing::debug!(
+        event_id = %event.id,
+        ok,
+        code = reply_error
+            .as_ref()
+            .and_then(ManagerError::code)
+            .map(RefusalCode::metric_label),
+        "mention launch result"
+    );
+    if ok == Some(true) {
+        record(if no_longer_remote {
+            Step::NoLongerRemote
+        } else {
+            Step::Accepted
+        });
+        tokio::time::timeout(IO_TIMEOUT, journal.complete())
+            .await
+            .map_err(|_| Error::Deadline)??;
+    } else if awaits_end(reply_error.as_ref(), event.created_at, Timestamp::now()) {
+        // Nothing failed yet, so this does not use up an attempt.
+        if let Some(code) = reply_error.as_ref().and_then(ManagerError::code) {
+            record(Step::Refused(code, Next::AwaitRestore));
+        }
+        let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
+        pending.attempts = pending.attempts.saturating_sub(1);
+        pending.retry_at = Timestamp::now().as_secs() + RESTORE_RETRY_SECS;
+        tokio::time::timeout(IO_TIMEOUT, journal.save())
+            .await
+            .map_err(|_| Error::Deadline)??;
+    } else {
+        let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
+        let code = pending.record_failure(
+            reply_error
                 .as_ref()
                 .and_then(ManagerError::code)
-                .map(RefusalCode::metric_label),
-            "mention launch result"
+                .cloned()
+                .unwrap_or(RefusalCode::LaunchFailed),
+            journal.state.launches.contains_key(&event.id.to_hex()),
         );
-        if ok == Some(true) {
-            tokio::time::timeout(IO_TIMEOUT, journal.complete())
-                .await
-                .map_err(|_| Error::Deadline)??;
-        } else if awaits_end(reply_error.as_ref(), event.created_at, Timestamp::now()) {
-            // Nothing failed yet, so this does not use up an attempt.
-            let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
-            pending.attempts = pending.attempts.saturating_sub(1);
-            pending.retry_at = Timestamp::now().as_secs() + RESTORE_RETRY_SECS;
-            tokio::time::timeout(IO_TIMEOUT, journal.save())
-                .await
-                .map_err(|_| Error::Deadline)??;
+        // `recovery_mode_conflict` is retried like `session_active`: a
+        // concurrent desktop recovery won, and the retry's ordinary
+        // deploy reuses its replacement.
+        if gives_up(reply_error.as_ref(), &code, pending.attempts) {
+            record(Step::Refused(&code, Next::GiveUp));
+            pending.notice = Some(failure_notice_from_reply(identity, event, &code, result)?);
         } else {
-            let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
-            let code = pending.record_failure(
-                reply_error
-                    .as_ref()
-                    .and_then(ManagerError::code)
-                    .cloned()
-                    .unwrap_or(RefusalCode::LaunchFailed),
-                journal.state.launches.contains_key(&event.id.to_hex()),
-            );
-            // `recovery_mode_conflict` is retried like `session_active`: a
-            // concurrent desktop recovery won, and the retry's ordinary
-            // deploy reuses its replacement.
-            if gives_up(reply_error.as_ref(), &code, pending.attempts) {
-                pending.notice = Some(failure_notice_from_reply(identity, &event, &code, &result)?);
-            } else {
-                pending.retry_at = Timestamp::now().as_secs() + 5 * u64::from(pending.attempts);
-            }
-            tokio::time::timeout(IO_TIMEOUT, journal.save())
-                .await
-                .map_err(|_| Error::Deadline)??;
+            record(Step::Refused(&code, Next::Retry));
+            pending.retry_at = Timestamp::now().as_secs() + 5 * u64::from(pending.attempts);
         }
+        tokio::time::timeout(IO_TIMEOUT, journal.save())
+            .await
+            .map_err(|_| Error::Deadline)??;
     }
-    flush_notices(identity, journal).await?;
-    super::abandonment::flush(manager, identity, journal).await
+    Ok(())
 }
 
 /// Bounded delivery attempts retain the exact signed event, including after a
