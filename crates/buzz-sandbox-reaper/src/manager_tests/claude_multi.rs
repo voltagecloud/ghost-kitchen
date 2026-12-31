@@ -255,6 +255,25 @@ async fn codex_limit_continues_on_the_second_enrolled_workspace() {
 /// Mutation: drop `out_of_credits` from `Stopped::of` → nothing continues.
 #[tokio::test]
 async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_account() {
+    check_codex_continuation(
+        "out_of_credits",
+        marks::LimitKind::OutOfCredits,
+        "is out of credits",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn usage_limit_without_reset_continues_once_from_codex_to_claude() {
+    check_codex_continuation(
+        "usage_limit",
+        marks::LimitKind::UsageLimit,
+        "is at its usage limit",
+    )
+    .await;
+}
+
+async fn check_codex_continuation(label: &str, expected: marks::LimitKind, notice: &str) {
     use buzz_backend_kubernetes::lifecycle;
     let f = codex::worker().await;
     super::auto::set_pool(&f, json!([[codex_id()], [claude_id()]])).await;
@@ -265,7 +284,7 @@ async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_accoun
     let runner = f.end_session();
     // The stop record `buzz-acp` writes for that error, on the runner Pod
     // the manager labelled with the Codex account.
-    let record = json!({"version": 1, "account_limit": {"limit": "out_of_credits",
+    let record = json!({"version": 1, "account_limit": {"limit": label,
         "resets_at": null, "floor": root.created_at.as_secs()}});
     let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(json!({
         "metadata": {"name": runner.name, "uid": runner.uid,
@@ -276,14 +295,14 @@ async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_accoun
             "ready": false, "restartCount": 0,
             "state": {"terminated": {"exitCode": 0, "message": record.to_string()}}}]}}))
     .unwrap();
-    let stop = Stopped::of(&pod).expect("an out-of-credits stop continues");
-    assert_eq!(stop.limit, marks::LimitKind::OutOfCredits);
+    let stop = Stopped::of(&pod).expect("a subscription limit continues");
+    assert_eq!(stop.limit, expected);
     assert_eq!(stop.account, codex_id());
     let (outcome, posted) = f.continue_thread(&stop).await;
     assert_eq!(outcome, Outcome::Continued, "{posted:?}");
     assert_eq!(posted.len(), 1);
     assert!(
-        posted[0].starts_with("Codex (codex) is out of credits"),
+        posted[0].starts_with(&format!("Codex (codex) {notice}")),
         "{posted:?}"
     );
     assert!(
@@ -304,6 +323,20 @@ async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_accoun
         f.launch_env(&sandbox)["BUZZ_ACP_AGENT_COMMAND"],
         "claude-agent-acp"
     );
+    assert_eq!(
+        f.launch_env(&sandbox)["BUZZ_ACP_REPLAY_FLOOR"],
+        root.created_at.as_secs().to_string()
+    );
+    let marks = marks::load(&f.manager.client, NAMESPACE, owner().public_key())
+        .await
+        .unwrap();
+    let now = Timestamp::now().as_secs();
+    assert!(marks.exhausted(&codex_id(), now).is_some());
+    assert_eq!(marks.exhausted(&claude_id(), now), None);
+    let (outcome, posted) = f.continue_thread(&stop).await;
+    assert_eq!(outcome, Outcome::Duplicate);
+    assert!(posted.is_empty());
+    assert_eq!(f.state.lock().unwrap().sandboxes.len(), 1);
     // A new thread of the same persona skips the marked workspace.
     f.clear_sandboxes();
     let next = mention(&owner());
