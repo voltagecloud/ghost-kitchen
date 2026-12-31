@@ -473,6 +473,10 @@ def provider_env(provider, scratch):
         env['CLAUDE_CONFIG_DIR'] = scratch
     elif provider == 'codex':
         env['CODEX_HOME'] = scratch
+    elif provider == 'gemini':
+        # agy 1.6.5's unified login prompts for a plan and writes a different
+        # token file. Hosted accounts use the single-code Google OAuth flow.
+        env['AGY_UNIFIED_LOGIN'] = 'false'
     return env
 
 

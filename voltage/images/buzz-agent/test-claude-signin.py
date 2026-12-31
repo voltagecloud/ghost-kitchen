@@ -1037,6 +1037,7 @@ def test_unified_gemini_login_and_domain_enforcement():
         fake_agy = _write_exe(root / 'agy', f'''#!/usr/bin/env python3
 import os, sys
 assert 'GEMINI_API_KEY' not in os.environ and 'GOOGLE_API_KEY' not in os.environ
+assert os.environ.get('AGY_UNIFIED_LOGIN') == 'false'
 if sys.argv[1:] == ['login', '--no-browser']:
     sys.stdout.write('Open https://accounts.google.com/o/oauth2/v2/auth?client_id=agy&state=xyz\\n')
     sys.stdout.write('Paste authorization code: ')
