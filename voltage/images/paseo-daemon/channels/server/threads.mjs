@@ -8,7 +8,7 @@
 import { AGENT_PAGE, AGENT_PAGES, MAX_RECORDS } from "./bridge-capacity.mjs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { createWorkspaceList, rootWorkspace, run, threadRoot } from "./activity.mjs";
+import { readWorkspaceList, rootWorkspace, run, threadRoot } from "./activity.mjs";
 import { CHANNEL_KEY, PROVIDER, importId, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
 import { IMPORT_KEY, bridgeProvider, enqueueBinding, liveBinding, readBudget, reusedProviders, workerKey } from "./handoffs.mjs";
 import { THREAD_KEY, storedThread } from "../shared/handoffs.mjs";
@@ -56,7 +56,7 @@ function parse(what, stdout) {
  * are refused. Paseo gives RPC handlers no cancellation, so a request runs
  * until its helpers finish; `close()` stops them all.
  */
-export function createThreads({ owner, exec = run, workspaceList, home = homedir(), providers = reusedProviders(), startupReceiptLookup }) {
+export function createThreads({ owner, exec = run, home = homedir(), providers = reusedProviders(), startupReceiptLookup }) {
   const opening = new Map();
   const reading = new Map();
   const waiting = [];
@@ -66,7 +66,6 @@ export function createThreads({ owner, exec = run, workspaceList, home = homedir
   let active = 0;
   let signer = null;
   const cli = (command, args, timeoutMs) => exec(command, args, timeoutMs, stopping.signal);
-  const readWorkspaces = workspaceList ?? createWorkspaceList(owner, cli);
   /** Fail a request that resumes after `close()`, before it changes anything. */
   const alive = () => {
     if (stopping.signal.aborted) throw new Error("the Buzz threads plugin is stopping");
@@ -130,7 +129,7 @@ export function createThreads({ owner, exec = run, workspaceList, home = homedir
    * workspaces). The output is an array, or an object with `workspaces` and `shared`.
    */
   const listWorkspaces = async () => {
-    const listed = await readWorkspaces();
+    const listed = await readWorkspaceList(owner, cli);
     if (listed.code !== 0) throw failure("workspace list failed", listed);
     const output = parse("workspace list", listed.stdout);
     const owned = Array.isArray(output) ? output : output?.workspaces;

@@ -92,7 +92,7 @@ async function world(t, options = {}) {
     w.chats = createSharedChats({ owner: OWNER, people: options.people ?? people, home: "/home/x", stateFile: w.stateFile, exec, intervalMs: 1e8,
       spawnStream: w.spawn, ...options.timing,
       now: () => w.now, sleep: async (ms) => { w.now += Math.ceil(ms); }, log: (line) => w.logs.push(line),
-      bound: async () => [{ directory: "engineering", channel: CHANNEL, name: "engineering" }, { directory: "@x", channel: OTHER, name: "x", can_post: false }] });
+      bound: options.bound ?? (async () => [{ directory: "engineering", channel: CHANNEL, name: "engineering" }, { directory: "@x", channel: OTHER, name: "x", can_post: false }]) });
     w.chats.register({ addHook: (name, handler) => { hooks.set(name, handler); return () => {}; } });
   };
   w.start();
@@ -1127,4 +1127,26 @@ test("v2 recovery handles interrupted writes, leftover partial .tmp, restart, re
   const afterSecond = JSON.parse(await readFile(w.stateFile, "utf8"));
   assert.equal(afterSecond.version, 1);
   assert.deepEqual(afterSecond.automated.chat, [h1, hex("first-save"), hex("second-save")]);
+});
+
+test("sharing reads the current channel even while a prior workspace lookup is pending", async (t) => {
+  const { createThreads } = await import("./channels/server/threads.mjs");
+  const background = Promise.withResolvers();
+  let channel = CHANNEL;
+  const threads = createThreads({ owner: OWNER, exec: async () => {
+    const entry = { directory: "engineering", channel };
+    if (entry.channel === CHANNEL) await background.promise;
+    return { code: 0, stdout: JSON.stringify({ workspaces: [entry], shared: [] }) };
+  } });
+  t.after(() => threads.close());
+  const w = await world(t, { bound: () => {
+    const current = threads.bound();
+    background.resolve();
+    return current;
+  } });
+  const earlier = threads.bound();
+  channel = OTHER;
+  await w.set(true);
+  assert.equal((await earlier)[0].channel, CHANNEL);
+  assert.equal(JSON.parse(await readFile(w.stateFile, "utf8")).chats.chat.channel, OTHER);
 });

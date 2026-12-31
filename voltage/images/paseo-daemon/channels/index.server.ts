@@ -104,7 +104,7 @@ export default function contribute(server: PluginServerContext) {
   const delegated = createDelegatedWatch({ owner, notifications: server.notifications, log,
     coveredBy: (childId: string) => decisions?.covers(childId) ?? false,
     ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
-  const threads = createThreads({ owner, workspaceList, startupReceiptLookup: delegated.startupReceiptLookup });
+  const threads = createThreads({ owner, startupReceiptLookup: delegated.startupReceiptLookup });
   let chatPeople = new Map<string, string>();
   try { chatPeople = parsePeople(process.env.BUZZ_PASEO_CHAT_PEOPLE); }
   catch (error) { log(`${error instanceof Error ? error.message : error}; only the owner can direct a shared chat`); }

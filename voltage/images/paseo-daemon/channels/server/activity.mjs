@@ -344,18 +344,17 @@ export async function readChannel(exec, channel, history, since, label = channel
   return { events: [...kept, ...all.filter(isTagged)], truncated: bounded && oldest >= since, completeFrom };
 }
 
-/**
- * Share only an outstanding workspace list within one owner's plugin.
- * Each consumer parses its own copy. Never reuse a result on a later open.
- */
+/** Routing decisions must start a new lookup after the action that requested them. */
+export async function readWorkspaceList(owner, exec) {
+  const args = ["paseo", "workspace", "list", "--owner", owner];
+  const result = await exec("buzz", [...args, "--with-shared"]);
+  return rejectsWithShared(result) ? exec("buzz", args) : result;
+}
+
+/** Only discovery and activity displays may share an owner's outstanding read. */
 export function createWorkspaceList(owner, exec) {
   let pending;
-  const read = async () => {
-    const args = ["paseo", "workspace", "list", "--owner", owner];
-    const result = await exec("buzz", [...args, "--with-shared"]);
-    return rejectsWithShared(result) ? exec("buzz", args) : result;
-  };
-  return () => pending ??= read().finally(() => { pending = undefined; });
+  return () => pending ??= readWorkspaceList(owner, exec).finally(() => { pending = undefined; });
 }
 
 /**

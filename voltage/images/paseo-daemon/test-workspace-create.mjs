@@ -202,9 +202,8 @@ test("opening checks the configured owner's current role and refuses a missing o
   await assert.rejects(read("member", 1));
 });
 
-test("discovery, thread bindings and activity share an in-flight list only", async () => {
+test("discovery and activity share an in-flight list only", async () => {
   const { createActivity, createWorkspaceList } = await import("./channels/server/activity.mjs");
-  const { createThreads } = await import("./channels/server/threads.mjs");
   const { discover } = await import("./channels/server/discovery.mjs");
   let calls = 0;
   const workspaceList = createWorkspaceList(owner, async (command, args) => {
@@ -214,21 +213,18 @@ test("discovery, thread bindings and activity share an in-flight list only", asy
     if (calls === 2) throw new Error("relay unavailable");
     return { code: 0, stdout: JSON.stringify({ workspaces: [], shared: [] }) };
   });
-  const threads = createThreads({ owner, workspaceList });
   const feed = createActivity({ owner, workspaceList, exec: async () => ({ code: 0, stdout: "[]" }) });
   try {
-    const [rows, bound] = await Promise.all([discover(workspaceList, "/test"), threads.bound(), feed.refresh()]);
+    const [rows] = await Promise.all([discover(workspaceList, "/test"), feed.refresh()]);
     assert.deepEqual(rows, []);
-    assert.deepEqual(bound, []);
     assert.equal(feed.current().status, "live");
     assert.equal(calls, 1);
-    await Promise.all([assert.rejects(threads.bound(), /relay unavailable/),
+    await Promise.all([assert.rejects(workspaceList(), /relay unavailable/),
       assert.rejects(discover(workspaceList, "/test"), /relay unavailable/)]);
     assert.equal(calls, 2);
-    assert.deepEqual(await threads.bound(), []);
+    assert.deepEqual(await discover(workspaceList, "/test"), []);
     assert.equal(calls, 3);
   } finally {
-    threads.close();
     await feed.close();
   }
 });
