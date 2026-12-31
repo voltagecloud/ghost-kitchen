@@ -345,6 +345,20 @@ export async function readChannel(exec, channel, history, since, label = channel
 }
 
 /**
+ * Share only an outstanding workspace list within one owner's plugin.
+ * Each consumer parses its own copy. Never reuse a result on a later open.
+ */
+export function createWorkspaceList(owner, exec) {
+  let pending;
+  const read = async () => {
+    const args = ["paseo", "workspace", "list", "--owner", owner];
+    const result = await exec("buzz", [...args, "--with-shared"]);
+    return rejectsWithShared(result) ? exec("buzz", args) : result;
+  };
+  return () => pending ??= read().finally(() => { pending = undefined; });
+}
+
+/**
  * Poll the owner's workspace channels and publish a snapshot to listeners.
  * A failed read keeps the last good channels and marks the snapshot stale.
  * Each channel carries its workspace's absolute `path`, under the resolved
@@ -355,7 +369,7 @@ export async function readChannel(exec, channel, history, since, label = channel
 /** Events one `thread.state` read asks for; a full page is not a complete thread. */
 export const THREAD_READ_LIMIT = 500;
 
-export function createActivity({ owner, exec = run, now = () => Date.now(), refreshMs = REFRESH_MS, log = () => {}, home = homedir() }) {
+export function createActivity({ owner, exec = run, workspaceList = createWorkspaceList(owner, exec), now = () => Date.now(), refreshMs = REFRESH_MS, log = () => {}, home = homedir() }) {
   const listeners = new Set();
   const names = new Map();
   const viewer = typeof owner === "string" && /^[0-9a-f]{64}$/i.test(owner) ? owner.toLowerCase() : null;
@@ -653,9 +667,7 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
 
   const read = async () => {
     members = null;
-    // An older CLI rejects `--with-shared`; then only the owned list is read.
-    let listed = await exec("buzz", ["paseo", "workspace", "list", "--owner", owner, "--with-shared"]);
-    if (rejectsWithShared(listed)) listed = await exec("buzz", ["paseo", "workspace", "list", "--owner", owner]);
+    const listed = await workspaceList();
     if (listed.code !== 0) throw new Error("workspace list failed");
     const parsed = JSON.parse(listed.stdout);
     // An older CLI prints the owned list alone.

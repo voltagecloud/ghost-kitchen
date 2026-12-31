@@ -10,6 +10,7 @@ use nostr::{EventBuilder, Keys, Kind};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+use crate::api::bridge::{enforce_http_admission, HttpQuota};
 use crate::connection::tests::{authenticated_state, read_frame, test_conn_with_auth};
 
 async fn state_with_limits(messages: u64, agent_messages: u64, ws: u64) -> AppState {
@@ -199,13 +200,13 @@ async fn http_quota_preserves_wire_error_and_reports_api_bucket() {
     let recorder = DebuggingRecorder::new();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let (conn, _) = connection(false);
-    for _ in 0..2 {
-        crate::api::bridge::enforce_http_admission(&state, &conn.tenant, &pubkey(&conn))
+    for quota in [HttpQuota::Read, HttpQuota::Write] {
+        enforce_http_admission(&state, &conn.tenant, &pubkey(&conn), quota)
             .await
             .unwrap();
     }
     let (status, body) =
-        crate::api::bridge::enforce_http_admission(&state, &conn.tenant, &pubkey(&conn))
+        enforce_http_admission(&state, &conn.tenant, &pubkey(&conn), HttpQuota::Shared)
             .await
             .unwrap_err();
     assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
@@ -218,7 +219,7 @@ async fn http_quota_preserves_wire_error_and_reports_api_bucket() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(seconds <= 60);
+    assert!((1..=60).contains(&seconds));
     assert_eq!(counter(&state, &conn, LimitType::Messages).await, None);
     assert_eq!(counter(&state, &conn, LimitType::WsEvents).await, None);
     assert_metric(&recorder, "http", "quota", "api_calls", 1);
@@ -246,7 +247,7 @@ async fn ephemeral_and_http_admission_still_fail_closed_when_redis_is_unavailabl
     );
     assert_metric(&recorder, "websocket", "unavailable", "ws_operations", 1);
     let (status, body) =
-        crate::api::bridge::enforce_http_admission(&state, &conn.tenant, &pubkey(&conn))
+        enforce_http_admission(&state, &conn.tenant, &pubkey(&conn), HttpQuota::Shared)
             .await
             .unwrap_err();
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -255,4 +256,33 @@ async fn ephemeral_and_http_admission_still_fail_closed_when_redis_is_unavailabl
         "rate-limited: shared admission unavailable"
     );
     assert_metric(&recorder, "http", "unavailable", "api_calls", 1);
+}
+
+#[tokio::test]
+#[ignore = "requires explicit isolated BUZZ_TEST_REDIS_URL"]
+async fn dedicated_http_counters_report_separate_rejections_and_positive_retry() {
+    let mut state = state_with_limits(0, 0, 0).await;
+    let mut auth = state.auth.config().clone();
+    auth.rate_limits.api_reads_per_min = Some(1);
+    auth.rate_limits.api_writes_per_min = Some(1);
+    state.auth = Arc::new(AuthService::new(auth));
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (conn, _) = connection(false);
+    let key = pubkey(&conn);
+    for (quota, bucket) in [
+        (HttpQuota::Read, "api_reads"),
+        (HttpQuota::Write, "api_writes"),
+    ] {
+        enforce_http_admission(&state, &conn.tenant, &key, quota)
+            .await
+            .unwrap();
+        let (status, body) = enforce_http_admission(&state, &conn.tenant, &key, quota)
+            .await
+            .unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_ne!(body.0["error"], "rate-limited: quota exceeded; retry in 0s");
+        assert_metric(&recorder, "http", "quota", bucket, 1);
+    }
+    assert_eq!(counter(&state, &conn, LimitType::ApiCalls).await, None);
 }

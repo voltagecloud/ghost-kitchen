@@ -477,13 +477,18 @@ fn parse_client_ip_header(raw: &str) -> Result<Option<axum::http::HeaderName>, C
 }
 
 fn positive_u64_from_env(name: &str, default: u64) -> Result<u64, ConfigError> {
+    Ok(optional_positive_u64_from_env(name)?.unwrap_or(default))
+}
+
+fn optional_positive_u64_from_env(name: &str) -> Result<Option<u64>, ConfigError> {
     match std::env::var(name) {
         Ok(raw) => raw
             .parse::<u64>()
             .ok()
             .filter(|value| *value > 0)
+            .map(Some)
             .ok_or_else(|| ConfigError::InvalidValue(format!("{name} must be a positive integer"))),
-        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(format!(
             "{name} must be valid Unicode"
         ))),
@@ -505,6 +510,8 @@ fn rate_limit_config_from_env() -> Result<buzz_auth::RateLimitConfig, ConfigErro
             "BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN",
             defaults.human_api_calls_per_min,
         )?,
+        api_reads_per_min: optional_positive_u64_from_env("BUZZ_RATE_LIMIT_API_READS_PER_MIN")?,
+        api_writes_per_min: optional_positive_u64_from_env("BUZZ_RATE_LIMIT_API_WRITES_PER_MIN")?,
         human_ws_events_per_sec: positive_u64_from_env(
             "BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC",
             defaults.human_ws_events_per_sec,
@@ -2665,6 +2672,8 @@ mod tests {
         std::env::set_var("BUZZ_RATE_LIMIT_HUMAN_MESSAGES_PER_MIN", "1001");
         std::env::set_var("BUZZ_RATE_LIMIT_GIF_SEARCHES_PER_MIN", "1004");
         std::env::set_var("BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN", "1002");
+        std::env::set_var("BUZZ_RATE_LIMIT_API_WRITES_PER_MIN", "3000");
+        std::env::set_var("BUZZ_RATE_LIMIT_API_READS_PER_MIN", "10000");
         std::env::set_var("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC", "1003");
 
         let config = Config::from_env().expect("config");
@@ -2672,10 +2681,14 @@ mod tests {
         std::env::remove_var("BUZZ_RATE_LIMIT_HUMAN_MESSAGES_PER_MIN");
         std::env::remove_var("BUZZ_RATE_LIMIT_GIF_SEARCHES_PER_MIN");
         std::env::remove_var("BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN");
+        std::env::remove_var("BUZZ_RATE_LIMIT_API_WRITES_PER_MIN");
+        std::env::remove_var("BUZZ_RATE_LIMIT_API_READS_PER_MIN");
         std::env::remove_var("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC");
         assert_eq!(config.auth.rate_limits.human_messages_per_min, 1001);
         assert_eq!(config.auth.rate_limits.gif_searches_per_min, 1004);
         assert_eq!(config.auth.rate_limits.human_api_calls_per_min, 1002);
+        assert_eq!(config.auth.rate_limits.api_reads_per_min, Some(10_000));
+        assert_eq!(config.auth.rate_limits.api_writes_per_min, Some(3_000));
         assert_eq!(config.auth.rate_limits.human_ws_events_per_sec, 1003);
     }
 

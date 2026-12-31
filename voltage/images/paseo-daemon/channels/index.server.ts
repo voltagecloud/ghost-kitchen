@@ -9,7 +9,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import { activity, channelMembers, channelViewerRole, linkedRuns, threadSpeaker, threadState } from "./shared/contracts";
 // A plain module keeps the server logic testable with node.
-import { createActivity, run } from "./server/activity.mjs";
+import { createActivity, createWorkspaceList, run } from "./server/activity.mjs";
 import { createThreads } from "./server/threads.mjs";
 import { createThreadWatch } from "./server/thread-watch.mjs";
 import path from "node:path";
@@ -68,6 +68,7 @@ export default function contribute(server: PluginServerContext) {
   // The relay decides every create and add against the owner's live grant;
   // this read only chooses which form the daemon offers.
   const cli = (args: string[], timeout: number, input?: string) => run("buzz", args, timeout, requests.signal, input);
+  const workspaceList = createWorkspaceList(owner, (_command: string, args: string[]) => cli(args, 30_000));
   const stopRoster = registerWorkspaceRoster(server, { owner, home: process.env.HOME, cli });
   const access = async () => {
     const result = await cli(["--format", "json", "paseo", "delegation", "--owner=" + owner], 30_000);
@@ -75,7 +76,7 @@ export default function contribute(server: PluginServerContext) {
     return accessFrom(result.stdout);
   };
   server.handle(workspaceViewerRole, ({ channel }) => viewerRole(cli, owner, channel));
-  server.handle(discoverWorkspaces, () => discover(cli, owner, process.env.HOME));
+  server.handle(discoverWorkspaces, () => discover(workspaceList, process.env.HOME));
   server.handle(workspaceAccess, access);
   server.handle(workspaceTeam, async () => readTeam({ cli, owner, members: (await access()).members }));
   server.handle(createWorkspace, async (input) => {
@@ -103,7 +104,7 @@ export default function contribute(server: PluginServerContext) {
   const delegated = createDelegatedWatch({ owner, notifications: server.notifications, log,
     coveredBy: (childId: string) => decisions?.covers(childId) ?? false,
     ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
-  const threads = createThreads({ owner, startupReceiptLookup: delegated.startupReceiptLookup });
+  const threads = createThreads({ owner, workspaceList, startupReceiptLookup: delegated.startupReceiptLookup });
   let chatPeople = new Map<string, string>();
   try { chatPeople = parsePeople(process.env.BUZZ_PASEO_CHAT_PEOPLE); }
   catch (error) { log(`${error instanceof Error ? error.message : error}; only the owner can direct a shared chat`); }
@@ -129,7 +130,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(chatShareOffer, (input, context) => chats.offer(input, context.paseo));
   server.handle(chatShareState, ({ agentId }, context) => chats.state(agentId, context.paseo));
   server.handle(chatShare, ({ agentId, shared }, context) => chats.set(agentId, shared, context.paseo));
-  const feed = createActivity({ owner, log });
+  const feed = createActivity({ owner, workspaceList, log });
   server.handle(preview, input => readPreview(input));
   const inbox = createInbox({ owner, log, notifications: server.notifications });
   server.handle(inboxItems, (_input, context) => {

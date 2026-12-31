@@ -1147,7 +1147,7 @@ for (const count of [251, 2001, 10000]) {
   const roster = [threads.members({ channel }), threads.members({ channel: channel.toUpperCase() })];
   const opens = Array.from({ length: 19 }, (_, i) => threads.open({ channel, root: hex(100 + i) }, paseo));
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(gates.length, 4, "four requests run helpers at once");
+  assert.equal(gates.length, 2, "three concurrent opens share one workspace list alongside the roster read");
   assert.equal(rosterReads, 1, "concurrent roster reads of one channel share one read");
   await assert.rejects(threads.open({ channel, root: hex(200) }, paseo), /too many Ghost Kitchen channel requests are running; retry/);
   assert.ok(signals.every((signal) => signal instanceof AbortSignal && !signal.aborted));

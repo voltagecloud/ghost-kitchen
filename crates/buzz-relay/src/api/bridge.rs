@@ -3,6 +3,10 @@
 //! These endpoints provide HTTP access to the relay's Nostr protocol,
 //! authenticated via NIP-98 signed events.
 
+mod quota;
+#[cfg(test)]
+mod quota_postgres_tests;
+pub(crate) use quota::{enforce_http_admission, HttpQuota};
 mod read_state_snapshot;
 pub(crate) mod search_slots;
 
@@ -16,7 +20,7 @@ use axum::{
 use base64::Engine;
 use serde_json::Value;
 
-use buzz_auth::{LimitType, Nip98ReplayGuard, DEFAULT_REPLAY_TTL_SECS};
+use buzz_auth::{Nip98ReplayGuard, DEFAULT_REPLAY_TTL_SECS};
 use buzz_core::TenantContext;
 
 use crate::access::{AccessSlot, AuthResult};
@@ -184,8 +188,18 @@ impl ProvenCaller {
         state: &AppState,
         tenant: &TenantContext,
     ) -> Result<(), (StatusCode, Json<Value>)> {
+        self.admit_and_replay(state, tenant, HttpQuota::Shared)
+            .await
+    }
+
+    async fn admit_and_replay(
+        &mut self,
+        state: &AppState,
+        tenant: &TenantContext,
+        quota: HttpQuota,
+    ) -> Result<(), (StatusCode, Json<Value>)> {
         self.slot.gate(
-            enforce_http_admission(state, tenant, &self.pubkey).await,
+            enforce_http_admission(state, tenant, &self.pubkey, quota).await,
             admission_refusal,
         )?;
         self.replay(state, tenant).await
@@ -235,36 +249,6 @@ impl ProvenCaller {
             membership,
             super::relay_members::MembershipRefusal::auth_result,
         )
-    }
-}
-
-pub(crate) async fn enforce_http_admission(
-    state: &AppState,
-    tenant: &TenantContext,
-    pubkey: &nostr::PublicKey,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    let limit = state.auth.config().rate_limits.human_api_calls_per_min;
-    match crate::admission::check_principal(
-        state.admission_rate_limiter.as_ref(),
-        tenant,
-        pubkey,
-        LimitType::ApiCalls,
-        60,
-        limit,
-    )
-    .await
-    {
-        Ok(()) => Ok(()),
-        Err(crate::admission::AdmissionError::Exceeded { reset_in_secs }) => {
-            metrics::counter!("buzz_admission_rejections_total", "transport" => "http", "reason" => "quota", "bucket" => "api_calls").increment(1);
-            let reason = buzz_core::RelayRefusal::quota_exceeded(reset_in_secs).to_wire();
-            Err(api_error(StatusCode::TOO_MANY_REQUESTS, &reason))
-        }
-        Err(crate::admission::AdmissionError::Unavailable) => {
-            metrics::counter!("buzz_admission_rejections_total", "transport" => "http", "reason" => "unavailable", "bucket" => "api_calls").increment(1);
-            let reason = buzz_core::RelayRefusal::shared_admission_unavailable().to_wire();
-            Err(api_error(StatusCode::SERVICE_UNAVAILABLE, &reason))
-        }
     }
 }
 
@@ -1384,7 +1368,10 @@ async fn submit_event_authed(
 ) -> SubmitOutcome {
     // Admission and replay checks fire before body parse — a 429 or replay
     // reject on a malformed body must still be attributed.
-    if let Err(e) = caller.rate_limit_and_replay(state, tenant).await {
+    if let Err(e) = caller
+        .admit_and_replay(state, tenant, HttpQuota::Write)
+        .await
+    {
         return SubmitOutcome::Err {
             response: e.into_response(),
         };
@@ -1759,7 +1746,7 @@ async fn query_events_authed(
     caller: &mut ProvenCaller,
 ) -> Result<QueryAuthedResponse, Response> {
     caller
-        .rate_limit_and_replay(state, tenant)
+        .admit_and_replay(state, tenant, HttpQuota::Read)
         .await
         .map_err(IntoResponse::into_response)?;
     let pubkey = caller.pubkey;
@@ -2489,7 +2476,7 @@ async fn count_events_authed(
     caller: &mut ProvenCaller,
 ) -> Result<Json<Value>, Response> {
     caller
-        .rate_limit_and_replay(state, tenant)
+        .admit_and_replay(state, tenant, HttpQuota::Read)
         .await
         .map_err(IntoResponse::into_response)?;
     let pubkey = caller.pubkey;

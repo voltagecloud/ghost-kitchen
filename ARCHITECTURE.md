@@ -551,6 +551,15 @@ The subscriber uses a **dedicated** `redis::aio::PubSub` connection — not from
 
 **Rate limits:** `RedisRateLimiter` is a fixed-window counter (atomic `INCR` + `EXPIRE` Lua script) keyed by community, pubkey, and limit type. The relay applies it to WebSocket frames, persistable events per minute (separate human and agent limits), HTTP API calls, and GIF searches; limits come from `BUZZ_RATE_LIMIT_*`. A refused frame gets `rate-limited: quota exceeded`. If Redis cannot answer, admission fails closed with `rate-limited: shared admission unavailable`.
 
+HTTP admission uses a 60-second window per community and signing key. By default,
+all routes using the shared limiter draw from `BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN`
+(`api_calls`). Set `BUZZ_RATE_LIMIT_API_READS_PER_MIN` to move `POST /query` and
+`POST /count` together to `api_reads`. Set `BUZZ_RATE_LIMIT_API_WRITES_PER_MIN`
+to move `POST /events` to `api_writes`. Each override replaces the shared charge
+for its group. Set both to keep background reads and other API traffic from
+consuming the posting budget. Track rejections by the `bucket` label on
+`buzz_admission_rejections_total{transport="http"}`.
+
 **Does NOT:** store events. `PubSubManager` is not `Clone` — callers use `Arc<PubSubManager>`.
 
 ---
