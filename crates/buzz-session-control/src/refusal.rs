@@ -136,6 +136,8 @@ refusal_codes! {
     LaunchStoreFailed => "launch_store_failed",
     /// An owner-start payload is not a signed mention of the requested agent.
     InvalidStart => "invalid_start",
+    /// An opt-in staging test sandbox launch was refused by operator policy.
+    StagingTestDenied => "staging_test_denied",
     /// Client-side: the manager did not accept the request in time.
     ManagerUnavailable => "manager_unavailable",
     /// Client-side: the manager accepted the request but timed out before finishing.

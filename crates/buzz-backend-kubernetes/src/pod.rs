@@ -130,25 +130,37 @@ fn tools_container(cfg: &ProviderConfig, resources: &ResourceRequirements) -> Co
         working_dir: Some(WORKSPACE_PATH.to_string()),
         // No `env_from`: the per-attempt Secret holds the provider's
         // environment. Everything here is an explicit, non-secret value.
-        env: Some(vec![
-            env("HOME", WORKSPACE_PATH),
-            env("LANG", "C.UTF-8"),
-            env("PATH", TOOLS_PATH),
-            env("BUZZ_TOOLS_SOCKET", TOOLS_SOCKET_PATH),
-        ]),
+        env: Some({
+            let mut env_vars = vec![
+                env("HOME", WORKSPACE_PATH),
+                env("LANG", "C.UTF-8"),
+                env("PATH", TOOLS_PATH),
+                env("BUZZ_TOOLS_SOCKET", TOOLS_SOCKET_PATH),
+            ];
+            if let Some(profile) = &cfg.pod_options.staging_test_profile {
+                env_vars.push(profile.node_ca_env());
+            }
+            env_vars
+        }),
         resources: Some(resources.clone()),
-        volume_mounts: Some(vec![
-            VolumeMount {
-                name: WORKSPACE_VOLUME.to_string(),
-                mount_path: WORKSPACE_PATH.to_string(),
-                ..Default::default()
-            },
-            VolumeMount {
-                name: TOOLS_SOCKET_VOLUME.to_string(),
-                mount_path: TOOLS_SOCKET_DIR.to_string(),
-                ..Default::default()
-            },
-        ]),
+        volume_mounts: Some({
+            let mut mounts = vec![
+                VolumeMount {
+                    name: WORKSPACE_VOLUME.to_string(),
+                    mount_path: WORKSPACE_PATH.to_string(),
+                    ..Default::default()
+                },
+                VolumeMount {
+                    name: TOOLS_SOCKET_VOLUME.to_string(),
+                    mount_path: TOOLS_SOCKET_DIR.to_string(),
+                    ..Default::default()
+                },
+            ];
+            if let Some(profile) = &cfg.pod_options.staging_test_profile {
+                mounts.push(profile.ca_volume_mount());
+            }
+            mounts
+        }),
         security_context: Some(SecurityContext {
             run_as_user: Some(TOOLS_RUN_AS_UID),
             run_as_group: Some(RUN_AS_GID + 1),
@@ -353,6 +365,9 @@ pub fn build_pod(
                     ..Default::default()
                 });
             }
+            if let Some(profile) = &cfg.pod_options.staging_test_profile {
+                mounts.push(profile.ca_volume_mount());
+            }
             if cfg.pod_options.tool_isolation {
                 mounts.push(VolumeMount {
                     name: TOOLS_SOCKET_VOLUME.to_string(),
@@ -420,6 +435,9 @@ pub fn build_pod(
                     ..Default::default()
                 });
             }
+            if let Some(profile) = &cfg.pod_options.staging_test_profile {
+                env.push(profile.node_ca_env());
+            }
             (!env.is_empty()).then_some(env)
         },
         security_context: Some(SecurityContext {
@@ -459,6 +477,12 @@ pub fn build_pod(
     if let Some(key) = &cfg.claude_account {
         labels.insert(CLAUDE_ACCOUNT_LABEL.into(), key.clone());
     }
+    if let Some(profile) = &cfg.pod_options.staging_test_profile {
+        labels.insert(
+            crate::staging_test::STAGING_TEST_PROFILE_LABEL.into(),
+            profile.label_value().into(),
+        );
+    }
     Pod {
         metadata: ObjectMeta {
             name: Some(identity.pod_name()),
@@ -492,6 +516,16 @@ pub fn build_pod(
             // service account selects a scheduling/RBAC identity and MUST NOT
             // re-enable token mounting.
             automount_service_account_token: Some(false),
+            enable_service_links: cfg
+                .pod_options
+                .staging_test_profile
+                .is_some()
+                .then_some(false),
+            host_aliases: cfg
+                .pod_options
+                .staging_test_profile
+                .as_ref()
+                .map(crate::staging_test::StagingTestProfile::host_aliases),
             service_account_name: cfg.service_account.clone(),
             security_context: Some(PodSecurityContext {
                 run_as_non_root: Some(true),
@@ -554,6 +588,9 @@ pub fn build_pod(
                         }),
                         ..Default::default()
                     });
+                }
+                if let Some(profile) = &cfg.pod_options.staging_test_profile {
+                    volumes.push(profile.ca_volume());
                 }
                 if cfg.pod_options.tool_isolation {
                     volumes.push(Volume {

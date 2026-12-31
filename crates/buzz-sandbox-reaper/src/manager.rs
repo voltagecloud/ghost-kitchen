@@ -89,6 +89,8 @@ pub struct Developer {
     /// Optional trusted job controller pubkey (distinct from `owner`) allowed
     /// to bind scoped NIP-JE grants via `Op::JobBind`.
     pub job_controller: Option<PublicKey>,
+    /// Optional opt-in Staging Tester sandbox policy (`LDEV-169`), disabled by default.
+    pub staging_test: Option<crate::staging_test::Policy>,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +160,9 @@ struct DeveloperEntry {
     /// Optional trusted job controller pubkey (64 lowercase hex, distinct from `owner_pubkey`).
     #[serde(default)]
     job_controller_pubkey: Option<String>,
+    /// Optional opt-in Staging Tester sandbox policy (`LDEV-169`), disabled by default.
+    #[serde(default)]
+    staging_test: Option<crate::staging_test::Config>,
 }
 
 /// Why the manager configuration was refused. Names fields, never values.
@@ -369,6 +374,13 @@ impl ManagerConfig {
                     return Err(invalid("deny_only.service_account"));
                 }
             }
+            let staging_test = match developer.staging_test {
+                Some(cfg) => Some(
+                    crate::staging_test::Policy::validate(cfg, owner, job_controller)
+                        .map_err(invalid)?,
+                ),
+                None => None,
+            };
             let entry = Developer {
                 id: id.clone(),
                 owner,
@@ -377,6 +389,7 @@ impl ManagerConfig {
                 region,
                 deny_only: developer.deny_only,
                 job_controller,
+                staging_test,
             };
             if developers.insert(owner, entry.clone()).is_some() {
                 return Err(ManagerConfigError::DuplicateOwner { developer: id });
@@ -819,8 +832,13 @@ impl Work {
                 mut target,
                 developer,
             } => {
-                let (client, namespace) = match target.as_managed() {
-                    Some(managed) => (managed.client.clone(), managed.namespace.to_owned()),
+                let (client, namespace, owner, agent) = match target.as_managed() {
+                    Some(managed) => (
+                        managed.client.clone(),
+                        managed.namespace.to_owned(),
+                        managed.owner,
+                        managed.agent,
+                    ),
                     None => {
                         return refusal(
                             ErrorCode::InvalidStart,
@@ -828,6 +846,33 @@ impl Work {
                         );
                     }
                 };
+                if let Some(profile_name) = start.staging_test_profile() {
+                    let (channel, thread_root) = start.conversation();
+                    let authorized = match crate::staging_test::authorize(
+                        manager,
+                        &developer,
+                        owner,
+                        agent,
+                        profile_name,
+                        channel,
+                        thread_root,
+                    )
+                    .await
+                    {
+                        Ok(authorized) => authorized,
+                        Err(error) => return error,
+                    };
+                    let mut launch = match start.request_staging_test(client, &namespace).await {
+                        Ok(launch) => launch,
+                        Err(error) => return error,
+                    };
+                    if let Err(error) = authorized.apply(&mut launch.request, &mut target) {
+                        return error;
+                    }
+                    let response =
+                        response_value(&provider::run_owned(launch.request, target).await);
+                    return manager.finish_start(&developer, response).await;
+                }
                 let mut launch = match start
                     .request(client, &namespace, &manager.config.routing)
                     .await

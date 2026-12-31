@@ -178,6 +178,10 @@ pub struct PodOptions {
     /// Explicit EKS web identity for the agent, keyed by namespace/service account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eks_irsa: Option<crate::irsa::Config>,
+    /// Opt-in Staging Tester sandbox profile (`LDEV-169`). Only the session
+    /// manager may inject this on an explicitly owner-authorized launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_test_profile: Option<crate::staging_test::StagingTestProfile>,
 }
 
 impl PodOptions {
@@ -504,6 +508,40 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
             || pod_options.enable_subagents
         {
             return Err("invalid Codex account launch configuration".into());
+        }
+    }
+
+    if let Some(profile) = &pod_options.staging_test_profile {
+        profile
+            .validate()
+            .map_err(|e| format!("provider_config.pod_options.staging_test_profile: {e}"))?;
+        if service_account.as_deref() != Some(profile.service_account()) {
+            return Err(format!(
+                "provider_config.pod_options.staging_test_profile requires provider_config.service_account={:?}",
+                profile.service_account()
+            ));
+        }
+        if pod_options.priority_class_name.as_deref() != Some(profile.priority_class_name()) {
+            return Err(format!(
+                "provider_config.pod_options.staging_test_profile requires provider_config.pod_options.priority_class_name={:?}",
+                profile.priority_class_name()
+            ));
+        }
+        if pod_options.eks_irsa.is_some()
+            || pod_options.enable_subagents
+            || pod_options.profile_secret_name.is_some()
+            || pod_options.git_mirror_claim.is_some()
+            || !pod_options.brain_reader_accounts.is_empty()
+            || claude_account.is_some()
+            || gemini_account.is_some()
+            || codex_account.is_some()
+        {
+            return Err(
+                "provider_config.pod_options.staging_test_profile cannot be combined with \
+                 eks_irsa, enable_subagents, profile_secret_name, git_mirror_claim, \
+                 brain_reader_accounts, or routed work accounts"
+                    .into(),
+            );
         }
     }
 

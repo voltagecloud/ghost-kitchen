@@ -49,6 +49,7 @@ mod serve;
 mod server;
 mod shared_budget;
 mod shared_tasks;
+mod staging_test;
 mod swarm;
 mod usage;
 mod work_accounts;

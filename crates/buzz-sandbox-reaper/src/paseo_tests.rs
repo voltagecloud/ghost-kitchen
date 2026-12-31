@@ -404,6 +404,7 @@ async fn registrations_without_annotations_are_listed_and_invalid_ones_are_skipp
         region: String::new(),
         deny_only: None,
         job_controller: None,
+        staging_test: None,
     };
     let relay = "wss://relay.example.invalid";
     let owner = Keys::parse(&"33".repeat(32)).unwrap().public_key();

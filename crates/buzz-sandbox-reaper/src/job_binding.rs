@@ -757,6 +757,7 @@ mod tests {
             region: "us-west-2".into(),
             deny_only: None,
             job_controller: Some(controller.public_key()),
+            staging_test: None,
         };
         let bind_req_1 = JobBindRequest {
             agent: agent.public_key(),
@@ -884,6 +885,7 @@ mod tests {
             region: "us-west-2".into(),
             deny_only: None,
             job_controller: Some(controller.public_key()),
+            staging_test: None,
         };
         for account_field in [
             None,
@@ -1114,6 +1116,7 @@ mod tests {
             region: "us-west-2".into(),
             deny_only: None,
             job_controller: Some(controller.public_key()),
+            staging_test: None,
         };
         let deploy_req: Request = serde_json::from_value(json!({
             "op": "deploy",
@@ -1296,6 +1299,7 @@ mod tests {
             region: "us-west-2".into(),
             deny_only: None,
             job_controller: Some(controller.public_key()),
+            staging_test: None,
         };
         let deploy_req: Request = serde_json::from_value(json!({
             "op": "deploy",
