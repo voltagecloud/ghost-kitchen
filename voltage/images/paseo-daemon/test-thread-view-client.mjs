@@ -584,6 +584,55 @@ test("pill: Reply in the roster closes it and puts @agent in the tab's composer"
   assert.deepEqual([inserted, focused, closed()], [["@Tyr "], 1, 1]);
 });
 
+test("pill: choices are editable drafts only for a current question the member owes", async (t) => {
+  const now = clock(t);
+  const inserted = [];
+  globalThis.threadViewComposers = { session: [{ prompt: "", insertText: (text) => inserted.push(text), focus: async () => {} }] };
+  t.after(() => { delete globalThis.threadViewComposers; });
+  const thread = meetingThread(now);
+  thread.agents[0].text = "Rollout? A) Small group (recommended) B) Everyone C) Wait";
+  const view = await pillOf(t);
+  await view.set(thread, now * 1000);
+  await view.open();
+  const tap = (name) => act(async () => { view.button(name).props.onPress(); });
+  await tap("Review answers for Tyr");
+  assert.ok(view.button("Draft reply to Tyr · A · Small group · Recommended"));
+  assert.ok(view.button("Draft reply to Tyr · C · Wait"));
+  assert.ok(view.button("Write my own reply to Tyr"));
+  assert.deepEqual(inserted, []);
+  await tap("Draft reply to Tyr · B · Everyone");
+  assert.deepEqual(inserted, ["@Tyr Everyone"]);
+  assert.equal(view.closed(), 1);
+  for (const options of [{ role: () => "guest" }, { canPost: false }, { viewer: graham }]) {
+    const denied = await pillOf(t, options);
+    await denied.set(thread, now * 1000);
+    await denied.open();
+    assert.equal(denied.button("Review answers for Tyr"), null);
+  }
+});
+
+test("pill: writing a custom answer preserves the draft and a changed question closes the old choices", async (t) => {
+  const now = clock(t);
+  const inserted = [];
+  globalThis.threadViewComposers = { session: [{ prompt: "My draft", insertText: (text) => inserted.push(text), focus: async () => {} }] };
+  t.after(() => { delete globalThis.threadViewComposers; });
+  const view = await pillOf(t);
+  const thread = meetingThread(now);
+  thread.agents[0].text = "Format? 1. CSV 2. JSON";
+  await view.set(thread, now * 1000);
+  await view.open();
+  const tap = (name) => act(async () => { view.button(name).props.onPress(); });
+  await tap("Review answers for Tyr");
+  assert.ok(view.button("Draft reply to Tyr · 1 · CSV"));
+  const changed = meetingThread(now);
+  changed.agents[0].text = "Region? 1. West 2. East";
+  await view.set(changed, now * 1000);
+  assert.equal(view.button("Draft reply to Tyr · 1 · CSV"), null);
+  await tap("Review answers for Tyr");
+  await tap("Write my own reply to Tyr");
+  assert.deepEqual(inserted, [" @Tyr "]);
+});
+
 test("pill: a tapped mention leads, and another owner's question never says you", async (t) => {
   const now = clock(t);
   const mention = {

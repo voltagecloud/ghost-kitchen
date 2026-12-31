@@ -6,6 +6,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { channelMembers, channelViewerRole, threadControl, threadState, type ActivitySnapshot, type InboxSnapshot, type ThreadSummary } from "../shared/contracts";
 import { memberUri, mentionOptions, mentionText } from "../shared/threads.mjs";
+import { questionChoices } from "../shared/question-choices.mjs";
 import { personColor } from "../shared/colors.mjs";
 import {
   PAUSE_HELP, STALE_AFTER_SECS, VERIFY_MS, agentLine, pauseControl, pillStatus, questionLead, statusModel, verifyControl, visibility,
@@ -225,6 +226,29 @@ export function contributeThreadPill(client: PluginClientContext, useActivity: (
     return { goals: visibleGoals, route, key, roster, role, model, control, phase, reason, lastResumeAt: lastResume.get(key) ?? null, nowSecs };
   }
 
+  function QuestionReplies({ text, name, colors, draft }: {
+    text: string; name: string; colors: Colors; draft: (answer?: string) => void;
+  }) {
+    const [review, setReview] = useState(false);
+    const choices = questionChoices(text);
+    if (!choices.length) return (
+      <Button label="Reply" name={`Reply to ${name}`} hint={`Closes this and mentions ${name} in the composer`}
+        colors={colors} onPress={() => draft()} />
+    );
+    if (!review) return (
+      <Button label="Review answers" name={`Review answers for ${name}`} colors={colors} onPress={() => setReview(true)} />
+    );
+    return <View style={{ gap: 6 }}>
+      <Text style={[styles.small, { color: colors.foregroundMuted }]}>Choose a draft to edit in the composer.</Text>
+      {choices.map(({ label, answer, recommended }) => {
+        const title = label + " · " + answer + (recommended ? " · Recommended" : "");
+        return <Button key={label} label={title} name={`Draft reply to ${name} · ${title}`}
+          colors={colors} primary={recommended} onPress={() => draft(answer)} />;
+      })}
+      <Button label="Write my own" name={`Write my own reply to ${name}`} colors={colors} onPress={() => draft()} />
+    </View>;
+  }
+
   function Button({ label, name, hint, onPress, colors, primary, danger, disabled, testID }: {
     label: string; name?: string; hint?: string; onPress: () => void; colors: Colors; primary?: boolean; danger?: boolean; disabled?: boolean; testID?: string;
   }) {
@@ -260,13 +284,13 @@ export function contributeThreadPill(client: PluginClientContext, useActivity: (
       const quiet = model.source !== "snapshot";
       const fg = { color: colors.foreground };
       const muted = { color: colors.foregroundMuted };
-      const reply = async (pubkey: string) => {
+      const reply = async (pubkey: string, answer = "") => {
         setReplyError(null);
         const [composer] = composers;
         if (!composer) { setReplyError("This Paseo app cannot reach the composer."); return; }
         try {
           const target = roster?.options.find((option) => option.id === pubkey)?.text ?? memberUri(pubkey);
-          composer.insertText(mentionText(target, composer.prompt));
+          composer.insertText(mentionText(target, composer.prompt) + answer);
           close();
           await composer.focus();
         } catch (error) { setReplyError(error instanceof Error ? error.message : String(error)); }
@@ -309,13 +333,14 @@ export function contributeThreadPill(client: PluginClientContext, useActivity: (
             <View key={question.id} testID="buzz-thread-question"
               style={[styles.question, { borderLeftColor: personColor(question.asker.owner ?? question.asker.pubkey, colors, colors.border),
                 backgroundColor: question.focused ? colors.surface2 : undefined }]}>
-              <View style={styles.grow}>
+              <View>
                 <Text style={[styles.lead, fg]}>{questionLead(question)}{question.focused ? <Text style={muted}> · from your mention</Text> : null}</Text>
                 <Text style={[styles.line, fg]}>{question.text}</Text>
               </View>
               {question.owes.you && model.canPost ? (
-                <Button label="Reply" name={`Reply to ${question.asker.name}`} hint={`Closes this and mentions ${question.asker.name} in the composer`}
-                  colors={colors} onPress={() => { void reply(question.asker.pubkey); }} />
+                <QuestionReplies key={JSON.stringify([key,question.id,question.eventId,question.text,question.at])}
+                  text={model.fresh.stale ? "" : question.text} name={question.asker.name} colors={colors}
+                  draft={(answer) => { void reply(question.asker.pubkey, answer); }} />
               ) : null}
             </View>
           ))}
@@ -379,7 +404,7 @@ const styles = StyleSheet.create({
   small: { fontSize: 12, lineHeight: 16 },
   lead: { fontSize: 13, lineHeight: 18, fontWeight: "600" },
   indent: { paddingLeft: 14 },
-  question: { flexDirection: "row", alignItems: "center", gap: 8, borderLeftWidth: 3, paddingLeft: 8, paddingVertical: 4, borderRadius: 4 },
+  question: { gap: 8, borderLeftWidth: 3, paddingLeft: 8, paddingVertical: 4, borderRadius: 4 },
   person: { gap: 2 },
   pause: { borderWidth: 1, borderRadius: 8, padding: 8, gap: 6 },
   button: { minHeight: 44, minWidth: 44, borderWidth: 1, borderRadius: 7, paddingHorizontal: 12, justifyContent: "center", alignSelf: "flex-start" },
