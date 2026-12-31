@@ -29,7 +29,7 @@ use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::{Event, EventSource, ObjectReference, Pod};
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::core::{DynamicObject, ObjectMeta};
-use kube::runtime::{watcher, WatchStreamExt};
+use kube::runtime::{metadata_watcher, watcher, WatchStreamExt};
 use kube::Client;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -58,8 +58,7 @@ const _: () = assert!(PASS_DEADLINE.as_secs() * 2 <= crate::server::MIN_WINDOW.a
 /// as after a restart).
 const MAX_RECEIPTS: usize = 256;
 
-/// Bound on one Sandbox list response (see `list_sandboxes`).
-const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
+mod inventory;
 
 /// The kubelet caps termination messages at 4 KiB; anything larger is not one.
 const MAX_RECEIPT_BYTES: usize = 4096;
@@ -155,6 +154,15 @@ pub struct Summary {
     pub active_oldest_uptime_seconds: u64,
     /// Sessions/tombstones with a confirmed checkpoint observed in this pass.
     pub checkpoint_objects_observed: u64,
+}
+
+impl Summary {
+    fn retained(&mut self, sandbox: &DynamicObject) {
+        *self.states.entry("ended").or_default() += 1;
+        if annotation(sandbox, CHECKPOINT).is_some_and(is_checkpoint_key) {
+            self.checkpoint_objects_observed += 1;
+        }
+    }
 }
 
 /// Non-negative whole seconds elapsed between `created` and `end`, computed
@@ -303,9 +311,11 @@ pub async fn run_namespace<S: CheckpointStore>(
     let mut receipts = watcher(pods, watcher::Config::default().labels(&pod_selector()))
         .default_backoff()
         .boxed();
-    let mut sandboxes = watcher(
+    let mut sandboxes = metadata_watcher(
         reconciler.sandboxes(&name),
-        watcher::Config::default().labels(&selector()),
+        watcher::Config::default()
+            .labels(&selector())
+            .page_size(inventory::PAGE_SIZE),
     )
     .default_backoff()
     .boxed();
@@ -372,52 +382,6 @@ impl<S: CheckpointStore> Reconciler<S> {
         Api::namespaced_with(self.client.clone(), namespace, &sandbox_resource())
     }
 
-    /// List managed Sandboxes and return the apiserver clock from the same
-    /// response (quorum read: resourceVersion unset).
-    ///
-    /// Neither this list nor the Pod list is paginated: decisions need the
-    /// complete set, and one developer namespace holds that developer's
-    /// sessions plus tombstones for 30 days, far below a page of objects. A
-    /// count limit would either truncate (unsafe) or stop all reaping,
-    /// including tombstone expiry, exactly when the namespace is largest. The
-    /// body read is still byte-bounded, failing the pass rather than reading
-    /// without limit.
-    async fn list_sandboxes(
-        &self,
-        namespace: &str,
-    ) -> Result<(Vec<DynamicObject>, Option<DateTime<Utc>>), String> {
-        let url = format!("/apis/agents.x-k8s.io/v1beta1/namespaces/{namespace}/sandboxes");
-        let request = kube::core::Request::new(url)
-            .list(&ListParams::default().labels(&selector()))
-            .map_err(|e| format!("build Sandbox list: {e}"))?;
-        let (parts, body) = request.into_parts();
-        let response = self
-            .client
-            .send(http::Request::from_parts(parts, body.into()))
-            .await
-            .map_err(|e| format!("list Sandboxes in {namespace}: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "list Sandboxes in {namespace}: HTTP {}",
-                response.status()
-            ));
-        }
-        let now = response
-            .headers()
-            .get(http::header::DATE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| DateTime::parse_from_rfc2822(v).ok())
-            .map(|v| v.with_timezone(&Utc));
-        let body = http_body_util::Limited::new(response.into_body(), MAX_LIST_BYTES);
-        let bytes = http_body_util::BodyExt::collect(body)
-            .await
-            .map_err(|e| format!("read Sandbox list: {e}"))?
-            .to_bytes();
-        let list: kube::core::ObjectList<DynamicObject> =
-            serde_json::from_slice(&bytes).map_err(|e| format!("decode Sandbox list: {e}"))?;
-        Ok((list.items, now))
-    }
-
     /// One loop pass: liveness is recorded when it starts, readiness when it
     /// succeeds within [`PASS_DEADLINE`].
     pub async fn pass_with_deadline(
@@ -448,10 +412,8 @@ impl<S: CheckpointStore> Reconciler<S> {
         config: &Namespace,
         memory: &mut Memory,
     ) -> Result<Summary, String> {
-        let (sandboxes, now) = self.list_sandboxes(namespace).await?;
-        // The apiserver clock is the only clock: a skewed local clock must
-        // never age a session into a tombstone or a deletion.
-        let now = now.ok_or("apiserver response carried no usable Date; skipping pass")?;
+        let mut summary = Summary::default();
+        let (sandboxes, now) = self.list_sandboxes(namespace, config, &mut summary).await?;
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
         let listed = pods
             .list(&ListParams::default().labels(&pod_selector()))
@@ -465,7 +427,6 @@ impl<S: CheckpointStore> Reconciler<S> {
             .into_iter()
             .filter_map(|pod| Some((pod.metadata.name.clone()?, pod)))
             .collect();
-        let mut summary = Summary::default();
         let mut failures = 0;
         let mut live = HashSet::new();
         let mut bound_pods = HashSet::new();
@@ -538,6 +499,11 @@ impl<S: CheckpointStore> Reconciler<S> {
                 .await
             {
                 Ok(()) => {
+                    // A conflict can re-read a peer's new tombstone.
+                    if matches!(state, State::Ended { expired: false }) {
+                        summary.retained(&sandbox);
+                        return Ok(());
+                    }
                     *summary.states.entry(state_label(&state)).or_default() += 1;
                     if matches!(state, State::Active) {
                         let secs = uptime_seconds(observation.created, now).unwrap_or(0);
@@ -546,17 +512,11 @@ impl<S: CheckpointStore> Reconciler<S> {
                         summary.active_oldest_uptime_seconds =
                             summary.active_oldest_uptime_seconds.max(secs);
                     }
-                    let has_confirmed_checkpoint = match (&state, &action) {
-                        (State::Ended { expired: false }, _) => {
-                            annotation(&sandbox, CHECKPOINT).is_some_and(is_checkpoint_key)
-                        }
-                        (
-                            _,
-                            Action::Tombstone {
-                                source: Some(_), ..
-                            },
-                        ) => true,
-                        (_, Action::Hold { .. }) => evidence.has_confirmed_checkpoint(),
+                    let has_confirmed_checkpoint = match &action {
+                        Action::Tombstone {
+                            source: Some(_), ..
+                        } => true,
+                        Action::Hold { .. } => evidence.has_confirmed_checkpoint(),
                         _ => false,
                     };
                     if has_confirmed_checkpoint {

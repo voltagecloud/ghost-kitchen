@@ -1550,8 +1550,14 @@ keys (`buzz-backend-kubernetes` library, `lifecycle.rs`):
 | `sandbox.voltage.cloud/checkpoint` | an S3 key that the reaper confirmed exists (see `checkpoint-source`), `missing`, or `unconfigured` |
 | `sandbox.voltage.cloud/recovered-from` | the generation of the tombstone that a recovered session replaced |
 
-The reaper classifies each Sandbox on every pass. All timers use the
-apiserver `Date` header, not the reaper's clock. The 24-hour hold of a
+The reaper lists each namespace in pages of 128 Sandboxes. It reads metadata
+and `spec.operatingMode`, counts retained tombstones and releases their memory before
+fetching the next page. It keeps records that need Pod checks or actions
+until the entire snapshot has arrived. If a continuation expires or the
+snapshot version changes, the pass fails before any writes or timer pruning.
+The next pass starts from the first page.
+
+All timers use the first page's apiserver `Date` header. The 24-hour hold of a
 Completed session starts when the reaper first sees it Completed, not at the
 container's `finishedAt` (the node clock writes that value). A reaper restart
 starts the hold again; this only delays the tombstone.
