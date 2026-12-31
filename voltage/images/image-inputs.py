@@ -26,7 +26,11 @@ SCCACHE_WRAPPER = "scripts/with-sccache.sh"
 # own: files that only this image reads. packages: Cargo packages it builds.
 IMAGES = {
     "agent": {
-        "own": ["voltage/images/buzz-agent/**", SCCACHE_WRAPPER],
+        "own": [
+            "voltage/images/buzz-agent/**",
+            "voltage/images/paseo-daemon/seccomp.mjs",
+            SCCACHE_WRAPPER,
+        ],
         # buzz-agent embeds this file at compile time.
         "rust_extra": ["scripts/model-capabilities.json"],
         "packages": ["sprig"],

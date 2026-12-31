@@ -54,7 +54,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates curl git gh gnupg openssh-client socat tini \
         build-essential clang cmake mold pkg-config libssl-dev protobuf-compiler \
         python3 python3-venv python3-pip python3-tomli-w golang-go postgresql-client sqlite3 \
-        jq unzip time procps just awscli ffmpeg bubblewrap \
+        jq unzip time procps just awscli ffmpeg bubblewrap mkcert libnss3-tools \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 agent \
     && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/agent agent
@@ -168,6 +168,10 @@ RUN install -d -m 0755 /opt/playwright "$PLAYWRIGHT_BROWSERS_PATH" \
         5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f en_US-lessac-medium.onnx \
         efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0 en_US-lessac-medium.onnx.json \
         | sha256sum -c -
+# Keep the offline Docker test on the same architecture-specific profile as
+# the staging node installer. The runtime only uses the profile set by kubelet.
+RUN --mount=type=bind,source=voltage/images/paseo-daemon/seccomp.mjs,target=/tmp/seccomp.mjs \
+    node /tmp/seccomp.mjs /opt/playwright/seccomp
 COPY voltage/images/buzz-agent/checkpoint-gitleaks.toml /opt/agent-tools/checkpoint-gitleaks.toml
 WORKDIR /opt/buzz-runtimes
 COPY voltage/images/buzz-agent/package.json voltage/images/buzz-agent/package-lock.json ./
@@ -199,6 +203,7 @@ COPY --chmod=0755 voltage/images/buzz-agent/checkpoint.py /usr/local/bin/buzz-ag
 COPY --chmod=0755 voltage/images/buzz-agent/review.py /usr/local/bin/buzz-agent-review
 COPY --chmod=0755 voltage/images/buzz-agent/heavy.py /usr/local/bin/buzz-heavy
 COPY --chmod=0755 voltage/images/buzz-agent/worker.py /usr/local/bin/buzz-agent-worker
+COPY --chmod=0755 voltage/images/buzz-agent/browser-check.cjs /usr/local/bin/buzz-browser-check
 COPY --chmod=0755 voltage/images/buzz-agent/subagent.py /usr/local/bin/buzz-subagent
 COPY --chmod=0644 voltage/images/buzz-agent/buzz_job.py /usr/local/bin/buzz_job.py
 # COPY --chmod also sets the mode of a directory it creates, so create this one first:
