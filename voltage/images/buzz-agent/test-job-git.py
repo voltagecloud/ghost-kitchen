@@ -1,8 +1,10 @@
 """Offline integration test with a disposable signing key, private bare origin and isolated checkout."""
+import contextlib
 import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 from unittest.mock import patch
@@ -24,6 +26,21 @@ def refused(fn, *args):
 
 def git(path, *args):
     return subprocess.check_output(['git', '-C', path, *args], stderr=subprocess.DEVNULL)
+
+
+@contextlib.contextmanager
+def capture_job_git_sleeps():
+    sleeps = []
+
+    class TimeProxy:
+        def sleep(self, seconds):
+            sleeps.append(seconds)
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    with patch.dict(Forge.confirm_push.__globals__, {'time': TimeProxy()}):
+        yield sleeps
 
 
 class Local(Forge):
@@ -139,13 +156,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert after_push[:2] == [update['head'], update['head']]
 
     expected = (31, forge.branch, second, update['head'])
-    with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=(forge.branch, second)):
+    with capture_job_git_sleeps() as sleeps, patch.object(forge, 'pull', return_value=(forge.branch, second)):
         refused(forge.confirm_push, *expected)
-        assert sleep.call_count == 3
+        assert sleeps == [0.5, 1, 2]
     for changed in [(forge.branch, original), ('order-up/other', second)]:
-        with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=changed):
+        with capture_job_git_sleeps() as sleeps, patch.object(forge, 'pull', return_value=changed):
             refused(forge.confirm_push, *expected)
-            sleep.assert_not_called()
+            assert sleeps == []
 
     assert git(remote, 'rev-parse', 'main').decode().strip() == original
     pr = forge.api('repos/org/project/pulls/31')
@@ -256,7 +273,166 @@ with tempfile.TemporaryDirectory() as tmp:
     git(remote, 'update-ref', 'refs/heads/main', original, start)
     published = publish(pinned, root / 'continued', start, 31)
     assert published['branch'] == pin['branch'] and published['head'] != start
-    refused(dispatch, pinned, dict(action='checkout', pr=31))
+    # Original launch pin and policy base remain immutable; only the trusted
+    # live expected tip advances after confirmation.
+    assert dict(pinned.revision) == pin and pinned.revision['head'] == start
+    assert pinned.policy_base == original and pinned.revision_head == published['head']
+    try:
+        pinned.revision['head'] = published['head']
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('revision pin was mutable')
+
+    # Independent fresh helper (daemon restart) with the original stale grant
+    # still refuses every action once the remote head has moved.
+    restarted_dir = root / 'pinned-restarted'
+    restarted_dir.mkdir()
+    restarted = OpenPrLocal(restarted_dir, revision)
+    restarted.remote, restarted.url = remote, remote.as_uri()
+    for action in ('status', 'checkout', 'publish'):
+        refused(dispatch, restarted, dict(action=action, pr=31))
+
+    # Stale local checkout (still at start) is refused on follow-up publish.
+    (root / 'continued' / 'stale.txt').write_text('stale')
+    git(root / 'continued', 'add', 'stale.txt')
+    refused(dispatch, pinned, dict(action='publish', pr=31, parent=start,
+            tree=git(root / 'continued', 'write-tree').decode().strip(),
+            message='test: stale parent', body=''),
+            git(root / 'continued', 'diff', '--cached', '--binary', 'HEAD'))
+    assert git(remote, 'rev-parse', pin['branch']).decode().strip() == published['head']
+    assert pinned.revision_head == published['head']
+
+    # Wrong PR / missing PR / wrong branch remain refused after push 1 confirmed.
+    for action in ('status', 'checkout', 'publish'):
+        refused(dispatch, pinned, dict(action=action, pr=32))
+        if action != 'status':
+            refused(dispatch, pinned, dict(action=action))
+        wrong_branch = dict(open_pr, head=dict(open_pr['head'], ref=revision['branch'], sha=published['head']))
+        with patch.object(pinned, 'api', side_effect=[wrong_branch, {'id': 23}]):
+            refused(dispatch, pinned, dict(action=action, pr=31))
+
+    # Follow-up status and fresh-directory checkout see the first confirmed head.
+    status_after_1, _ = dispatch(pinned, dict(action='status', pr=31))
+    assert status_after_1['head'] == published['head']
+    second_start = checkout(pinned, root / 'continued-2', 31)
+    assert second_start == published['head']
+
+    # Protected path on a later push is still blocked against original policy_base.
+    (root / 'continued-2' / 'AGENTS.md').write_text('forbidden later edit')
+    git(root / 'continued-2', 'add', 'AGENTS.md')
+    with patch.object(pinned, 'git', wraps=pinned.git) as calls:
+        refused(dispatch, pinned, dict(action='publish', pr=31, parent=second_start,
+                tree=git(root / 'continued-2', 'write-tree').decode().strip(),
+                message='docs: forbidden', body=''),
+                git(root / 'continued-2', 'diff', '--cached', '--binary', 'HEAD'))
+        assert not any(c.args[0] in ('commit-tree', 'push') for c in calls.call_args_list)
+    git(root / 'continued-2', 'reset', '--hard', 'HEAD')
+    assert git(remote, 'rev-parse', pin['branch']).decode().strip() == published['head']
+
+    # Lease race (deletion and rewind) on the follow-up push fails safely and
+    # does not advance revision_head.
+    git(remote, 'update-ref', 'refs/heads/main', second_start, original)
+    for replacement in (None, start):
+        def race2(*args, **kwargs):
+            if args[0] == 'push':
+                if replacement is None:
+                    git(remote, 'update-ref', '-d', push_ref, second_start)
+                else:
+                    git(remote, 'update-ref', push_ref, replacement, second_start)
+            return original_git(*args, **kwargs)
+
+        with patch.object(pinned, 'git', side_effect=race2):
+            refused(publish, pinned, root / 'continued-2', second_start, 31)
+        assert git(remote, 'for-each-ref', '--format=%(objectname)', push_ref).decode().strip() == (replacement or '')
+        assert pinned.revision_head == second_start
+        git(remote, 'update-ref', push_ref, second_start)
+    git(remote, 'update-ref', 'refs/heads/main', original, second_start)
+
+    # Second sequential signed fast-forward publish in the same live revision.
+    published_2 = publish(pinned, root / 'continued-2', second_start, 31)
+    assert published_2['branch'] == pin['branch'] and published_2['head'] != second_start
+    assert git(remote, 'rev-parse', published_2['head'] + '^').decode().strip() == published['head']
+    assert git(remote, 'rev-parse', published['head'] + '^').decode().strip() == start
+    assert git(remote, 'rev-parse', pin['branch']).decode().strip() == published_2['head']
+    status_after_2, _ = dispatch(pinned, dict(action='status', pr=31))
+    assert status_after_2['head'] == published_2['head']
+    assert dict(pinned.revision) == pin and pinned.policy_base == original
+
+    # Ambiguous/failed confirmation after git push must NOT advance revision_head
+    # or adopt the unconfirmed remote SHA on subsequent calls.
+    third_start = checkout(pinned, root / 'continued-3', 31)
+    assert third_start == published_2['head']
+    (root / 'continued-3' / 'sample').write_bytes(b'ambiguous-confirm')
+    git(root / 'continued-3', 'add', 'sample')
+    ambig_req = dict(action='publish', pr=31, parent=third_start,
+                     tree=git(root / 'continued-3', 'write-tree').decode().strip(),
+                     message='test: ambiguous confirmation', body='')
+    ambig_patch = git(root / 'continued-3', 'diff', '--cached', '--binary', 'HEAD')
+    pinned_pull = pinned.pull
+
+    def stale_after_push(number):
+        branch, head = pinned_pull(number)
+        if head != third_start:
+            return branch, third_start
+        return branch, head
+
+    real_sleep = time.sleep
+    with capture_job_git_sleeps() as sleeps, \
+            patch.object(pinned, 'git', wraps=pinned.git) as git_calls, \
+            patch.object(pinned, 'pull', stale_after_push):
+        assert time.sleep is real_sleep
+        # Unrelated subprocess.run(..., timeout=...) waits poll via stdlib time.sleep;
+        # they must not pollute job-git's confirmation backoff recording.
+        subprocess.run([sys.executable, '-I', '-c', 'import time; time.sleep(0.02)'], check=True, timeout=5)
+        refused(dispatch, pinned, ambig_req, ambig_patch)
+        assert sleeps == [0.5, 1, 2]
+        assert [c.args[0] for c in git_calls.call_args_list].count('push') == 1
+    unconfirmed_head = git(remote, 'rev-parse', pin['branch']).decode().strip()
+    assert unconfirmed_head != third_start
+    assert pinned.revision_head == third_start
+    for action in ('status', 'checkout', 'publish'):
+        refused(dispatch, pinned, dict(action=action, pr=31))
+    # Restore branch to confirmed head before testing draft PR revision and external writer.
+    git(remote, 'update-ref', push_ref, published_2['head'])
+
+    # Existing draft PR in a pr-revise job also supports sequential signed updates,
+    # and refuses another writer's commit or an expired grant.
+    draft_pin = dict(number=31, branch=open_forge.branch, head=published_2['head'])
+    draft_rev = dict(revision, revision=draft_pin)
+    draft_pinned_dir = root / 'draft-pinned'
+    draft_pinned_dir.mkdir()
+    draft_pinned = Local(draft_pinned_dir, draft_rev)
+    draft_pinned.remote, draft_pinned.url = remote, remote.as_uri()
+    d1_start = checkout(draft_pinned, root / 'draft-rev-1', 31)
+    assert d1_start == published_2['head']
+    d1_pub = publish(draft_pinned, root / 'draft-rev-1', d1_start, 31)
+    d2_start = checkout(draft_pinned, root / 'draft-rev-2', 31)
+    assert d2_start == d1_pub['head']
+    d2_pub = publish(draft_pinned, root / 'draft-rev-2', d2_start, 31)
+    assert git(remote, 'rev-parse', d2_pub['head'] + '^').decode().strip() == d1_pub['head']
+    assert git(remote, 'rev-parse', d1_pub['head'] + '^').decode().strip() == published_2['head']
+    assert dict(draft_pinned.revision) == draft_pin and draft_pinned.revision_head == d2_pub['head']
+
+    # Another writer pushes directly to the remote branch (even with same author).
+    outsider = root / 'outsider'
+    git(root, 'clone', '--branch', draft_pin['branch'], str(remote), str(outsider))
+    (outsider / 'outside.txt').write_text('external write\n')
+    git(outsider, 'add', 'outside.txt')
+    git(outsider, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+        '-c', 'commit.gpgsign=false', 'commit', '-m', 'outside commit')
+    git(outsider, 'push', 'origin', draft_pin['branch'])
+    outside_head = git(remote, 'rev-parse', draft_pin['branch']).decode().strip()
+    assert outside_head != d2_pub['head']
+    for action in ('status', 'checkout', 'publish'):
+        refused(dispatch, draft_pinned, dict(action=action, pr=31))
+    assert draft_pinned.revision_head == d2_pub['head']
+
+    # Expired grant on a live revision is refused even when remote matches expected tip.
+    git(remote, 'update-ref', push_ref, d2_pub['head'])
+    draft_pinned.expires = 1
+    for action in ('status', 'checkout', 'publish'):
+        refused(dispatch, draft_pinned, dict(action=action, pr=31))
 
     # Simulate a draft created with the previous helper. Staging a different
     # file must not hide the protected edit. Restoring it must be possible.
