@@ -862,6 +862,15 @@ The plugin's transformer asks the bridge for structured items (`_meta.buzz.threa
 A host without this plugin never asks, so it keeps the text chunks.
 The transformer runs only where the plugin owns the provider (`BUZZ_PASEO_PLUGIN_PROVIDERS=1`). The image leaves the flag unset, so its sessions keep the text chunks; the roster strip below the conversation still works, because it is drawn by the app from the channel snapshot.
 
+Open **In this thread** to review a question addressed to you.
+If the question lists two or three answers, choose **Review answers**.
+Select a draft or choose **Write my own**. Both open the thread composer with the asker mentioned.
+Edit the reply and send it when ready. The original question stays visible in the thread.
+
+Agents can put a question like `Needs you: Rollout? A) Pilot (recommended) B) Everyone C) Wait` on their first line.
+Use consecutive letters or numbers. Mark at most one recommendation. Keep the whole question under 280 characters.
+Use ordinary prose for open questions. The client only displays recommendations the asker supplied.
+
 What each feature needs:
 
 | Feature | Daemon flag `BUZZ_PASEO_PLUGIN_PROVIDERS=1` | Paseo 0.21 app |
