@@ -1,0 +1,40 @@
+# Disposable local relay only. One signed /query per second and one /events
+# per minute per agent on average. 41 * 61 = 2501 offered calls/min at 1x.
+run_id = "local-http-quotas"
+
+[target]
+ws_url = "ws://127.0.0.1:33080"
+http_url = "http://127.0.0.1:33080"
+
+[shape]
+communities = 1
+channels_per_community = 10
+private_channels = true
+history_messages_per_channel = 25
+
+[population]
+humans = 1
+agents = 41
+channels_per_member = 3
+connect_rate_per_sec = 40.0
+
+[agent]
+query_interval_secs = 1.0
+events_per_hour = 60.0
+observer_frames_per_hour = 0.0
+
+[[ramp]]
+users = 1.0
+hold_secs = 60
+
+[[ramp]]
+users = 2.0
+hold_secs = 60
+
+[[ramp]]
+users = 4.0
+hold_secs = 60
+
+[[ramp]]
+users = 8.0
+hold_secs = 60

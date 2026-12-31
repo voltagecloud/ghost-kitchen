@@ -8,7 +8,7 @@
 import { AGENT_PAGE, AGENT_PAGES, MAX_RECORDS } from "./bridge-capacity.mjs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { rootWorkspace, run, threadRoot } from "./activity.mjs";
+import { readWorkspaceList, rootWorkspace, run, threadRoot } from "./activity.mjs";
 import { CHANNEL_KEY, PROVIDER, importId, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
 import { IMPORT_KEY, bridgeProvider, enqueueBinding, liveBinding, readBudget, reusedProviders, workerKey } from "./handoffs.mjs";
 import { THREAD_KEY, storedThread } from "../shared/handoffs.mjs";
@@ -40,23 +40,6 @@ export function failure(what, result) {
   }
   detail ??= result.code === -1 ? "timed out, exceeded its output bound, or could not start" : `exit code ${result.code}`;
   return new Error(`${what}: ${detail.trim().slice(0, 300)}`);
-}
-
-/**
- * True when an older CLI refused `--with-shared`: exit 1 and a JSON `user_error`
- * on stderr whose message names the unexpected argument. Any other failure is not a fallback.
- */
-function rejectsWithShared(result) {
-  if (result.code !== 1) return false;
-  const stderr = (result.stderr ?? "").trim();
-  for (const text of [stderr, ...stderr.split("\n")]) {
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed?.error === "user_error" && typeof parsed.message === "string"
-        && parsed.message.includes("unexpected argument '--with-shared' found")) return true;
-    } catch { /* Not JSON; try the next line. */ }
-  }
-  return false;
 }
 
 function parse(what, stdout) {
@@ -146,11 +129,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
    * workspaces). The output is an array, or an object with `workspaces` and `shared`.
    */
   const listWorkspaces = async () => {
-    // `--with-shared` adds the shared channels; an older CLI rejects the flag,
-    // and then only the owned list is read. Any other failure propagates: an
-    // owned-only list would make every shared channel look left.
-    let listed = await cli("buzz", ["paseo", "workspace", "list", "--owner", owner, "--with-shared"]);
-    if (rejectsWithShared(listed)) listed = await cli("buzz", ["paseo", "workspace", "list", "--owner", owner]);
+    const listed = await readWorkspaceList(owner, cli);
     if (listed.code !== 0) throw failure("workspace list failed", listed);
     const output = parse("workspace list", listed.stdout);
     const owned = Array.isArray(output) ? output : output?.workspaces;

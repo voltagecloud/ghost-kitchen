@@ -11,6 +11,28 @@ cargo run --release -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios
 cargo run --release -p buzz-test-client --bin buzz-loadgen -- teardown perf/scenarios/<templated>.toml
 ```
 
+## HTTP quota ramp
+
+Use `perf/scenarios/local-http-quotas.toml` on a disposable relay bound to
+`127.0.0.1:33080` with `RELAY_URL=ws://127.0.0.1:33080`. Migrate a fresh database
+and seed the local community for that authority. Enable signed HTTP requests
+and NIP-OA, with relay membership off for the fixture keys. The private channels
+still check channel membership. For the split quota test start the relay with
+`BUZZ_RATE_LIMIT_API_READS_PER_MIN=10000` and `BUZZ_RATE_LIMIT_API_WRITES_PER_MIN=3000`.
+
+```bash
+scenario=perf/scenarios/local-http-quotas.toml
+target/release/buzz-loadgen seed "$scenario"
+target/release/buzz-loadgen run "$scenario" --report /tmp/http-quotas.json
+```
+
+The four one-minute holds offer roughly 2,500, 5,000, 10,000 and 20,000
+HTTP calls per minute across 41 to 328 agents. For achieved throughput,
+add the `http_query` and `http_events` rates and multiply by 60. Check p99,
+errors and throttles for each. These are aggregate loads with synthetic
+history. The relay's signed router test in `quota_postgres_tests` exercises
+exhaustion in both directions on a single key.
+
 ## Scale vectors
 
 | Vector | Scenario knob |
