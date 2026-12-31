@@ -117,7 +117,7 @@ pub struct ShellParams {
     #[serde(default)]
     pub workdir: Option<String>,
     /// Defaults to 120000 ms (2 min) if omitted; capped at 1,200,000 ms (20 min).
-    /// For long-running commands (git push with hooks, cargo build, test suites), use 300000+.
+    /// For long-running commands (git push with hooks, cargo build, test suites), use 1200000 to allow the full 20 minutes.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -327,6 +327,7 @@ pub async fn run(
         "stdout": stdout_text,
         "stderr": stderr_text,
         "timed_out": timed_out,
+        "timeout_ms": timeout_ms,
         "duration_ms": duration_ms,
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
@@ -1114,6 +1115,7 @@ mod tests {
         .expect("ok");
         let v = body(r);
         assert_eq!(v["timed_out"], true);
+        assert_eq!(v["timeout_ms"], 150);
         assert_eq!(v["exit_code"], 124);
     }
 

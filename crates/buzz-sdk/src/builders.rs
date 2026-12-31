@@ -248,10 +248,15 @@ fn nip30_emoji_tags(emoji_tags: &[Vec<String>], tags: &mut Vec<Tag>) -> Result<(
     Ok(())
 }
 
+/// Maximum UTF-8 message content accepted by relay ingest (kind 9).
+pub const MAX_MESSAGE_CONTENT_BYTES: usize = 256 * 1024;
+/// Signed mention, including JSON escaping and tags, that the manager can journal.
+pub const MAX_MENTION_EVENT_BYTES: usize = MAX_MESSAGE_CONTENT_BYTES + 64 * 1024;
+
 /// Build a stream message (kind 9).
 ///
 /// - `channel_id`: target channel UUID
-/// - `content`: message text (max 64 KiB)
+/// - `content`: message text (max 256 KiB)
 /// - `thread_ref`: optional NIP-10 reply context
 /// - `mentions`: pubkey hex strings to p-tag (deduped, max 50)
 /// - `broadcast`: if true, adds `["broadcast", "1"]` tag
@@ -266,7 +271,7 @@ pub fn build_message(
     media_tags: &[Vec<String>],
     emoji_tags: &[Vec<String>],
 ) -> Result<EventBuilder, SdkError> {
-    check_content(content, 64 * 1024)?;
+    check_content(content, MAX_MESSAGE_CONTENT_BYTES)?;
     let mut tags = vec![tag(&["h", &channel_id.to_string()])?];
     if let Some(tr) = thread_ref {
         thread_tags(tr, &mut tags)?;
@@ -2951,7 +2956,7 @@ mod tests {
     #[test]
     fn message_content_too_large() {
         let cid = uuid();
-        let big = "x".repeat(64 * 1024 + 1);
+        let big = "x".repeat(256 * 1024 + 1);
         let result = build_message(cid, &big, None, &[], false, &[], &[]);
         assert!(matches!(result, Err(SdkError::ContentTooLarge { .. })));
     }
@@ -2959,7 +2964,7 @@ mod tests {
     #[test]
     fn message_max_content_ok() {
         let cid = uuid();
-        let max = "x".repeat(64 * 1024);
+        let max = "x".repeat(256 * 1024);
         assert!(build_message(cid, &max, None, &[], false, &[], &[]).is_ok());
     }
 

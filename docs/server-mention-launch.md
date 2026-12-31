@@ -70,8 +70,10 @@ This limitation applies to unusually delayed offline sends; it does not remove t
 
 The manager limits discovery to 64 registrations and concurrent launches to four per process.
 Each launch attempt has a three-minute deadline and at most three persisted attempts.
-Each inbox holds at most 4,096 recent receipts and 512 KiB of serialized state.
-Triggers larger than 60,000 serialized bytes do not launch agents.
+Each inbox holds at most 4,096 recent receipts and 832 KiB of serialized state.
+The manager admits signed triggers up to 320 KiB, including tags and JSON escaping.
+The ACP bridge checks this limit before submitting a prompt. Message content is limited to 256 KiB.
+Upgrade the manager before enabling larger prompts in Paseo. Drain pending large triggers before rolling back to a manager with a smaller inbox.
 History stops after 16 pages or when one timestamp fills an entire page.
 Capacity failures retain the cursor and pending work; they never skip a page to claim recovery.
 Operators must resolve capacity failures before relying on further automatic starts.

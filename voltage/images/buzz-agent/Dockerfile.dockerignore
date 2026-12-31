@@ -83,6 +83,7 @@ voltage/
 # voltage/images/buzz-agent (tests, docs, examples) stay out of the context.
 !voltage/images/buzz-agent/package.json
 !voltage/images/buzz-agent/package-lock.json
+!voltage/images/buzz-agent/patch-codex-timeout.mjs
 !voltage/images/buzz-agent/entrypoint.sh
 !voltage/images/buzz-agent/buzz_env.py
 !voltage/images/buzz-agent/account.py

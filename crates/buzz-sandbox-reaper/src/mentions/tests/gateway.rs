@@ -98,7 +98,8 @@ async fn delegated_gateway_mentions_launch_until_revoked() {
         .unwrap()
         .retain(|event| event.kind.as_u16() != 39002);
     relay.events.lock().unwrap().push(roster(true));
-    let first = signed_mention(&keys("44"), "@agent run from the gateway");
+    // A full-size recovery prompt must survive both admission and journal replay.
+    let first = signed_mention(&keys("44"), &"x".repeat(256 * 1024));
     assert!(gateway.send_event(first.clone()).await.unwrap().accepted);
     wait_for(|| completed(&cluster, &first)).await;
     assert_eq!(cluster.lock().unwrap().sandboxes.len(), 1);
