@@ -711,7 +711,7 @@ async function outgoing(prompt, defaultCommand = ["buzz", "acp-bridge"], rejecte
     handlePromptResponse() {},
   };
   if (rejectedPrompt) {
-    await assert.rejects(ACPAgentSession.prototype.startTurn.call(session, rejectedPrompt), /64 KiB/);
+    await assert.rejects(ACPAgentSession.prototype.startTurn.call(session, rejectedPrompt), /256 KiB/);
     assert.equal(session.activeForegroundTurnId, undefined);
   }
   await ACPAgentSession.prototype.startTurn.call(session, prompt);
@@ -736,7 +736,7 @@ assert.deepEqual(await outgoing([{ type: "text", text: batch }, attachment]), [
   { type: "text", text: text + "\n\nSecond message." }, attachment,
 ]);
 const upload = { type: "text", text: "Local file contents", _meta: { buzzUpload: { name: "notes.md", text: "Selected text" } } };
-const tooLarge = { ...upload, _meta: { buzzUpload: { name: "large.md", text: "ü".repeat(32_769) } } };
+const tooLarge = { ...upload, _meta: { buzzUpload: { name: "large.md", text: "ü".repeat(131_073) } } };
 assert.deepEqual(await outgoing([upload], undefined, [tooLarge]), [
   { type: "resource", resource: { uri: "buzz-upload:notes.md", mimeType: "text/plain", text: "Selected text" } },
 ]);

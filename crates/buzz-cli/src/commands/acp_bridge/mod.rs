@@ -255,10 +255,10 @@ impl BridgeRelay for ClientRelay {
             }
         }
         if !prompt.context.is_empty()
-            && prompt.text.len() + prompt.context.len() > crate::validate::MAX_CONTENT_BYTES
+            && prompt.text.len() + prompt.context.len() > buzz_sdk::MAX_MESSAGE_CONTENT_BYTES
         {
             return Err(CliError::Usage(
-                "Buzz prompts and attachments must fit in 64 KiB".into(),
+                "Buzz prompts and attachments must fit in 256 KiB".into(),
             ));
         }
         // Prepare every image before uploading any of them. A malformed later
@@ -317,7 +317,7 @@ impl BridgeRelay for ClientRelay {
         // or names. Embedded resources carry bytes; their URIs are never read.
         let mut content = event.content.clone();
         content.push_str(&prompt.context);
-        crate::validate::validate_content_size(&content)?;
+        crate::validate::validate_message_size(&content)?;
         let mut tags = event.tags.to_vec();
         for media in prompt.media {
             tags.push(Tag::parse(media).map_err(|error| CliError::Other(error.to_string()))?);

@@ -15,7 +15,7 @@ pub(crate) const METHOD_NOT_FOUND: i32 = -32601;
 pub(crate) const INVALID_PARAMS: i32 = -32602;
 pub(crate) const INTERNAL_ERROR: i32 = -32603;
 
-/// Largest inbound JSON-RPC line: the escaped 64 KiB message, up to two base64
+/// Largest inbound JSON-RPC line: a 320 KiB signed message budget, up to two base64
 /// images, and the prompt envelope fit within 4 MiB. Longer lines are
 /// discarded up to their newline and answered with a parse error.
 pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;

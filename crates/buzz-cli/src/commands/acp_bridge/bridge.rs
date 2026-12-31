@@ -1642,6 +1642,16 @@ impl<R: BridgeRelay> Bridge<R> {
                         }
                     }
                 }
+                // Check the final signature and session tags before binding a job or
+                // marking the root submitted. JSON escaping can expand a valid prompt.
+                if serialized_json_len(&event)? > buzz_sdk::MAX_MENTION_EVENT_BYTES {
+                    return self
+                        .fail(
+                            &session,
+                            "Signed Buzz prompt exceeds 320 KiB including tags and JSON escaping",
+                        )
+                        .await;
+                }
                 let prepared = Prompt::from_event(&event);
                 if state.own_events.contains(&event.id) {
                     // Same text, thread and second as an earlier prompt (a

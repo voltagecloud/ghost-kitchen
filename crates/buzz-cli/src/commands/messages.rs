@@ -14,7 +14,7 @@ use crate::commands::event_output::{format_events, thread_markers_from_rows};
 use crate::error::CliError;
 use crate::validate::{
     infer_language, parse_event_id, parse_uuid, read_or_stdin, truncate_diff,
-    validate_content_size, validate_hex64, validate_uuid, MAX_DIFF_BYTES,
+    validate_content_size, validate_hex64, validate_message_size, validate_uuid, MAX_DIFF_BYTES,
 };
 use buzz_sdk::mentions::{
     extract_at_mentions_with_known, extract_nostr_uris, strip_code_regions, MENTION_CAP,
@@ -763,7 +763,11 @@ pub(crate) async fn prepare_message(
     client: &BuzzClient,
     p: &SendMessageParams,
 ) -> Result<nostr::Event, CliError> {
-    validate_content_size(&p.content)?;
+    if matches!(p.kind, None | Some(9)) && p.paseo_transcript.is_none() {
+        validate_message_size(&p.content)?;
+    } else {
+        validate_content_size(&p.content)?;
+    }
     if let Some(ref r) = p.reply_to {
         validate_hex64(r)?;
     }

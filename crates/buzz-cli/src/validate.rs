@@ -62,11 +62,19 @@ pub fn validate_repo_id(s: &str) -> Result<(), CliError> {
 
 /// Validate content does not exceed MAX_CONTENT_BYTES (65,536).
 pub fn validate_content_size(content: &str) -> Result<(), CliError> {
-    if content.len() > MAX_CONTENT_BYTES {
+    validate_size(content, MAX_CONTENT_BYTES)
+}
+
+pub fn validate_message_size(content: &str) -> Result<(), CliError> {
+    validate_size(content, buzz_sdk::MAX_MESSAGE_CONTENT_BYTES)
+}
+
+fn validate_size(content: &str, limit: usize) -> Result<(), CliError> {
+    if content.len() > limit {
         return Err(CliError::Usage(format!(
             "content exceeds maximum size ({} > {} bytes)",
             content.len(),
-            MAX_CONTENT_BYTES
+            limit
         )));
     }
     Ok(())
