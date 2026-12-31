@@ -17,6 +17,10 @@ docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-
   --tmpfs /tmp -v "$(cd "$(dirname "$0")" && pwd):/tmp/runtime-tests:ro" --entrypoint node "$IMAGE" \
   /tmp/runtime-tests/test-hosted-runtime.mjs
 
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp -v "$(cd "$(dirname "$0")" && pwd):/tmp/runtime-tests:ro" --entrypoint node "$IMAGE" \
+  /tmp/runtime-tests/test-order-up-run-pr.mjs
+
 # Usage collector and supported upstream protocol seam, with synthetic data.
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /tmp \
