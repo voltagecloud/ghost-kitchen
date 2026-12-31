@@ -185,6 +185,11 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/rpc") {
+      if (body?.action === "close_pr") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ...body, ok: true, confirmed: true, status: "closed", changed: true, merged: false }));
+        return;
+      }
       if (body?.action === "update_branch") {
         const reply = updateBranchMock(body);
         res.writeHead(reply.status, { "Content-Type": "application/json" });
@@ -459,7 +464,7 @@ try {
     assert.match(unsupported.content[0].text, /HTTP 400.*Unknown inbox action/);
     assert.ok(!unsupported.content[0].text.includes(apiToken));
     assert.equal(requests.length, before + 1, "a refusal must not dispatch a fallback job");
-    for (const action of ["publish_pr", "merge_pr", "resume_pr", "update_branch"]) {
+    for (const action of ["publish_pr", "merge_pr", "resume_pr", "update_branch", "close_pr"]) {
       const actionResult = await call("order_up_write", action, [runId, head]);
       assert.ok(!actionResult.isError);
       if (action === "update_branch") {
@@ -483,12 +488,12 @@ try {
       assert.equal(req.method, "POST");
       assert.equal(req.tokenHeader, apiToken);
       assert.deepEqual(req.body, { action, run_id: runId, head });
-      const needsOrigin = action === "resume_pr" || action === "update_branch";
+      const needsOrigin = ["resume_pr", "update_branch", "close_pr"].includes(action);
       assert.equal(req.originContextHeader, needsOrigin ? originContext : undefined);
       assert.equal(req.originProofHeader, needsOrigin ? originProof : undefined);
       const count = requests.length;
       const badArgs = [[], [runId], ["124", head], [runId, "abcd"], [runId, "B".repeat(40)], [runId, head, "force"]];
-      if (action === "update_branch") {
+      if (action === "update_branch" || action === "close_pr") {
         badArgs.push(
           ["AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", head],
           ["00000000-0000-0000-0000-000000000000", head],
@@ -621,6 +626,7 @@ try {
     }
     const writeTool = list.tools.find((t) => t.name === "order_up_write");
     assert.ok(writeTool.description.includes("update_branch"));
+    assert.match(writeTool.description, /owner explicitly asks to close.*first use run_pr.*close_pr.*cancel_run/);
     assert.ok(writeTool.description.includes("person-only approval"));
     assert.ok(writeTool.description.includes("exclude_paths"));
 

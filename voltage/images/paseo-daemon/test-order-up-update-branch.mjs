@@ -394,9 +394,9 @@ test("updateBranchResult rejects malformed, mismatched, and contradictory bodies
   }
 });
 
-test("tools.mjs end-to-end validates update_branch over stubbed transport without retries or leaking errors, preserving other actions", async () => {
+test("tools.mjs end-to-end validates update_branch and close_pr over stubbed transport without retries or leaking errors, preserving other actions", async () => {
   const requests = [];
-  let nextUpdateReply = { status: 200, body: JSON.stringify(validUpdated()) };
+  let nextReply = { status: 200, body: JSON.stringify(validUpdated()) };
 
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -416,9 +416,10 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         return;
       }
       if (req.method === "POST" && req.url === "/api/v1/rpc") {
-        if (body?.action === "update_branch") {
-          res.writeHead(nextUpdateReply.status, { "Content-Type": "application/json" });
-          res.end(nextUpdateReply.body);
+        if (body?.action === "update_branch" || body?.action === "close_pr") {
+          if (nextReply.disconnect) return res.destroy();
+          res.writeHead(nextReply.status, { "Content-Type": "application/json" });
+          res.end(nextReply.body);
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -441,6 +442,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
       async ({ callTool }) => {
         const res = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(res.isError, true);
+        assert.equal((await callTool("order_up_write", "close_pr", [runId, head])).isError, true);
         assert.equal(requests.length, 0);
       },
     );
@@ -454,7 +456,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
       },
       async ({ callTool }) => {
         // 1. Valid updated response
-        nextUpdateReply = {
+        nextReply = {
           status: 200,
           body: JSON.stringify({ ...validUpdated({ is_draft: true }), untrusted_extra: "drop-me" }),
         };
@@ -468,21 +470,21 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         assert.deepEqual(requests[0].body, { action: "update_branch", run_id: runId, head });
 
         // 2. Valid up_to_date response
-        nextUpdateReply = { status: 200, body: JSON.stringify(validUpToDate({ is_draft: false })) };
+        nextReply = { status: 200, body: JSON.stringify(validUpToDate({ is_draft: false })) };
         const upToDateRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(upToDateRes.isError, undefined);
         assert.deepEqual(JSON.parse(upToDateRes.content[0].text), expectedUpToDate({ is_draft: false }));
         assert.equal(requests.length, 2);
 
         // 3. HTTP 200 pending fails closed with no retry
-        nextUpdateReply = { status: 200, body: JSON.stringify(validPending()) };
+        nextReply = { status: 200, body: JSON.stringify(validPending()) };
         const pendingRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(pendingRes.isError, true);
         assert.match(pendingRes.content[0].text, /pending confirmation/);
         assert.equal(requests.length, 3);
 
         // 4. Bare HTTP 202 fails closed with no retry and no raw body leakage
-        nextUpdateReply = { status: 202, body: '{"message":"ACCEPTED_RAW_SECRET"}' };
+        nextReply = { status: 202, body: '{"message":"ACCEPTED_RAW_SECRET"}' };
         const acceptedRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(acceptedRes.isError, true);
         assert.match(acceptedRes.content[0].text, /unconfirmed HTTP 202/);
@@ -492,7 +494,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         // 5. HTTP 403/500 refusals fail closed with no retry and no raw error body leakage
         for (const code of [403, 409, 500]) {
           const before = requests.length;
-          nextUpdateReply = { status: code, body: JSON.stringify({ error: `SECRET_REFUSAL_${code}`, token: apiToken }) };
+          nextReply = { status: code, body: JSON.stringify({ error: `SECRET_REFUSAL_${code}`, token: apiToken }) };
           const errRes = await callTool("order_up_write", "update_branch", [runId, head]);
           assert.equal(errRes.isError, true);
           assert.match(errRes.content[0].text, new RegExp(`HTTP ${code}`));
@@ -527,13 +529,59 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
           JSON.stringify(validUpToDate({ is_draft: false, draft: true, secret: "RAW_BODY_LEAK_DRAFT_UPTODATE" })),
         ]) {
           const before = requests.length;
-          nextUpdateReply = { status: 200, body: badBody };
+          nextReply = { status: 200, body: badBody };
           const badRes = await callTool("order_up_write", "update_branch", [runId, head]);
           assert.equal(badRes.isError, true, `expected error for ${badBody}`);
           assert.match(badRes.content[0].text, /Invalid Order Up update_branch response/);
           assert.ok(!badRes.content[0].text.includes("bad gateway"));
           assert.ok(!badRes.content[0].text.includes("RAW_BODY_LEAK"));
           assert.ok(!badRes.content[0].text.includes(apiToken));
+          assert.equal(requests.length, before + 1);
+        }
+
+        const close = (args, text) => callTool("order_up_write", "close_pr", args, text);
+        const beforeClose = requests.length;
+        for (const args of [[], [runId], [runId, head, "force"], ["42", head],
+          [runId.toUpperCase(), head], ["00000000-0000-0000-0000-000000000000", head],
+          [runId, head.toUpperCase()], [runId, head.slice(1)], [runId, head + "a"]]) {
+          assert.equal((await close(args)).isError, true);
+        }
+        assert.equal((await close([runId, head], "")).isError, true);
+        assert.equal((await close([runId, head], '{"pr":42}')).isError, true);
+        assert.equal((await callTool("order_up_read", "close_pr", [runId, head])).isError, true);
+        assert.equal(requests.length, beforeClose);
+
+        const closed = { ok: true, action: "close_pr", run_id: runId, head,
+          confirmed: true, status: "closed", changed: true, merged: false };
+        for (const outcome of [closed, { ...closed, status: "already_closed", changed: false }]) {
+          nextReply = { status: 200, body: JSON.stringify({ ...outcome, detail: "drop-me" }) };
+          const result = await close([runId, head]);
+          assert.deepEqual(JSON.parse(result.content[0].text), outcome);
+          const req = requests.at(-1);
+          assert.equal(req.method, "POST");
+          assert.equal(req.url, "/api/v1/rpc");
+          assert.deepEqual(req.body, { action: "close_pr", run_id: runId, head });
+          assert.equal(req.headers["x-order-up-origin-context"], originContext);
+          assert.equal(req.headers["x-order-up-origin-proof"], originProof);
+          assert.equal(req.headers["x-order-up-token"], apiToken);
+        }
+        assert.equal(requests.length, beforeClose + 2);
+        for (const reply of [
+          { disconnect: true }, { status: 200, body: "RAW_BODY_LEAK" },
+          { status: 200, body: '{"ok":true}' },
+          ...[202, 400, 403, 409, 500].map(status => ({ status, body: JSON.stringify(closed) })),
+          ...[{ ok: false }, { run_id: otherRunId }, { head: newHead }, { action: "merge_pr" },
+            { status: "pending" }, { changed: false }, { confirmed: false }, { merged: true },
+            { merged: undefined }, { closed: false }, { state: "open" }, { operation: "cancel" },
+            { error: "RAW_BODY_LEAK" }, { errors: [apiToken] }]
+            .map(fields => ({ status: 200, body: JSON.stringify({ ...closed, ...fields }) })),
+        ]) {
+          nextReply = reply;
+          const before = requests.length;
+          const failed = await close([runId, head]);
+          assert.equal(failed.isError, true);
+          assert.match(failed.content[0].text, /unconfirmed.*run_pr/);
+          assert.doesNotMatch(failed.content[0].text, /RAW_BODY_LEAK|order-up-secret-token-test/);
           assert.equal(requests.length, before + 1);
         }
 

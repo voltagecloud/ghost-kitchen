@@ -184,3 +184,27 @@ export function updateBranchResult(raw, expectedRunId, expectedHead, statusCode 
   }
   invalid();
 }
+
+// Only return controller-confirmed outcomes for the exact request. Never echo upstream prose.
+export function closePrResult(raw, runId, head, statusCode) {
+  const invalid = () => {
+    throw new Error(`Order Up close_pr unconfirmed (HTTP ${statusCode}). Check controller support and run_pr. Do not repeat the write.`);
+  };
+  if (statusCode !== 200) invalid();
+  let result;
+  try { result = JSON.parse(raw); } catch { invalid(); }
+  if (result?.ok !== true || result.action !== "close_pr" || result.run_id !== runId ||
+      result.head !== head || result.confirmed !== true || result.merged !== false ||
+      typeof result.changed !== "boolean" ||
+      result.status !== (result.changed ? "closed" : "already_closed") ||
+      result.error != null || result.errors != null ||
+      ("state" in result && result.state !== "closed") ||
+      ("closed" in result && result.closed !== true) ||
+      ("operation" in result && result.operation !== "close_pr")) {
+    invalid();
+  }
+  return JSON.stringify({
+    ok: true, action: "close_pr", run_id: runId, head, confirmed: true,
+    status: result.status, changed: result.changed, merged: false,
+  });
+}
