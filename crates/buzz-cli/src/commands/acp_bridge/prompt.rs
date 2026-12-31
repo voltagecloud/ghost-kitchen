@@ -124,8 +124,8 @@ pub(super) fn parse(prompt: Option<&Value>) -> Result<Prompt, String> {
                     text_bytes = text_bytes
                         .saturating_add(text.len())
                         .saturating_add(if parts.is_empty() { 0 } else { 2 });
-                    if text_bytes > crate::validate::MAX_CONTENT_BYTES {
-                        return Err("prompt text exceeds 64 KiB".into());
+                    if text_bytes > buzz_sdk::MAX_MESSAGE_CONTENT_BYTES {
+                        return Err("prompt text exceeds 256 KiB".into());
                     }
                     parts.push(text.to_owned());
                 }
@@ -137,8 +137,8 @@ pub(super) fn parse(prompt: Option<&Value>) -> Result<Prompt, String> {
                 text_bytes = text_bytes
                     .saturating_add(link.len())
                     .saturating_add(if parts.is_empty() { 0 } else { 2 });
-                if text_bytes > crate::validate::MAX_CONTENT_BYTES {
-                    return Err("prompt text exceeds 64 KiB".into());
+                if text_bytes > buzz_sdk::MAX_MESSAGE_CONTENT_BYTES {
+                    return Err("prompt text exceeds 256 KiB".into());
                 }
                 parts.push(link);
             }
@@ -159,8 +159,8 @@ pub(super) fn parse(prompt: Option<&Value>) -> Result<Prompt, String> {
                 if text.contains('\0') {
                     return Err("text attachment contains binary data".into());
                 }
-                if text.len() > crate::validate::MAX_CONTENT_BYTES {
-                    return Err("Buzz prompts and attachments must fit in 64 KiB".into());
+                if text.len() > buzz_sdk::MAX_MESSAGE_CONTENT_BYTES {
+                    return Err("Buzz prompts and attachments must fit in 256 KiB".into());
                 }
                 let name = resource_name(uri)?;
                 result
@@ -173,8 +173,8 @@ pub(super) fn parse(prompt: Option<&Value>) -> Result<Prompt, String> {
                     result.context.push_str(line);
                     result.context.push('\n');
                 }
-                if result.context.len() > crate::validate::MAX_CONTENT_BYTES {
-                    return Err("Buzz prompts and attachments must fit in 64 KiB".into());
+                if result.context.len() > buzz_sdk::MAX_MESSAGE_CONTENT_BYTES {
+                    return Err("Buzz prompts and attachments must fit in 256 KiB".into());
                 }
             }
             Some("image") => {
@@ -219,8 +219,8 @@ pub(super) fn parse(prompt: Option<&Value>) -> Result<Prompt, String> {
             }
         }
     }
-    if text_bytes + result.context.len() > crate::validate::MAX_CONTENT_BYTES {
-        return Err("Buzz prompts and attachments must fit in 64 KiB".into());
+    if text_bytes + result.context.len() > buzz_sdk::MAX_MESSAGE_CONTENT_BYTES {
+        return Err("Buzz prompts and attachments must fit in 256 KiB".into());
     }
     result.text = parts.join("\n\n");
     if result.text.trim().is_empty() && result.images.is_empty() && result.context.is_empty() {
@@ -324,15 +324,15 @@ mod file_tests {
     #[test]
     fn text_budget_counts_joined_blocks_and_resource_links() {
         use serde_json::json;
-        assert!(parse(Some(&json!([{"type":"text", "text":"a".repeat(65_536)}]))).is_ok());
-        assert!(parse(Some(&json!([{"type":"text", "text":"a".repeat(65_537)}]))).is_err());
+        assert!(parse(Some(&json!([{"type":"text", "text":"a".repeat(262_144)}]))).is_ok());
+        assert!(parse(Some(&json!([{"type":"text", "text":"a".repeat(262_145)}]))).is_err());
         assert!(parse(Some(&json!([
-            {"type":"text", "text":"a".repeat(32_768)},
-            {"type":"text", "text":"b".repeat(32_768)}
+            {"type":"text", "text":"a".repeat(131_072)},
+            {"type":"text", "text":"b".repeat(131_072)}
         ])))
         .is_err());
         assert!(parse(Some(
-            &json!([{"type":"resource_link", "uri":"a".repeat(65_536)}])
+            &json!([{"type":"resource_link", "uri":"a".repeat(262_144)}])
         ))
         .is_err());
     }

@@ -43,7 +43,6 @@ const MAX_ATTEMPTS: u8 = 3;
 /// session proof expires after 300s, and the start needs some of that.
 const RESTORE_WAIT_SECS: u64 = 240;
 const RESTORE_RETRY_SECS: u64 = 10;
-const MAX_EVENT_BYTES: usize = 60_000;
 
 enum LaunchPermission {
     /// Deliverable; carries fresh gateway authority for the direct signer or
@@ -335,7 +334,7 @@ fn eligible(
         return false;
     }
     if event.created_at.as_secs() < journal.state.activated
-        || serialized_len(event).is_none_or(|len| len > MAX_EVENT_BYTES)
+        || serialized_len(event).is_none_or(|len| len > buzz_sdk::MAX_MENTION_EVENT_BYTES)
     {
         return false;
     }

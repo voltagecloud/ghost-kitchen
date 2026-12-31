@@ -23,7 +23,7 @@ patched = replaceOnce(patched, 'function toACPContentBlocks(prompt, buzzBridge =
 patched = replaceOnce(patched, 'contentBlocks.push({ type: "text", text: block.text });', `if (buzzBridge && block._meta?.buzzUpload) {
                     const upload = block._meta.buzzUpload;
                     uploadBytes += Buffer.byteLength(upload.text, "utf8");
-                    if (uploadBytes > 64 * 1024) throw new Error("Buzz prompts and attachments must fit in 64 KiB");
+                    if (uploadBytes > 256 * 1024) throw new Error("Buzz prompts and attachments must fit in 256 KiB");
                     contentBlocks.push({ type: "resource", resource: { uri: "buzz-upload:" + encodeURIComponent(upload.name), mimeType: "text/plain", text: upload.text } });
                 } else {
                     contentBlocks.push({ type: "text", text: block.text });

@@ -325,8 +325,11 @@ with ZipFile(sys.argv[4], "w", ZIP_DEFLATED) as archive:
   await writeFile(path.join(dir, "bounded.md"), "a".repeat(1024 * 1024));
   await assert.rejects(resolveAttachments({ paseoHome: home, attachments: Array(3).fill(attachment("bounded.md", "a".repeat(1024 * 1024))) }));
   if (toACP) {
-    const oversized = { type: "text", text: "large attachment", _meta: { buzzUpload: { name: "large.md", text: "ü".repeat(32_769) } } };
-    assert.throws(() => toACP([oversized], true), /64 KiB/);
+    const oversized = { type: "text", text: "large attachment", _meta: { buzzUpload: { name: "large.md", text: "ü".repeat(131_073) } } };
+    const large = { type: "text", _meta: { buzzUpload: { name: "large.md", text: "ü".repeat(40_000) } } };
+    assert.equal(toACP([large], true)[0].resource.text, large._meta.buzzUpload.text);
+    assert.throws(() => toACP(Array(4).fill(large), true), /256 KiB/);
+    assert.throws(() => toACP([oversized], true), /256 KiB/);
     assert.deepEqual(toACP([oversized]), [{ type: "text", text: "large attachment" }]);
   }
   // Existing native image path and non-upload attachments are untouched.
