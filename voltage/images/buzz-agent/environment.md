@@ -24,3 +24,12 @@ Read its source, or ask the person you work for first.
 
 Keep details of an unfixed vulnerability out of public issues, pull requests, commit messages and public channels.
 Report them only where the person you work for has chosen, such as a private channel or the company tracker.
+
+## Browser and Playwright
+
+`PLAYWRIGHT_BROWSERS_PATH` (`/opt/playwright-browsers`) holds pre-installed Chromium (including headless shell) for Playwright `1.66.1` in a root-owned, read-only path outside `/home/agent`.
+The matching `playwright@1.66.1` CLI is pre-installed at `/usr/local/bin/playwright` (on `PATH` in both single-container sessions and isolated `tools` containers), and the pure-JS module lives at `/opt/playwright/node_modules/playwright` (usable offline via `require('/opt/playwright/node_modules/playwright')`, `await import('/opt/playwright/node_modules/playwright/index.mjs')`, or `NODE_PATH=/opt/playwright/node_modules node ...` when a repository has no `playwright` dependency).
+
+Launch Chromium with `chromium.launch({ chromiumSandbox: true })`. Playwright's default launch and screenshot CLI can disable the sandbox. Report a missing user namespace instead of bypassing the sandbox.
+For frontend-turbo, run `bash scripts/dev-setup.sh` from the checkout in a fresh session. It uses the installed `mkcert` and `certutil` to configure local HTTPS in the current user's NSS database. Run `buzz-browser-check` and `buzz-browser-check packages/admin/.etc` as that user before testing. Both must pass with normal certificate verification. Keep all private keys out of git and logs.
+If a target repository pins a different Playwright version, Chromium's OS libraries are already installed — set `PLAYWRIGHT_BROWSERS_PATH` to a writable scratch directory (for example under `/tmp`) and install that version's browser there at runtime.

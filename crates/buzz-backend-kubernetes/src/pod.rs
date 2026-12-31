@@ -43,6 +43,10 @@ const CLAUDE_ACCOUNT_VOLUME: &str = "claude-account";
 const PROFILE_SECRET_VOLUME: &str = "buzz-profile";
 /// Volume name for a read-only cluster bare Git mirror PVC (provider-only).
 const GIT_MIRROR_VOLUME: &str = "buzz-git-mirror";
+/// Volume name and mount path for an optional memory-backed `/dev/shm`.
+const SHM_VOLUME: &str = "dshm";
+const TOOLS_SHM_VOLUME: &str = "tools-dshm";
+const SHM_PATH: &str = "/dev/shm";
 
 /// Container, volume and mount names for tool isolation.
 const TOOLS_CONTAINER_NAME: &str = "tools";
@@ -114,15 +118,54 @@ fn provider_home_env(has_claude_account: bool) -> Vec<EnvVar> {
 /// image's sbin directories on purpose).
 const TOOLS_PATH: &str = "/opt/buzz-runtimes/node_modules/.bin:/usr/local/bin:/usr/bin:/bin";
 
+/// Container-level `Localhost` seccomp override when configured; `None`
+/// inherits the Pod-level `RuntimeDefault` profile.
+fn container_seccomp_profile(cfg: &ProviderConfig) -> Option<SeccompProfile> {
+    cfg.pod_options
+        .seccomp_localhost_profile
+        .as_ref()
+        .map(|profile| SeccompProfile {
+            type_: "Localhost".to_string(),
+            localhost_profile: Some(profile.clone()),
+        })
+}
+
+/// Container-level `procMount` when explicitly configured.
+fn container_proc_mount(cfg: &ProviderConfig) -> Option<String> {
+    cfg.pod_options
+        .proc_mount
+        .map(|mode| mode.as_str().to_string())
+}
+
 /// Tools container for `pod_options.tool_isolation`: own UID, no
 /// credential environment, no account or token volume, only the workspace and
-/// the socket directory. Pure; each property is a unit assertion.
+/// the socket directory (plus optional `/dev/shm`). Pure; each property is a
+/// unit assertion.
 fn tools_container(cfg: &ProviderConfig, resources: &ResourceRequirements) -> Container {
     let env = |name: &str, value: &str| EnvVar {
         name: name.to_string(),
         value: Some(value.to_string()),
         ..Default::default()
     };
+    let mut mounts = vec![
+        VolumeMount {
+            name: WORKSPACE_VOLUME.to_string(),
+            mount_path: WORKSPACE_PATH.to_string(),
+            ..Default::default()
+        },
+        VolumeMount {
+            name: TOOLS_SOCKET_VOLUME.to_string(),
+            mount_path: TOOLS_SOCKET_DIR.to_string(),
+            ..Default::default()
+        },
+    ];
+    if cfg.pod_options.shm_size_limit.is_some() {
+        mounts.push(VolumeMount {
+            name: TOOLS_SHM_VOLUME.to_string(),
+            mount_path: SHM_PATH.to_string(),
+            ..Default::default()
+        });
+    }
     Container {
         name: TOOLS_CONTAINER_NAME.to_string(),
         image: Some(cfg.image.as_str().to_string()),
@@ -137,18 +180,7 @@ fn tools_container(cfg: &ProviderConfig, resources: &ResourceRequirements) -> Co
             env("BUZZ_TOOLS_SOCKET", TOOLS_SOCKET_PATH),
         ]),
         resources: Some(resources.clone()),
-        volume_mounts: Some(vec![
-            VolumeMount {
-                name: WORKSPACE_VOLUME.to_string(),
-                mount_path: WORKSPACE_PATH.to_string(),
-                ..Default::default()
-            },
-            VolumeMount {
-                name: TOOLS_SOCKET_VOLUME.to_string(),
-                mount_path: TOOLS_SOCKET_DIR.to_string(),
-                ..Default::default()
-            },
-        ]),
+        volume_mounts: Some(mounts),
         security_context: Some(SecurityContext {
             run_as_user: Some(TOOLS_RUN_AS_UID),
             run_as_group: Some(RUN_AS_GID + 1),
@@ -158,6 +190,8 @@ fn tools_container(cfg: &ProviderConfig, resources: &ResourceRequirements) -> Co
                 drop: Some(vec!["ALL".to_string()]),
                 ..Default::default()
             }),
+            seccomp_profile: container_seccomp_profile(cfg),
+            proc_mount: container_proc_mount(cfg),
             ..Default::default()
         }),
         ..Default::default()
@@ -353,6 +387,13 @@ pub fn build_pod(
                     ..Default::default()
                 });
             }
+            if cfg.pod_options.shm_size_limit.is_some() {
+                mounts.push(VolumeMount {
+                    name: SHM_VOLUME.to_string(),
+                    mount_path: SHM_PATH.to_string(),
+                    ..Default::default()
+                });
+            }
             if cfg.pod_options.tool_isolation {
                 mounts.push(VolumeMount {
                     name: TOOLS_SOCKET_VOLUME.to_string(),
@@ -428,6 +469,8 @@ pub fn build_pod(
                 drop: Some(vec!["ALL".to_string()]),
                 ..Default::default()
             }),
+            seccomp_profile: container_seccomp_profile(cfg),
+            proc_mount: container_proc_mount(cfg),
             // `readOnlyRootFilesystem` is deliberately unset: the sprig
             // toolchain writes outside the workspace mount (§Pod shape).
             ..Default::default()
@@ -478,6 +521,7 @@ pub fn build_pod(
             // Explicit: a shared PID namespace would expose the provider's
             // /proc to every tool.
             share_process_namespace: Some(false),
+            host_users: cfg.pod_options.host_users,
             node_selector: (!cfg.pod_options.node_selector.is_empty())
                 .then(|| cfg.pod_options.node_selector.clone()),
             tolerations: (!cfg.pod_options.tolerations.is_empty())
@@ -554,6 +598,20 @@ pub fn build_pod(
                         }),
                         ..Default::default()
                     });
+                }
+                if let Some(limit) = &cfg.pod_options.shm_size_limit {
+                    let shm = |name: &str| Volume {
+                        name: name.to_string(),
+                        empty_dir: Some(EmptyDirVolumeSource {
+                            medium: Some("Memory".to_string()),
+                            size_limit: Some(Quantity(limit.clone())),
+                        }),
+                        ..Default::default()
+                    };
+                    volumes.push(shm(SHM_VOLUME));
+                    if cfg.pod_options.tool_isolation {
+                        volumes.push(shm(TOOLS_SHM_VOLUME));
+                    }
                 }
                 if cfg.pod_options.tool_isolation {
                     volumes.push(Volume {
@@ -1590,5 +1648,155 @@ mod tests {
         assert!(tools_env
             .iter()
             .all(|v| v.name != PROFILE_FILE_ENV && v.name != GIT_MIRROR_DIR_ENV));
+    }
+
+    #[test]
+    fn sandboxed_chromium_options_apply_to_agent_and_tools_while_keeping_pod_runtime_default() {
+        // Default Pod preserves existing defaults: hostUsers omitted, Pod seccomp
+        // RuntimeDefault, container seccomp/procMount omitted, no /dev/shm volume.
+        let baseline_pod = pod();
+        let baseline_spec = spec(&baseline_pod);
+        assert_eq!(baseline_spec.host_users, None);
+        assert_eq!(
+            baseline_spec
+                .security_context
+                .as_ref()
+                .and_then(|sc| sc.seccomp_profile.as_ref())
+                .map(|p| p.type_.as_str()),
+            Some("RuntimeDefault")
+        );
+        let baseline_csc = baseline_spec.containers[0]
+            .security_context
+            .as_ref()
+            .unwrap();
+        assert_eq!(baseline_csc.seccomp_profile, None);
+        assert_eq!(baseline_csc.proc_mount, None);
+        assert!(baseline_spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|v| v.name != SHM_VOLUME));
+
+        // Full user-namespace + Localhost seccomp + Unmasked procMount + /dev/shm
+        // with tool_isolation enabled applies consistently to both containers.
+        let pod = isolated_pod(serde_json::json!({
+            "pod_options": {
+                "tool_isolation": true,
+                "host_users": false,
+                "seccomp_localhost_profile": "buzz-worker-bwrap.json",
+                "proc_mount": "Unmasked",
+                "shm_size_limit": "512Mi",
+            },
+        }));
+        let pod_spec = spec(&pod);
+        assert_eq!(pod_spec.host_users, Some(false));
+        assert_eq!(
+            pod_spec
+                .security_context
+                .as_ref()
+                .and_then(|sc| sc.seccomp_profile.as_ref())
+                .map(|p| p.type_.as_str()),
+            Some("RuntimeDefault"),
+            "Pod-level seccompProfile must remain RuntimeDefault"
+        );
+
+        assert_ne!(SHM_VOLUME, TOOLS_SHM_VOLUME);
+        for (name, volume) in [
+            (CONTAINER_NAME, SHM_VOLUME),
+            (TOOLS_CONTAINER_NAME, TOOLS_SHM_VOLUME),
+        ] {
+            let shm = pod_spec
+                .volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|v| v.name == volume)
+                .and_then(|v| v.empty_dir.as_ref())
+                .expect("private shm emptyDir");
+            assert_eq!(shm.medium.as_deref(), Some("Memory"));
+            assert_eq!(shm.size_limit.as_ref().map(|q| q.0.as_str()), Some("512Mi"));
+
+            let c = container(&pod, name);
+            let csc = c.security_context.as_ref().expect("container sc");
+            let seccomp = csc
+                .seccomp_profile
+                .as_ref()
+                .expect("container Localhost seccomp");
+            assert_eq!(seccomp.type_, "Localhost", "{name}");
+            assert_eq!(
+                seccomp.localhost_profile.as_deref(),
+                Some("buzz-worker-bwrap.json"),
+                "{name}"
+            );
+            assert_eq!(csc.proc_mount.as_deref(), Some("Unmasked"), "{name}");
+            let mounts = c.volume_mounts.as_ref().unwrap();
+            assert!(
+                mounts
+                    .iter()
+                    .any(|m| m.name == volume && m.mount_path == SHM_PATH),
+                "{name} missing /dev/shm mount"
+            );
+        }
+
+        // Chromium user-namespace sandbox without Unmasked proc_mount keeps
+        // procMount unset (default /proc masking).
+        let default_proc_pod = isolated_pod(serde_json::json!({
+            "pod_options": {
+                "host_users": false,
+                "seccomp_localhost_profile": "buzz-worker-bwrap.json",
+                "shm_size_limit": "512Mi",
+            },
+        }));
+        let agent_csc = container(&default_proc_pod, CONTAINER_NAME)
+            .security_context
+            .as_ref()
+            .unwrap();
+        assert_eq!(agent_csc.proc_mount, None);
+        assert_eq!(
+            agent_csc
+                .seccomp_profile
+                .as_ref()
+                .and_then(|p| p.localhost_profile.as_deref()),
+            Some("buzz-worker-bwrap.json")
+        );
+
+        // Each new field changes the create-intent fingerprint.
+        for (label, opts) in [
+            ("host_users", serde_json::json!({"host_users": false})),
+            (
+                "seccomp_localhost_profile",
+                serde_json::json!({
+                    "host_users": false,
+                    "seccomp_localhost_profile": "buzz-worker-bwrap.json",
+                }),
+            ),
+            (
+                "proc_mount",
+                serde_json::json!({
+                    "host_users": false,
+                    "proc_mount": "Unmasked",
+                }),
+            ),
+            (
+                "shm_size_limit",
+                serde_json::json!({"shm_size_limit": "512Mi"}),
+            ),
+        ] {
+            let fingerprint = |opts: &serde_json::Value| {
+                let cfg = config::parse(&serde_json::json!({
+                    "namespace": "buzz-agents-test",
+                    "image": format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64)),
+                    "pod_options": opts,
+                }))
+                .unwrap();
+                intent_template(&cfg, ["BUZZ_RELAY_URL".to_string()]).fingerprint()
+            };
+            let fp = fingerprint(&opts);
+            let mut baseline = opts;
+            baseline.as_object_mut().unwrap().remove(label);
+            let baseline_fp = fingerprint(&baseline);
+            assert_ne!(fp, baseline_fp, "{label} did not change fingerprint");
+        }
     }
 }

@@ -1,18 +1,34 @@
 #!/usr/bin/env bash
-# Prove the walkthrough-video toolchain works as the agent user with an empty
-# HOME, like the provider volume: install the browser that matches a pinned
-# Playwright, capture a page, narrate one line with Piper, and mux an MP4.
-# Needs network access for the npm package and the browser download.
+# Prove the walkthrough-video toolchain works offline as the agent user with an
+# empty HOME, like the provider volume: use the pre-baked Playwright + Chromium
+# without downloading a browser, capture a page, narrate one line with Piper,
+# and mux an MP4.
 set -euo pipefail
 IMAGE="${1:-buzz-agent:local}"
-docker run --rm --tmpfs /home/agent:uid=10001,gid=10001,mode=0700,exec \
+# Use the same pinned profile generator as the agent node installer.
+profile=$(mktemp -d)
+trap 'rm -rf "$profile"' EXIT
+docker run --rm --network none --entrypoint cat "$IMAGE" /opt/playwright/seccomp/seccomp.json > "$profile/seccomp.json"
+docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
+  --security-opt "seccomp=$profile/seccomp.json" --shm-size=512m \
+  --tmpfs /home/agent:uid=10001,gid=10001,mode=0700,exec \
   --entrypoint /bin/bash "$IMAGE" -ceu '
     work=$(mktemp -d)
     cd "$work"
-    # Outside a project, the install prints a warning box; failures still exit nonzero.
-    npx --yes playwright@1.64.1 install chromium >/dev/null 2>&1
-    npx --yes playwright@1.64.1 screenshot --viewport-size=1280,720 \
-      "data:text/html,<h1>walkthrough check</h1>" frame.png
+    test "$PLAYWRIGHT_BROWSERS_PATH" = /opt/playwright-browsers
+    test "$(playwright --version)" = "Version 1.66.1"
+    # Mirror frontend-turbo scripts/dev-setup.sh in a disposable HOME.
+    mkdir -p "$HOME/.pki/nssdb"
+    certutil -N -d "sql:$HOME/.pki/nssdb" --empty-password
+    export TRUST_STORES=nss
+    mkcert -cert-file localhost.crt -key-file localhost.key localhost 127.0.0.1 ::1
+    if buzz-browser-check . >untrusted.log 2>&1; then
+      echo "Chromium accepted an untrusted CA" >&2
+      exit 1
+    fi
+    grep -q ERR_CERT_AUTHORITY_INVALID untrusted.log || { cat untrusted.log >&2; exit 1; }
+    mkcert -install
+    buzz-browser-check . frame.png
     echo "This is a walkthrough narration check." \
       | "$WALKTHROUGH_CACHE/venv/bin/piper" \
           -m "$WALKTHROUGH_CACHE/voices/en_US-lessac-medium.onnx" -f line.wav

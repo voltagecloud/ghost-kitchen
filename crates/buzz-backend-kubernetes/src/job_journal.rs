@@ -513,6 +513,8 @@ pub(crate) fn verify(
         // Recovery must always create a new Pod with a fresh Pod UID.
         || actual.restart_policy != expected.restart_policy
         || actual.active_deadline_seconds != expected.active_deadline_seconds
+        // Kubernetes defaults hostUsers to true when the field is absent.
+        || actual.host_users.unwrap_or(true) != expected.host_users.unwrap_or(true)
         || actual.host_pid.unwrap_or_default()
         || actual.host_ipc.unwrap_or_default()
         || actual.host_network.unwrap_or_default()

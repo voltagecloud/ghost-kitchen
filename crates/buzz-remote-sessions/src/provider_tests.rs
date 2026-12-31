@@ -554,7 +554,12 @@ fn subagent_capability_is_public_but_credentials_still_fail() {
     for enabled in [true, false] {
         assert!(
             validate_provider_config(&serde_json::json!({"pod_options": {
-                "enable_subagents": enabled, "priority_class_name": "agent-session"
+                "enable_subagents": enabled,
+                "priority_class_name": "agent-session",
+                "host_users": false,
+                "seccomp_localhost_profile": "buzz-worker-bwrap.json",
+                "proc_mount": "Unmasked",
+                "shm_size_limit": "512Mi"
             }}))
             .is_ok()
         );

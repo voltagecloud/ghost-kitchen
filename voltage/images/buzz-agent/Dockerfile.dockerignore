@@ -106,6 +106,8 @@ voltage/
 !voltage/images/buzz-agent/heavy.py
 !voltage/images/buzz-agent/heavy-bin/
 !voltage/images/buzz-agent/worker.py
+!voltage/images/buzz-agent/browser-check.cjs
+!voltage/images/paseo-daemon/seccomp.mjs
 !voltage/images/buzz-agent/subagent.py
 !voltage/images/buzz-agent/buzz_job.py
 !voltage/images/buzz-agent/subagents.md

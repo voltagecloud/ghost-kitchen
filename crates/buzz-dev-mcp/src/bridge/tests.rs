@@ -43,6 +43,8 @@ fn child_env_is_built_from_allow_lists_only() {
         ("HOME", "/home/agent"),
         ("LANG", "C"),
         ("LC_ALL", "C"),
+        ("PLAYWRIGHT_BROWSERS_PATH", "/opt/playwright-browsers"),
+        ("WALKTHROUGH_CACHE", "/opt/walkthrough-video"),
         ("CLAUDE_CODE_OAUTH_TOKEN", MARKER),
         ("CODEX_ACCESS_TOKEN", MARKER),
         ("OPENAI_API_KEY", MARKER),
@@ -54,6 +56,7 @@ fn child_env_is_built_from_allow_lists_only() {
     let client = map(&[
         ("BUZZ_RELAY_URL", "ws://relay"),
         ("BUZZ_PRIVATE_KEY", "nsec-synthetic"),
+        ("PLAYWRIGHT_BROWSERS_PATH", "/tmp/client-spoof"),
         ("CODEX_ACCESS_TOKEN", MARKER),
         ("CLAUDE_CONFIG_DIR", "/var/lib/buzz/claude-account"),
         ("CODEX_HOME", "/home/agent/.codex"),
@@ -63,6 +66,14 @@ fn child_env_is_built_from_allow_lists_only() {
     let env = build_child_env(&server, &client, Path::new("/home/agent"));
     assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
     assert_eq!(env.get("LC_ALL").map(String::as_str), Some("C"));
+    assert_eq!(
+        env.get("PLAYWRIGHT_BROWSERS_PATH").map(String::as_str),
+        Some("/opt/playwright-browsers")
+    );
+    assert_eq!(
+        env.get("WALKTHROUGH_CACHE").map(String::as_str),
+        Some("/opt/walkthrough-video")
+    );
     assert_eq!(env.get("EXTRA_OK").map(String::as_str), Some("ok"));
     assert_eq!(
         env.get("BUZZ_RELAY_URL").map(String::as_str),

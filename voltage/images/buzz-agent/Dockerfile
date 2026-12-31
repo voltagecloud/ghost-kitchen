@@ -54,7 +54,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates curl git gh gnupg openssh-client socat tini \
         build-essential clang cmake mold pkg-config libssl-dev protobuf-compiler \
         python3 python3-venv python3-pip python3-tomli-w golang-go postgresql-client sqlite3 \
-        jq unzip time procps just awscli ffmpeg bubblewrap \
+        jq unzip time procps just awscli ffmpeg bubblewrap mkcert libnss3-tools \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 agent \
     && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/agent agent
@@ -138,14 +138,21 @@ RUN case "$TARGETARCH" in \
 # so its background updater cannot replace it.
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \
     sh /tmp/install-agy.sh /usr/local/bin/agy
-# Browser recording and narration for the walkthrough-video skill.
-# Each Playwright version has its own browser build, so the image carries only
-# the system libraries Chromium needs; the agent installs the browser that
-# matches the target repository's Playwright at runtime. Piper and its voices
-# live outside the /home/agent volume. The skill's setup script finds them
-# through WALKTHROUGH_CACHE and skips its own setup.
-ENV WALKTHROUGH_CACHE=/opt/walkthrough-video
-RUN npx --yes playwright@1.64.1 install-deps chromium \
+# Browser testing, recording, and narration (Playwright + walkthrough-video).
+# Pre-bake Playwright 1.66.1 (matching frontend-turbo/packages/e2e) and its
+# Chromium binaries (including headless shell) into root-owned, read-only paths
+# outside /home/agent so sessions and isolated tools containers can run offline
+# without a ~330 MiB runtime download. Repos pinning another Playwright version
+# can install into a writable scratch PLAYWRIGHT_BROWSERS_PATH using these OS
+# deps. Piper and its voices live outside /home/agent under WALKTHROUGH_CACHE.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
+    WALKTHROUGH_CACHE=/opt/walkthrough-video
+RUN install -d -m 0755 /opt/playwright "$PLAYWRIGHT_BROWSERS_PATH" \
+    && npm --prefix /opt/playwright install --no-save --no-audit --no-fund playwright@1.66.1 \
+    && ln -s /opt/playwright/node_modules/.bin/playwright /usr/local/bin/playwright \
+    && /opt/playwright/node_modules/.bin/playwright install-deps chromium \
+    && /opt/playwright/node_modules/.bin/playwright install chromium \
+    && chmod -R a+rX,go-w /opt/playwright "$PLAYWRIGHT_BROWSERS_PATH" \
     && rm -rf /var/lib/apt/lists/* /root/.npm \
     && python3 -m venv "$WALKTHROUGH_CACHE/venv" \
     && "$WALKTHROUGH_CACHE/venv/bin/pip" install --no-cache-dir piper-tts==1.8.0 \
@@ -161,6 +168,10 @@ RUN npx --yes playwright@1.64.1 install-deps chromium \
         5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f en_US-lessac-medium.onnx \
         efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0 en_US-lessac-medium.onnx.json \
         | sha256sum -c -
+# Keep the offline Docker test on the same architecture-specific profile as
+# the staging node installer. The runtime only uses the profile set by kubelet.
+RUN --mount=type=bind,source=voltage/images/paseo-daemon/seccomp.mjs,target=/tmp/seccomp.mjs \
+    node /tmp/seccomp.mjs /opt/playwright/seccomp
 COPY voltage/images/buzz-agent/checkpoint-gitleaks.toml /opt/agent-tools/checkpoint-gitleaks.toml
 WORKDIR /opt/buzz-runtimes
 COPY voltage/images/buzz-agent/package.json voltage/images/buzz-agent/package-lock.json ./
@@ -194,6 +205,7 @@ COPY --chmod=0755 voltage/images/buzz-agent/checkpoint.py /usr/local/bin/buzz-ag
 COPY --chmod=0755 voltage/images/buzz-agent/review.py /usr/local/bin/buzz-agent-review
 COPY --chmod=0755 voltage/images/buzz-agent/heavy.py /usr/local/bin/buzz-heavy
 COPY --chmod=0755 voltage/images/buzz-agent/worker.py /usr/local/bin/buzz-agent-worker
+COPY --chmod=0755 voltage/images/buzz-agent/browser-check.cjs /usr/local/bin/buzz-browser-check
 COPY --chmod=0755 voltage/images/buzz-agent/subagent.py /usr/local/bin/buzz-subagent
 COPY --chmod=0644 voltage/images/buzz-agent/buzz_job.py /usr/local/bin/buzz_job.py
 # COPY --chmod also sets the mode of a directory it creates, so create this one first:
