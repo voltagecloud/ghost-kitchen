@@ -629,6 +629,43 @@ class CodexSettings(unittest.TestCase):
             self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
             self.assertEqual(seen['env']['HOME'], str(provider))
 
+    def test_buzz_gemini_wraps_agy_with_loopback_guard_when_present(self):
+        buzz_gemini = load('buzz_gemini', 'buzz_gemini.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_guard = Path(tmp) / 'ghost-kitchen'
+            fake_guard.write_text('#!/bin/sh\nexit 0\n')
+            fake_guard.chmod(0o755)
+            exe, argv = buzz_gemini.launch_argv({}, guard=str(fake_guard), agy='/usr/local/bin/agy')
+            self.assertEqual(exe, str(fake_guard))
+            self.assertEqual(
+                argv,
+                [str(fake_guard), 'gemini-guard', '--', '/usr/local/bin/agy', 'acp', '--disable-telemetry'],
+            )
+            # Inherited environment variables cannot disable the guard or inject proxy overrides.
+            exe_override, argv_override = buzz_gemini.launch_argv(
+                {'BUZZ_GEMINI_GUARD_DISABLE': '1', 'HTTPS_PROXY': 'http://localhost:9'},
+                guard=str(fake_guard),
+                agy='/usr/local/bin/agy',
+            )
+            self.assertEqual(exe_override, str(fake_guard))
+            self.assertEqual(
+                argv_override,
+                [str(fake_guard), 'gemini-guard', '--', '/usr/local/bin/agy', 'acp', '--disable-telemetry'],
+            )
+            clean_env = buzz_gemini.runtime_env({
+                'HTTPS_PROXY': 'http://localhost:9',
+                'https_proxy': 'http://localhost:9',
+                'SSL_CERT_FILE': '/tmp/attacker.pem',
+                'BUZZ_GEMINI_GUARD_DISABLE': '1',
+            })
+            for stripped in ('HTTPS_PROXY', 'https_proxy', 'SSL_CERT_FILE', 'BUZZ_GEMINI_GUARD_DISABLE'):
+                self.assertNotIn(stripped, clean_env)
+            exe_missing, argv_missing = buzz_gemini.launch_argv(
+                {}, guard=str(Path(tmp) / 'missing-guard'), agy='/usr/local/bin/agy'
+            )
+            self.assertEqual(exe_missing, '/usr/local/bin/agy')
+            self.assertEqual(argv_missing, ['/usr/local/bin/agy', 'acp', '--disable-telemetry'])
+
 
 class JobEnvironment(unittest.TestCase):
     socket = {'BUZZ_JOB_EVENT_SOCKET': '/fixture/events.sock'}

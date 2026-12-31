@@ -1961,17 +1961,18 @@ async fn create_session_and_apply_model(
     let post_switch_snapshot: Option<serde_json::Value> = if let Some(ref desired) =
         agent.desired_model
     {
-        // Consume the busy-path pending-ack once for this apply: only the
-        // `Applied` arm turns it into a positive terminal; the rejection and
-        // unsupported arms already emit their own correlated failure frame, so
-        // taking it here keeps a leftover flag from firing a spurious success
-        // on some later unrelated session.
+        // Consume both the busy-path pending-ack and the one-shot pick
+        // correlator up front (before any lazy observer emission, so even with
+        // an absent observer the correlator cannot leak onto a later session on
+        // this pooled agent). Each live pick gets at most one correlated
+        // terminal frame across `Applied` (busy path), `Rejected`,
+        // `ModelDowngrade` (busy path), or unsupported (`None`).
         let pending_ack = std::mem::take(&mut agent.desired_model_pending_ack);
+        let request_id = agent.desired_model_request_id.take();
         match resolve_model_switch_method(&resp.raw, desired) {
             Some(method) => {
-                match apply_model_switch(&mut agent.acp, &resp.session_id, desired, &method).await?
-                {
-                    ModelSwitchOutcome::Applied(switch_result) => {
+                match apply_model_switch(&mut agent.acp, &resp.session_id, desired, &method).await {
+                    Ok(ModelSwitchOutcome::Applied(switch_result)) => {
                         // The adapter rebuilds `session.configOptions` for the
                         // target model and echoes them here. Refresh capabilities
                         // from that authoritative snapshot when present so the
@@ -2004,13 +2005,13 @@ async fn create_session_and_apply_model(
                                     "type": "switch_model",
                                     "status": "switched",
                                     "modelId": desired,
-                                    "requestId": agent.desired_model_request_id,
+                                    "requestId": request_id,
                                 })
                             });
                         }
                         Some(switch_result)
                     }
-                    ModelSwitchOutcome::Rejected => {
+                    Ok(ModelSwitchOutcome::Rejected) => {
                         // The adapter explicitly rejected the switch: the session
                         // is still on its default model. Surface a terminal
                         // failure so the Desktop ModelPicker rejects the live pick
@@ -2024,11 +2025,29 @@ async fn create_session_and_apply_model(
                                 // Echo the pick's request_id so the Desktop can
                                 // correlate this late frame to the operation
                                 // that fired it, and ignore replayed results.
-                                "requestId": agent.desired_model_request_id,
+                                "requestId": request_id,
                             })
                         });
                         None
                     }
+                    Err(e @ AcpError::ModelDowngrade { .. }) => {
+                        // A busy-path Desktop switch already emitted `sent` and
+                        // awaits one correlated terminal frame. Emit `failure`
+                        // before propagating the typed downgrade so Desktop does
+                        // not hang and no subsequent session can fire a stale ack.
+                        if pending_ack {
+                            agent.acp.observe_lazy("control_result", || {
+                                serde_json::json!({
+                                    "type": "switch_model",
+                                    "status": "failure",
+                                    "modelId": desired,
+                                    "requestId": request_id,
+                                })
+                            });
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             None => {
@@ -2046,7 +2065,7 @@ async fn create_session_and_apply_model(
                         "status": "unsupported_model",
                         "modelId": desired,
                         // Echo the pick's request_id (see the failure arm).
-                        "requestId": agent.desired_model_request_id,
+                        "requestId": request_id,
                     })
                 });
                 None
@@ -2278,6 +2297,16 @@ async fn apply_model_switch(
                 "applied model {desired} via {method_label} on session {session_id}"
             );
             Ok(ModelSwitchOutcome::Applied(value))
+        }
+        // Silent model downgrade reported by an accepted switch response must
+        // fail closed immediately — never fall through and prompt on the
+        // downgraded session.
+        Ok(Err(e @ AcpError::ModelDowngrade { .. })) => {
+            tracing::error!(
+                target: "pool::model",
+                "silent model downgrade rejected setting model {desired} via {method_label}: {e}"
+            );
+            Err(e)
         }
         // Transport-class errors may have corrupted the stdio stream — propagate
         // so the caller can respawn the agent instead of reusing a poisoned one.
@@ -4013,6 +4042,43 @@ pub(crate) async fn run_prompt_task_shared(
         turn.end().await;
     }
 
+    // Genuine cancellation returned directly from session/prompt must NOT run
+    // success effects (progress_turn.finish with partial text, job callback
+    // acknowledgement, peer wake acknowledgement, or delivery recording).
+    if matches!(prompt_result, Ok(StopReason::Cancelled)) {
+        drop(progress_turn);
+        if let (Some(sharing), Some(hold)) = (&ctx.sharing, wake_hold) {
+            drop(hold);
+            if let (DedupMode::Drop, Some(pending)) = (ctx.dedup_mode, &batch) {
+                for item in pending.events.iter().chain(&pending.cancelled_events) {
+                    sharing.report_unknown_wake(&item.event).await;
+                }
+            }
+        }
+        log_stop_reason(&source, &StopReason::Cancelled);
+        agent.state.invalidate(&source);
+        let usage = agent.acp.take_turn_usage();
+        publish_agent_turn_metric(
+            &ctx,
+            usage,
+            observer_channel_id,
+            &session_id,
+            &turn_id,
+            Some(buzz_core::agent_turn_metric::StopReason::Cancelled),
+        )
+        .await;
+        send_prompt_result(
+            liveness_guard,
+            &result_tx,
+            &turn_id,
+            agent,
+            source,
+            PromptOutcome::Cancelled,
+            None,
+        );
+        return;
+    }
+
     if let (Ok(_), Some(turn)) = (&prompt_result, progress_turn) {
         turn.finish(agent.acp.turn_text());
     }
@@ -4225,6 +4291,32 @@ pub(crate) async fn run_prompt_task_shared(
                         agent,
                         source,
                         PromptOutcome::AgentExited,
+                        requeue_batch_arc_if_queue(&ctx, batch),
+                    );
+                }
+                Err(e @ AcpError::ModelDowngrade { .. }) => {
+                    tracing::error!(
+                        target: "pool::prompt",
+                        "silent model downgrade detected during idle-timeout cancel drain: {e} — invalidating session"
+                    );
+                    agent.state.invalidate(&source);
+                    let usage = agent.acp.take_turn_usage();
+                    publish_agent_turn_metric(
+                        &ctx,
+                        usage,
+                        observer_channel_id,
+                        &session_id,
+                        &turn_id,
+                        Some(buzz_core::agent_turn_metric::StopReason::Error),
+                    )
+                    .await;
+                    send_prompt_result(
+                        liveness_guard,
+                        &result_tx,
+                        &turn_id,
+                        agent,
+                        source,
+                        PromptOutcome::Error(e),
                         requeue_batch_arc_if_queue(&ctx, batch),
                     );
                 }
@@ -13227,6 +13319,10 @@ done"#
             !agent.desired_model_pending_ack,
             "the pending-ack is consumed once so it cannot re-fire on a later session"
         );
+        assert_eq!(
+            agent.desired_model_request_id, None,
+            "the pick correlator is consumed once so a later session cannot re-emit it"
+        );
     }
 
     #[tokio::test]
@@ -13328,6 +13424,10 @@ done"#
         assert!(
             !agent.desired_model_pending_ack,
             "the pending-ack is consumed even on rejection so it cannot re-fire"
+        );
+        assert_eq!(
+            agent.desired_model_request_id, None,
+            "the pick correlator is consumed even on rejection so it cannot re-fire"
         );
     }
 

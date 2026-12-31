@@ -100,6 +100,14 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
         None => error.to_string(),
     };
     let data = error.get("data").filter(|data| !data.is_null()).cloned();
+    if let Some((requested, served)) = parse_downgrade_rejection_text(&message).or_else(|| {
+        data.as_ref()
+            .and_then(|d| d.get("message"))
+            .and_then(|m| m.as_str())
+            .and_then(parse_downgrade_rejection_text)
+    }) {
+        return AcpError::ModelDowngrade { requested, served };
+    }
     AcpError::AgentError {
         code,
         message,
@@ -223,6 +231,207 @@ pub struct AcpClient {
     /// message. agy ends a failed turn with `end_turn` and a final
     /// "⚠ <message>" line instead of an error; see [`agy_limit_error`].
     agy_last_message: Option<AgyMessage>,
+    /// Per-session accepted model selection and resolved model config option IDs,
+    /// keyed by ACP `sessionId` so multi-session clients never bleed state across
+    /// sessions.
+    session_models: std::collections::HashMap<String, SessionModelState>,
+    /// The ACP `sessionId` of the currently in-flight `session/prompt`, used to
+    /// scope `session/update` model-drift checks to the active turn and ignore
+    /// late notifications from other sessions.
+    active_prompt_session_id: Option<String>,
+    /// If a `session/update` notification for [`Self::active_prompt_session_id`]
+    /// during the active prompt reported a served model diverging from that
+    /// session's accepted model, records `(requested, served)` so the turn fails
+    /// closed before any successful completion.
+    turn_model_downgrade: Option<(String, String)>,
+}
+
+/// Per-session accepted model selection and adapter-defined model config option IDs.
+#[derive(Debug, Default, Clone)]
+struct SessionModelState {
+    /// Adapter-advertised `configId`/`id` values for `category == "model"` options.
+    model_config_ids: Vec<String>,
+    /// The resolved model `configId`/`id` currently governing this session's
+    /// accepted model selection when selected via `configOptions`.
+    active_model_config_id: Option<String>,
+    /// Most recently accepted concrete model ID for this session.
+    accepted_model: Option<String>,
+}
+
+fn is_concrete_model_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("default")
+        && !trimmed.eq_ignore_ascii_case("auto")
+        && !canonical_model_base(trimmed).is_empty()
+}
+
+fn config_option_id(opt: &serde_json::Value) -> Option<&str> {
+    opt.get("configId")
+        .or_else(|| opt.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Canonical model base identity for comparing a requested model against an
+/// observed/served `modelVersion` or ACP model ID.
+pub(crate) fn canonical_model_base(raw: &str) -> String {
+    let tail = raw.trim().rsplit('/').next().unwrap_or("").trim();
+    let lower = tail.to_ascii_lowercase();
+    let without_ctx = match lower.rfind('[') {
+        Some(idx) if lower.ends_with(']') => &lower[..idx],
+        _ => lower.as_str(),
+    };
+    let without_route = match without_ctx.rsplit_once(':') {
+        Some((
+            prefix,
+            "nitro" | "free" | "floor" | "online" | "extended" | "thinking" | "beta",
+        )) => prefix,
+        _ => without_ctx,
+    };
+    let mut base = without_route
+        .strip_prefix("gemini-")
+        .unwrap_or(without_route);
+
+    loop {
+        let before = base;
+        for suffix in [
+            "-minimal",
+            "-low",
+            "-medium",
+            "-high",
+            "-xhigh",
+            "-max",
+            "-thinking",
+            "-tiered",
+            "-preview",
+            "-exp",
+            "-latest",
+            "-stable",
+            "-beta",
+            "-alpha",
+        ] {
+            if let Some(stripped) = base.strip_suffix(suffix) {
+                if !stripped.is_empty() {
+                    base = stripped;
+                }
+            }
+        }
+        if let Some(stripped) = strip_trailing_date_or_revision(base) {
+            base = stripped;
+        }
+        if base == before {
+            break;
+        }
+    }
+    base.to_owned()
+}
+
+fn is_ascii_digits(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_trailing_date_or_revision(s: &str) -> Option<&str> {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() >= 4
+        && is_ascii_digits(parts[parts.len() - 3], 4)
+        && is_ascii_digits(parts[parts.len() - 2], 2)
+        && is_ascii_digits(parts[parts.len() - 1], 2)
+    {
+        let cut = parts[parts.len() - 3].len()
+            + parts[parts.len() - 2].len()
+            + parts[parts.len() - 1].len()
+            + 3;
+        return (s.len() > cut).then(|| &s[..s.len() - cut]);
+    }
+    if parts.len() >= 3 {
+        let a = parts[parts.len() - 2];
+        let b = parts[parts.len() - 1];
+        let two_part_date = (is_ascii_digits(a, 2) && is_ascii_digits(b, 4))
+            || (is_ascii_digits(a, 4) && is_ascii_digits(b, 2))
+            || (is_ascii_digits(a, 2) && is_ascii_digits(b, 2));
+        if two_part_date {
+            let cut = a.len() + b.len() + 2;
+            return (s.len() > cut).then(|| &s[..s.len() - cut]);
+        }
+    }
+    if parts.len() >= 2 {
+        let last = parts[parts.len() - 1];
+        if is_ascii_digits(last, 8) || is_ascii_digits(last, 3) {
+            let cut = last.len() + 1;
+            return (s.len() > cut).then(|| &s[..s.len() - cut]);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `served` matches the requested model tier/family.
+pub(crate) fn model_version_matches(requested: &str, served: &str) -> bool {
+    let req = canonical_model_base(requested);
+    if req.is_empty() {
+        return false;
+    }
+    let got = canonical_model_base(served);
+    if got.is_empty() {
+        return false;
+    }
+    if req == got {
+        return true;
+    }
+    if let Some(placeholder_id) = req.strip_prefix("model_placeholder_") {
+        if placeholder_id.is_empty() {
+            return false;
+        }
+        let served_tail = served.trim().rsplit('/').next().unwrap_or("").trim();
+        let is_gemini_family = served_tail.to_ascii_lowercase().starts_with("gemini-")
+            || got.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        return is_gemini_family && !got.contains("flash-lite");
+    }
+    false
+}
+
+/// Extract `(requested, served)` from a `gemini-guard` (transient attempt or
+/// terminal) or upstream downgrade rejection message.
+fn parse_downgrade_rejection_text(text: &str) -> Option<(String, String)> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("silent model downgrade rejected") {
+        let after_marker = &text[pos + "silent model downgrade rejected".len()..];
+        if let Some((prefix, rest)) = after_marker.split_once(':') {
+            let prefix_trim = prefix.trim();
+            let valid_prefix = prefix_trim.is_empty()
+                || prefix_trim
+                    .strip_prefix("(attempt ")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if valid_prefix {
+                let detail = rest.trim();
+                if let Some((req_part, served_part)) = detail
+                    .split_once(", upstream served ")
+                    .or_else(|| detail.split_once(", served "))
+                {
+                    let requested = req_part
+                        .trim()
+                        .strip_prefix("requested ")
+                        .unwrap_or(req_part.trim())
+                        .trim();
+                    let served = served_part
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c: char| matches!(c, '.' | ',' | ')' | '"' | '\''));
+                    if !requested.is_empty() && !served.is_empty() {
+                        return Some((requested.to_owned(), served.to_owned()));
+                    }
+                }
+                return Some(("requested model".to_owned(), "downgraded model".to_owned()));
+            }
+        }
+    }
+    if lower.contains("downgraded_endpoint_exhausted") || lower.contains("model_version_mismatch") {
+        return Some(("requested model".to_owned(), "downgraded model".to_owned()));
+    }
+    None
 }
 
 /// Longest tail of an agy assistant message kept for [`agy_limit_error`].
@@ -258,14 +467,27 @@ impl AgyMessage {
 /// reply or "⚠ <message>" alone, and still answers `end_turn`. Only a final
 /// line in that frame whose message is account-limit wording counts; any
 /// other ending stays an ordinary turn.
-fn agy_limit_error(message: &str) -> Option<AcpError> {
+fn extract_agy_warning_text(message: &str) -> Option<&str> {
     let body = message.strip_suffix('\n').unwrap_or(message);
     let line = body.rsplit_once('\n').map_or(body, |(_, line)| line);
     let line = line
         .strip_prefix('⚠')?
         .trim_start_matches('\u{fe0f}')
         .trim_start();
-    let text = line.strip_prefix("agent executor error: ").unwrap_or(line);
+    Some(line.strip_prefix("agent executor error: ").unwrap_or(line))
+}
+
+fn agy_downgrade_error(message: &str) -> Option<AcpError> {
+    let text = extract_agy_warning_text(message)?;
+    let (requested, served) = parse_downgrade_rejection_text(text)?;
+    Some(AcpError::ModelDowngrade { requested, served })
+}
+
+fn agy_limit_error(message: &str) -> Option<AcpError> {
+    let text = extract_agy_warning_text(message)?;
+    if let Some((requested, served)) = parse_downgrade_rejection_text(text) {
+        return Some(AcpError::ModelDowngrade { requested, served });
+    }
     crate::account_limit::AccountLimit::from_text(text)?;
     Some(AcpError::AgyQuotaNotice(text.to_owned()))
 }
@@ -690,6 +912,9 @@ impl AcpClient {
             claude_thinking_summaries,
             agy_last_message: (crate::config::normalize_agent_command_identity(command) == "agy")
                 .then(AgyMessage::default),
+            session_models: std::collections::HashMap::new(),
+            active_prompt_session_id: None,
+            turn_model_downgrade: None,
         })
     }
 
@@ -861,6 +1086,7 @@ impl AcpClient {
             .as_str()
             .ok_or_else(|| AcpError::Protocol("session/new response missing sessionId".into()))?
             .to_owned();
+        self.record_session_new_model_state(&session_id, &result);
         tracing::info!(target: "acp::session", "session created: {session_id}");
         Ok(SessionNewResponse {
             session_id,
@@ -915,7 +1141,11 @@ impl AcpClient {
             "configId": config_id,
             "value": value,
         });
-        self.send_request("session/set_config_option", params).await
+        let resp = self
+            .send_request("session/set_config_option", params)
+            .await?;
+        self.record_accepted_config_option(session_id, config_id, value, &resp)?;
+        Ok(resp)
     }
 
     /// Send `session/set_model` (unstable ACP path).
@@ -928,7 +1158,9 @@ impl AcpClient {
             "sessionId": session_id,
             "modelId": model_id,
         });
-        self.send_request("session/set_model", params).await
+        let resp = self.send_request("session/set_model", params).await?;
+        self.record_accepted_model(session_id, model_id, &resp)?;
+        Ok(resp)
     }
 
     /// Send `session/prompt` with idle-based timeout instead of wall-clock.
@@ -1006,6 +1238,8 @@ impl AcpClient {
         self.standard_usage.begin_turn(session_id);
         self.turn_text.clear();
         self.turn_started = false;
+        self.active_prompt_session_id = Some(session_id.to_owned());
+        self.turn_model_downgrade = None;
         if let Some(message) = self.agy_last_message.as_mut() {
             *message = AgyMessage::default();
         }
@@ -1030,6 +1264,7 @@ impl AcpClient {
         if let Err(e) = write_result {
             self.last_prompt_id = None;
             self.current_hard_deadline = None;
+            self.active_prompt_session_id = None;
             return Err(e);
         }
 
@@ -1049,17 +1284,19 @@ impl AcpClient {
             Ok(_) => {
                 self.last_prompt_id = None;
                 self.current_hard_deadline = None;
+                self.active_prompt_session_id = None;
             }
             Err(AcpError::IdleTimeout(_) | AcpError::HardTimeout { .. }) => {
-                // Leave last_prompt_id and current_hard_deadline set —
-                // caller will invoke cancel_with_cleanup.
+                // Leave last_prompt_id, current_hard_deadline, and
+                // active_prompt_session_id set — caller will invoke cancel_with_cleanup.
             }
             Err(_) => {
                 self.last_prompt_id = None;
                 self.current_hard_deadline = None;
+                self.active_prompt_session_id = None;
             }
         }
-        self.parse_prompt_response(session_id, &result?)
+        self.finalize_prompt_result(session_id, result, true)
     }
 
     /// Send a `session/cancel` **notification** (no `id` field, no response expected).
@@ -1294,8 +1531,46 @@ impl AcpClient {
                 hard_deadline,
                 remaining,
             )
-            .await?;
-        self.parse_prompt_response(session_id, &result)
+            .await;
+        self.active_prompt_session_id = None;
+        self.finalize_prompt_result(session_id, result, false)
+    }
+
+    /// Resolve a `session/prompt` or cancel-drain result into a [`StopReason`],
+    /// ensuring an already-observed silent model downgrade is not masked by a
+    /// generic terminal JSON-RPC `AgentError`, while preserving genuine
+    /// `StopReason::Cancelled` precedence and transport-error respawn semantics.
+    fn finalize_prompt_result(
+        &mut self,
+        session_id: &str,
+        result: Result<serde_json::Value, AcpError>,
+        preserve_downgrade_on_timeout: bool,
+    ) -> Result<StopReason, AcpError> {
+        match result {
+            Ok(val) => self.parse_prompt_response(session_id, &val),
+            Err(err @ AcpError::AgentError { .. }) => {
+                if let Some((requested, served)) = self.turn_model_downgrade.take() {
+                    return Err(AcpError::ModelDowngrade { requested, served });
+                }
+                if let Some(downgrade) = self
+                    .agy_last_message
+                    .as_ref()
+                    .and_then(|m| agy_downgrade_error(&m.tail))
+                {
+                    return Err(downgrade);
+                }
+                Err(err)
+            }
+            Err(err @ (AcpError::IdleTimeout(_) | AcpError::HardTimeout { .. }))
+                if preserve_downgrade_on_timeout =>
+            {
+                Err(err)
+            }
+            Err(err) => {
+                self.turn_model_downgrade = None;
+                Err(err)
+            }
+        }
     }
 
     /// Serialize `value` as a single NDJSON line and flush to the agent's stdin.
@@ -1990,6 +2265,26 @@ impl AcpClient {
     /// leave it `None` and are steered via `_session/steering` instead, which
     /// needs no run id.
     fn handle_session_update(&mut self, msg: &serde_json::Value) -> bool {
+        let msg_session_id = msg
+            .pointer("/params/sessionId")
+            .and_then(serde_json::Value::as_str);
+        // Gate ALL turn-scoped mutations when a prompt is active and the update
+        // explicitly carries a different sessionId (late/cross-session traffic).
+        // Retain missing-ID compatibility (`None`) and direct unit-test calls
+        // when no prompt session is active (`active_prompt_session_id` is `None`).
+        if let (Some(update_sid), Some(active_sid)) =
+            (msg_session_id, self.active_prompt_session_id.as_deref())
+        {
+            if update_sid != active_sid {
+                tracing::debug!(
+                    target: "acp::update",
+                    %update_sid,
+                    %active_sid,
+                    "ignoring session/update for inactive session"
+                );
+                return false;
+            }
+        }
         let update = &msg["params"]["update"];
         let update_type = update
             .get("sessionUpdate")
@@ -1998,6 +2293,7 @@ impl AcpClient {
         if !is_session_metadata_update(update_type) {
             self.turn_started = true;
         }
+        self.observe_update_model_drift(msg_session_id, update, update_type);
 
         match update_type {
             "agent_message_chunk" => {
@@ -2292,6 +2588,277 @@ impl AcpClient {
         Ok(())
     }
 
+    fn record_session_new_model_state(&mut self, session_id: &str, result: &serde_json::Value) {
+        let model_options = extract_model_config_options(result);
+        let mut model_config_ids = Vec::new();
+        for opt in &model_options {
+            if let Some(id) = config_option_id(opt) {
+                if !model_config_ids.iter().any(|existing| existing == id) {
+                    model_config_ids.push(id.to_owned());
+                }
+            }
+        }
+        let mut active_model_config_id = None;
+        let mut accepted_model = None;
+        if model_options.len() == 1 {
+            if let Some(current) = model_options[0]
+                .get("currentValue")
+                .and_then(|v| v.as_str())
+                .filter(|v| is_concrete_model_id(v))
+            {
+                accepted_model = Some(current.trim().to_owned());
+                active_model_config_id = config_option_id(&model_options[0]).map(str::to_owned);
+            }
+        }
+        if accepted_model.is_none() {
+            if let Some(current) = extract_model_state(result)
+                .as_ref()
+                .and_then(|m| m.get("currentModelId"))
+                .and_then(|v| v.as_str())
+                .filter(|v| is_concrete_model_id(v))
+            {
+                accepted_model = Some(current.trim().to_owned());
+            }
+        }
+        self.session_models.insert(
+            session_id.to_owned(),
+            SessionModelState {
+                model_config_ids,
+                active_model_config_id,
+                accepted_model,
+            },
+        );
+    }
+
+    fn record_accepted_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+        resp: &serde_json::Value,
+    ) -> Result<(), AcpError> {
+        let resp_model_options = extract_model_config_options(resp);
+        let resp_model_ids: Vec<String> = resp_model_options
+            .iter()
+            .filter_map(config_option_id)
+            .map(str::to_owned)
+            .collect();
+
+        let existing_known = self
+            .session_models
+            .get(session_id)
+            .is_some_and(|e| e.model_config_ids.iter().any(|id| id == config_id));
+        let is_model_option = existing_known
+            || resp_model_ids.iter().any(|id| id == config_id)
+            || config_id.eq_ignore_ascii_case("model");
+
+        // Reject successful switch responses that explicitly report a different
+        // selected model before mutating session state so prior accepted
+        // selections remain intact.
+        if is_model_option && is_concrete_model_id(value) {
+            if let Some(options) = resp.get("configOptions").and_then(|v| v.as_array()) {
+                for opt in options {
+                    if config_option_id(opt) == Some(config_id) {
+                        if let Some(current) = opt
+                            .get("currentValue")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !model_version_matches(value, current) {
+                                return Err(AcpError::ModelDowngrade {
+                                    requested: value.trim().to_owned(),
+                                    served: current.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(current) = resp
+                .pointer("/models/currentModelId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| is_concrete_model_id(s))
+            {
+                if !model_version_matches(value, current) {
+                    return Err(AcpError::ModelDowngrade {
+                        requested: value.trim().to_owned(),
+                        served: current.to_owned(),
+                    });
+                }
+            }
+        }
+
+        let entry = self
+            .session_models
+            .entry(session_id.to_owned())
+            .or_default();
+        if !resp_model_ids.is_empty() {
+            entry.model_config_ids = resp_model_ids;
+        }
+        if is_model_option {
+            if !entry.model_config_ids.iter().any(|id| id == config_id) {
+                entry.model_config_ids.push(config_id.to_owned());
+            }
+            entry.active_model_config_id = Some(config_id.to_owned());
+            entry.accepted_model = is_concrete_model_id(value).then(|| value.trim().to_owned());
+        }
+        Ok(())
+    }
+
+    fn record_accepted_model(
+        &mut self,
+        session_id: &str,
+        model_id: &str,
+        resp: &serde_json::Value,
+    ) -> Result<(), AcpError> {
+        let resp_model_options = extract_model_config_options(resp);
+        let resp_model_ids: Vec<String> = resp_model_options
+            .iter()
+            .filter_map(config_option_id)
+            .map(str::to_owned)
+            .collect();
+
+        if is_concrete_model_id(model_id) {
+            for reported in [
+                resp.pointer("/models/currentModelId"),
+                resp.get("currentModelId"),
+                resp.get("modelId"),
+            ] {
+                if let Some(served) = reported
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !model_version_matches(model_id, served) {
+                        return Err(AcpError::ModelDowngrade {
+                            requested: model_id.trim().to_owned(),
+                            served: served.to_owned(),
+                        });
+                    }
+                }
+            }
+            if resp_model_options.len() == 1 {
+                if let Some(current) = resp_model_options[0]
+                    .get("currentValue")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_concrete_model_id(s))
+                {
+                    if !model_version_matches(model_id, current) {
+                        return Err(AcpError::ModelDowngrade {
+                            requested: model_id.trim().to_owned(),
+                            served: current.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let entry = self
+            .session_models
+            .entry(session_id.to_owned())
+            .or_default();
+        if !resp_model_ids.is_empty() {
+            entry.model_config_ids = resp_model_ids;
+        }
+        entry.active_model_config_id = None;
+        entry.accepted_model = is_concrete_model_id(model_id).then(|| model_id.trim().to_owned());
+        Ok(())
+    }
+
+    fn observe_update_model_drift(
+        &mut self,
+        msg_session_id: Option<&str>,
+        update: &serde_json::Value,
+        update_type: &str,
+    ) {
+        let Some(active_session_id) = self.active_prompt_session_id.as_deref() else {
+            return;
+        };
+        if let Some(update_session_id) = msg_session_id {
+            if update_session_id != active_session_id {
+                return;
+            }
+        }
+        let Some(session_state) = self.session_models.get(active_session_id) else {
+            return;
+        };
+        let Some(requested) = session_state.accepted_model.as_deref() else {
+            return;
+        };
+        if self.turn_model_downgrade.is_some() {
+            return;
+        }
+        let observed = update
+            .pointer("/_meta/modelVersion")
+            .or_else(|| update.pointer("/_meta/model_version"))
+            .or_else(|| update.pointer("/_meta/model"))
+            .or_else(|| update.get("modelVersion"))
+            .or_else(|| update.get("model_version"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(served) = observed {
+            if !model_version_matches(requested, served) {
+                tracing::warn!(
+                    target: "acp::model",
+                    session_id = %active_session_id,
+                    %requested,
+                    %served,
+                    "session/update reported silent upstream model downgrade"
+                );
+                self.turn_model_downgrade = Some((requested.to_owned(), served.to_owned()));
+                return;
+            }
+        }
+        if update_type == "config_option_update" {
+            if let Some(options) = update.get("configOptions").and_then(|v| v.as_array()) {
+                for opt in options {
+                    let opt_id = config_option_id(opt);
+                    let opt_cat = opt.get("category").and_then(|v| v.as_str());
+                    let is_tracked_model_option = if let Some(active_cfg_id) =
+                        session_state.active_model_config_id.as_deref()
+                    {
+                        opt_id == Some(active_cfg_id)
+                    } else if !session_state.model_config_ids.is_empty() {
+                        opt_id.is_some_and(|id| {
+                            session_state
+                                .model_config_ids
+                                .iter()
+                                .any(|known| known == id)
+                        }) || opt_cat.is_some_and(|cat| cat.eq_ignore_ascii_case("model"))
+                    } else {
+                        opt_id.is_some_and(|id| id.eq_ignore_ascii_case("model"))
+                            || opt_cat.is_some_and(|cat| cat.eq_ignore_ascii_case("model"))
+                    };
+                    if is_tracked_model_option {
+                        if let Some(current) = opt
+                            .get("currentValue")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !model_version_matches(requested, current) {
+                                tracing::warn!(
+                                    target: "acp::model",
+                                    session_id = %active_session_id,
+                                    %requested,
+                                    served = %current,
+                                    "config_option_update reported silent model downgrade"
+                                );
+                                self.turn_model_downgrade =
+                                    Some((requested.to_owned(), current.to_owned()));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Parse a completed prompt response and retain its optional per-turn usage.
     fn parse_prompt_response(
         &mut self,
@@ -2299,13 +2866,44 @@ impl AcpClient {
         result: &serde_json::Value,
     ) -> Result<StopReason, AcpError> {
         let stop_reason = self.parse_stop_reason(result)?;
-        if stop_reason == StopReason::EndTurn {
-            if let Some(error) = self
-                .agy_last_message
-                .as_ref()
-                .and_then(|message| agy_limit_error(&message.tail))
+        let observed_downgrade = self.turn_model_downgrade.take();
+        if stop_reason != StopReason::Cancelled {
+            if let Some((requested, served)) = observed_downgrade {
+                return Err(AcpError::ModelDowngrade { requested, served });
+            }
+            if let Some(requested) = self
+                .session_models
+                .get(session_id)
+                .and_then(|s| s.accepted_model.as_deref())
             {
-                return Err(error);
+                let observed = result
+                    .pointer("/_meta/modelVersion")
+                    .or_else(|| result.pointer("/_meta/model_version"))
+                    .or_else(|| result.pointer("/_meta/model"))
+                    .or_else(|| result.get("modelVersion"))
+                    .or_else(|| result.get("model_version"))
+                    .or_else(|| result.get("model"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(served) = observed {
+                    if !model_version_matches(requested, served) {
+                        return Err(AcpError::ModelDowngrade {
+                            requested: requested.to_owned(),
+                            served: served.to_owned(),
+                        });
+                    }
+                }
+            }
+            if let Some(message) = self.agy_last_message.as_ref() {
+                let agy_error = if stop_reason == StopReason::EndTurn {
+                    agy_limit_error(&message.tail)
+                } else {
+                    agy_downgrade_error(&message.tail)
+                };
+                if let Some(error) = agy_error {
+                    return Err(error);
+                }
             }
         }
         if let Some(adapter) = self.standard_adapter {
@@ -5071,6 +5669,23 @@ sleep 1"#,
 
     #[test]
     fn agy_limit_lines_follow_the_executor_error_frame() {
+        let downgrade = agy_limit_error(
+            "\n⚠ FAILED_PRECONDITION (code 400): Silent model downgrade rejected: requested gemini-4-neon-high, upstream served 3.1-flash-lite-05-2026\n",
+        );
+        assert!(matches!(
+            downgrade,
+            Some(AcpError::ModelDowngrade { ref requested, ref served })
+                if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+        ));
+        assert!(model_version_matches("gemini-4-neon-high", "gemini-4-neon"));
+        assert!(!model_version_matches(
+            "gemini-4-neon-high",
+            "3.1-flash-lite-05-2026"
+        ));
+        assert!(!model_version_matches(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite"
+        ));
         assert!(agy_limit_error("⚠ 5-hour usage limit reached").is_some());
         let credits = agy_limit_error("⚠ You're out of usage credits").unwrap();
         assert_eq!(
@@ -5089,6 +5704,661 @@ sleep 1"#,
         long.push(Some("m"), "\n⚠ 5-hour usage limit reached\n");
         assert!(long.tail.len() <= AGY_MESSAGE_TAIL);
         assert!(agy_limit_error(&long.tail).is_some());
+    }
+
+    #[test]
+    fn model_version_matching_alias_placeholder_and_unrelated_family_controls() {
+        assert!(model_version_matches(
+            "models/gemini-4-neon-high:nitro[1m]",
+            "gemini-4-neon-2026-05-01"
+        ));
+        assert!(!model_version_matches("", "gemini-4-neon"));
+        assert!(!model_version_matches("gemini-", "gemini-4-neon"));
+        assert!(!model_version_matches("gemini-4-neon", ""));
+        assert!(!model_version_matches(
+            "MODEL_PLACEHOLDER_",
+            "gemini-4-neon"
+        ));
+        assert!(model_version_matches(
+            "MODEL_PLACEHOLDER_M37",
+            "gemini-4-neon"
+        ));
+        assert!(model_version_matches(
+            "MODEL_PLACEHOLDER_M37",
+            "4-neon-05-2026"
+        ));
+        assert!(!model_version_matches(
+            "MODEL_PLACEHOLDER_M37",
+            "3.1-flash-lite-05-2026"
+        ));
+        assert!(!model_version_matches(
+            "MODEL_PLACEHOLDER_M37",
+            "claude-opus-4-6"
+        ));
+        assert!(!model_version_matches("MODEL_PLACEHOLDER_M37", "gpt-5"));
+        assert!(!model_version_matches(
+            "gemini-4-neon-high",
+            "gemini-3.1-pro"
+        ));
+        assert!(!model_version_matches(
+            "gemini-4-neon-high",
+            "claude-opus-4-6"
+        ));
+        assert!(!model_version_matches(
+            "gemini-4-neon",
+            "gemini-4-neon-lite"
+        ));
+    }
+
+    #[tokio::test]
+    async fn downgrade_detection_rejects_max_tokens_and_max_turn_requests_while_preserving_cancellation(
+    ) {
+        let mut client = spawn_inert_client().await;
+        client.record_session_new_model_state(
+            "sess-1",
+            &serde_json::json!({
+                "sessionId": "sess-1",
+                "configOptions": [{
+                    "configId": "primary-model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon-high",
+                    "options": [{"value": "gemini-4-neon-high"}]
+                }]
+            }),
+        );
+
+        // Known mismatch from session/update must fail closed before max_tokens and max_turn_requests.
+        for stop_reason in ["max_tokens", "max_turn_requests", "end_turn"] {
+            client.active_prompt_session_id = Some("sess-1".to_owned());
+            client.turn_model_downgrade = None;
+            client.handle_session_update(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "downgraded text" },
+                        "_meta": { "modelVersion": "3.1-flash-lite-05-2026" }
+                    }
+                }
+            }));
+            client.active_prompt_session_id = None;
+            let err = client
+                .parse_prompt_response("sess-1", &serde_json::json!({ "stopReason": stop_reason }))
+                .expect_err("mismatch must reject non-cancelled completion");
+            assert!(
+                matches!(
+                    err,
+                    AcpError::ModelDowngrade { ref requested, ref served }
+                        if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+                ),
+                "unexpected error for {stop_reason}: {err:?}"
+            );
+        }
+
+        // Result-level _meta mismatch must also fail closed on max_tokens / max_turn_requests.
+        for stop_reason in ["max_tokens", "max_turn_requests"] {
+            let err = client
+                .parse_prompt_response(
+                    "sess-1",
+                    &serde_json::json!({
+                        "stopReason": stop_reason,
+                        "_meta": { "modelVersion": "3.1-flash-lite-05-2026" }
+                    }),
+                )
+                .expect_err("result-level mismatch must fail closed");
+            assert!(matches!(err, AcpError::ModelDowngrade { .. }), "{err:?}");
+        }
+
+        // Genuine cancellation must be preserved even if a mismatch was observed before cancel,
+        // and must clear turn_model_downgrade so it never leaks into the next turn.
+        client.active_prompt_session_id = Some("sess-1".to_owned());
+        client.handle_session_update(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "partial" },
+                    "_meta": { "modelVersion": "3.1-flash-lite-05-2026" }
+                }
+            }
+        }));
+        client.active_prompt_session_id = None;
+        let cancelled = client
+            .parse_prompt_response("sess-1", &serde_json::json!({ "stopReason": "cancelled" }))
+            .expect("genuine cancellation must stay Ok(Cancelled)");
+        assert_eq!(cancelled, StopReason::Cancelled);
+        assert!(
+            client.turn_model_downgrade.is_none(),
+            "cancelled turn must clear pending downgrade state"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_tracking_isolates_two_sessions_adapter_option_ids_late_updates_and_rejected_switches(
+    ) {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"session/new"'*)
+      if [ -z "${n:-}" ]; then
+        n=1
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-a","configOptions":[{"configId":"primary-model","category":"model","currentValue":"gemini-4-neon-high","options":[{"value":"gemini-4-neon-high"}]},{"configId":"fallback-model","category":"model","currentValue":"gemini-3.1-pro","options":[{"value":"gemini-3.1-pro"}]}]}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-b","configOptions":[{"configId":"custom-model-opt","category":"model","currentValue":"gemini-3.1-pro","options":[{"value":"gemini-3.1-pro"},{"value":"gemini-4-neon-high"}]}]}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/set_config_option"'*)
+      case "$line" in
+        *'"value":"rejected-model"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"invalid model option"}}\n' "$id"
+          ;;
+        *'"configId":"fallback-model"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"configId":"primary-model","category":"model","currentValue":"gemini-4-neon-high"},{"configId":"fallback-model","category":"model","currentValue":"gemini-3.1-pro"}]}}\n' "$id"
+          ;;
+        *'"configId":"custom-model-opt"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"configId":"custom-model-opt","category":"model","currentValue":"gemini-4-neon-high"}]}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"model rejected"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'"sessionId":"sess-b"'*)
+          # Late update from sess-a carrying a mismatch must NOT poison sess-b.
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stale"},"_meta":{"modelVersion":"3.1-flash-lite-05-2026"}}}}\n'
+          # Matching update for sess-b succeeds.
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-b","update":{"sessionUpdate":"config_option_update","configOptions":[{"configId":"custom-model-opt","currentValue":"gemini-4-neon"}]}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+          ;;
+        *'"sessionId":"sess-a"'*)
+          if [ -z "${a_turn:-}" ]; then
+            a_turn=1
+            # primary-model carries a different value, but active resolved option is fallback-model (matching).
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-a","update":{"sessionUpdate":"config_option_update","configOptions":[{"configId":"primary-model","currentValue":"gemini-4-neon-high"},{"configId":"fallback-model","currentValue":"gemini-3.1-pro"}]}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+          else
+            # Adapter-defined fallback-model drifts without repeating category: "model".
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-a","update":{"sessionUpdate":"config_option_update","configOptions":[{"configId":"fallback-model","currentValue":"3.1-flash-lite-05-2026"}]}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+          fi
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        let mut client =
+            AcpClient::spawn("bash", &["-c".to_string(), script.to_string()], &[], false)
+                .await
+                .expect("spawn fake ACP server");
+
+        let sa = client
+            .session_new_full("/tmp", vec![], None, None)
+            .await
+            .expect("session a")
+            .session_id;
+        assert_eq!(sa, "sess-a");
+        let sb = client
+            .session_new_full("/tmp", vec![], None, None)
+            .await
+            .expect("session b")
+            .session_id;
+        assert_eq!(sb, "sess-b");
+
+        // Select adapter-defined option IDs on both sessions.
+        client
+            .session_set_config_option(&sa, "fallback-model", "gemini-3.1-pro")
+            .await
+            .expect("accept fallback-model on sess-a");
+        client
+            .session_set_config_option(&sb, "custom-model-opt", "gemini-4-neon-high")
+            .await
+            .expect("accept custom-model-opt on sess-b");
+
+        // Rejected switches must NOT overwrite accepted model selections.
+        assert!(client
+            .session_set_config_option(&sb, "custom-model-opt", "rejected-model")
+            .await
+            .is_err());
+        assert!(client
+            .session_set_model(&sa, "rejected-unstable-model")
+            .await
+            .is_err());
+
+        // Late update arriving between prompts must NOT poison the next turn.
+        client.handle_session_update(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-b",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "between turns" },
+                    "_meta": { "modelVersion": "3.1-flash-lite-05-2026" }
+                }
+            }
+        }));
+        assert!(client.turn_model_downgrade.is_none());
+
+        let timeout = std::time::Duration::from_secs(5);
+        // Prompt on sess-b: ignores late sess-a mismatch, accepts matching custom-model-opt.
+        assert_eq!(
+            client
+                .session_prompt_with_idle_timeout(&sb, "hi b", timeout, timeout)
+                .await
+                .expect("sess-b must succeed"),
+            StopReason::EndTurn
+        );
+        // Prompt 1 on sess-a: resolves only fallback-model, no false positive from primary-model.
+        assert_eq!(
+            client
+                .session_prompt_with_idle_timeout(&sa, "hi a1", timeout, timeout)
+                .await
+                .expect("sess-a turn 1 must succeed"),
+            StopReason::EndTurn
+        );
+        // Prompt 2 on sess-a: detects drift on adapter-defined fallback-model even without category.
+        let err = client
+            .session_prompt_with_idle_timeout(&sa, "hi a2", timeout, timeout)
+            .await
+            .expect_err("sess-a turn 2 must fail closed on fallback-model drift");
+        assert!(
+            matches!(
+                err,
+                AcpError::ModelDowngrade { ref requested, ref served }
+                    if requested == "gemini-3.1-pro" && served == "3.1-flash-lite-05-2026"
+            ),
+            "unexpected error: {err:?}"
+        );
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agy_completion_handles_actual_transient_attempt_1_and_terminal_rejection_messages_and_prior_output(
+    ) {
+        let transient_msg = "Transient silent model downgrade rejected (attempt 1): requested gemini-4-neon-high, upstream served 3.1-flash-lite-05-2026";
+        let terminal_msg = "Silent model downgrade rejected: requested gemini-4-neon-high, upstream served 3.1-flash-lite-05-2026";
+
+        // 1. JSON-RPC error payloads carrying either actual gemini-guard message map to ModelDowngrade.
+        for msg in [transient_msg, terminal_msg] {
+            let err = agent_error_from_json(&serde_json::json!({
+                "code": -32603,
+                "message": msg,
+            }));
+            assert!(
+                matches!(
+                    err,
+                    AcpError::ModelDowngrade { ref requested, ref served }
+                        if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+                ),
+                "agent_error_from_json failed for {msg:?}: {err:?}"
+            );
+        }
+
+        // 2. End-turn ACP completion via agy assistant message chunks:
+        //    - actual transient attempt 1 notice -> ModelDowngrade
+        //    - prior assistant text followed by terminal notice -> ModelDowngrade
+        //    - prior transient attempt 1 notice followed by successful retry output -> Ok(EndTurn)
+        let mut client = spawn_inert_client().await;
+        client.agy_last_message = Some(AgyMessage::default());
+
+        for (case_name, chunks, expect_downgrade) in [
+            (
+                "transient attempt 1 on end_turn",
+                vec![format!("⚠ UNAVAILABLE (code 503): {transient_msg}\n")],
+                true,
+            ),
+            (
+                "prior output then terminal rejection on end_turn",
+                vec![
+                    "Partial answer before failure.\n".to_owned(),
+                    format!("⚠ FAILED_PRECONDITION (code 400): {terminal_msg}\n"),
+                ],
+                true,
+            ),
+            (
+                "transient attempt 1 warning recovered by retry output on end_turn",
+                vec![
+                    format!("⚠ {transient_msg}\n"),
+                    "Retried on Neon and succeeded.".to_owned(),
+                ],
+                false,
+            ),
+        ] {
+            client.active_prompt_session_id = Some("sess-agy".to_owned());
+            client.turn_model_downgrade = None;
+            if let Some(m) = client.agy_last_message.as_mut() {
+                *m = AgyMessage::default();
+            }
+            for chunk in chunks {
+                client.handle_session_update(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-agy",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "m-1",
+                            "content": { "type": "text", "text": chunk }
+                        }
+                    }
+                }));
+            }
+            client.active_prompt_session_id = None;
+            let res = client.parse_prompt_response(
+                "sess-agy",
+                &serde_json::json!({ "stopReason": "end_turn" }),
+            );
+            if expect_downgrade {
+                let err = res.expect_err(case_name);
+                assert!(
+                    matches!(
+                        err,
+                        AcpError::ModelDowngrade { ref requested, ref served }
+                            if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+                    ),
+                    "{case_name}: unexpected {err:?}"
+                );
+            } else {
+                assert_eq!(res.expect(case_name), StopReason::EndTurn, "{case_name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_session_updates_do_not_mutate_turn_started_or_turn_text_while_missing_id_still_works(
+    ) {
+        let mut client = spawn_inert_client().await;
+        client.agy_last_message = Some(AgyMessage::default());
+        client.active_prompt_session_id = Some("sess-b".to_owned());
+        client.turn_started = false;
+        client.turn_text.clear();
+
+        // Explicitly mismatched session updates must NOT touch turn_started, turn_text,
+        // agy_last_message, or return true for tool_call idle reset.
+        let chunk_res = client.handle_session_update(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-a",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "m-stale",
+                    "content": { "type": "text", "text": "Needs you: stale decision from sess-a" }
+                }
+            }
+        }));
+        assert!(!chunk_res);
+        assert!(
+            !client.turn_started(),
+            "mismatched session update must NOT set turn_started"
+        );
+        assert!(
+            client.turn_text().is_empty(),
+            "mismatched session update must NOT pollute turn_text"
+        );
+        assert!(
+            client.agy_last_message.as_ref().unwrap().tail.is_empty(),
+            "mismatched session update must NOT pollute agy_last_message"
+        );
+
+        let tool_res = client.handle_session_update(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-a",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "title": "stale-tool",
+                    "kind": "execute"
+                }
+            }
+        }));
+        assert!(!tool_res, "mismatched tool_call must NOT reset idle clock");
+        assert!(!client.turn_started());
+
+        // Missing-ID compatibility: an update omitting params.sessionId still applies.
+        let compat_res = client.handle_session_update(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Missing-id update accepted." }
+                }
+            }
+        }));
+        assert!(!compat_res);
+        assert!(client.turn_started());
+        assert_eq!(client.turn_text(), "Missing-id update accepted.");
+    }
+
+    #[tokio::test]
+    async fn successful_switch_response_reporting_another_model_is_rejected_and_preserves_prior_selection(
+    ) {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1","configOptions":[{"configId":"primary-model","category":"model","currentValue":"gemini-3.1-pro","options":[{"value":"gemini-3.1-pro"},{"value":"gemini-4-neon-high"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      # Returns JSON-RPC Ok, but reports a downgraded selected model in configOptions!
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"configId":"primary-model","category":"model","currentValue":"3.1-flash-lite-05-2026"}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*)
+      # Returns JSON-RPC Ok, but reports a downgraded selected model in models.currentModelId!
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"models":{"currentModelId":"3.1-flash-lite-05-2026"}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      if [ -z "${turn:-}" ]; then
+        turn=1
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"modelVersion":"gemini-3.1-pro"}}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"modelVersion":"3.1-flash-lite-05-2026"}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#;
+        let mut client =
+            AcpClient::spawn("bash", &["-c".to_string(), script.to_string()], &[], false)
+                .await
+                .expect("spawn fake ACP server");
+
+        let sid = client
+            .session_new_full("/tmp", vec![], None, None)
+            .await
+            .expect("session/new")
+            .session_id;
+        assert_eq!(sid, "sess-1");
+
+        // Ok config_option switch response reporting another selected model must reject AND keep prior selection.
+        let err1 = client
+            .session_set_config_option(&sid, "primary-model", "gemini-4-neon-high")
+            .await
+            .expect_err("conflicting Ok config_option response must reject");
+        assert!(
+            matches!(
+                err1,
+                AcpError::ModelDowngrade { ref requested, ref served }
+                    if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+            ),
+            "unexpected err1: {err1:?}"
+        );
+
+        // Ok set_model switch response reporting another selected model must reject AND keep prior selection.
+        let err2 = client
+            .session_set_model(&sid, "gemini-4-neon-high")
+            .await
+            .expect_err("conflicting Ok set_model response must reject");
+        assert!(
+            matches!(
+                err2,
+                AcpError::ModelDowngrade { ref requested, ref served }
+                    if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+            ),
+            "unexpected err2: {err2:?}"
+        );
+
+        let timeout = std::time::Duration::from_secs(5);
+        // Preserved prior selection ("gemini-3.1-pro") accepts matching turn cleanly.
+        assert_eq!(
+            client
+                .session_prompt_with_idle_timeout(&sid, "clean turn", timeout, timeout)
+                .await
+                .expect("preserved prior selection must match"),
+            StopReason::EndTurn
+        );
+        // And rejects drift against the preserved prior selection ("gemini-3.1-pro").
+        let err3 = client
+            .session_prompt_with_idle_timeout(&sid, "downgraded turn", timeout, timeout)
+            .await
+            .expect_err("preserved prior selection must catch drift");
+        assert!(
+            matches!(
+                err3,
+                AcpError::ModelDowngrade { ref requested, ref served }
+                    if requested == "gemini-3.1-pro" && served == "3.1-flash-lite-05-2026"
+            ),
+            "unexpected err3: {err3:?}"
+        );
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn observed_downgrade_survives_generic_terminal_rpc_error_in_prompt_and_idle_cleanup_while_cancel_keeps_precedence(
+    ) {
+        let script = r#"
+turn=0
+prompt_id=""
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-rpc","configOptions":[{"configId":"primary-model","category":"model","currentValue":"gemini-4-neon-high","options":[{"value":"gemini-4-neon-high"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      turn=$((turn + 1))
+      prompt_id="$id"
+      if [ "$turn" -eq 1 ]; then
+        # Turn 1: observed downgrade followed by generic terminal JSON-RPC error.
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-rpc","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"},"_meta":{"modelVersion":"3.1-flash-lite-05-2026"}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Internal error"}}\n' "$id"
+      elif [ "$turn" -eq 2 ]; then
+        # Turn 2: observed downgrade, stall until idle timeout, then generic JSON-RPC error on cancel.
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-rpc","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stalled"},"_meta":{"modelVersion":"3.1-flash-lite-05-2026"}}}}\n'
+      elif [ "$turn" -eq 3 ]; then
+        # Turn 3: observed downgrade, stall until idle timeout, then genuine cancelled on cancel.
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-rpc","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stalled-cancel"},"_meta":{"modelVersion":"3.1-flash-lite-05-2026"}}}}\n'
+      elif [ "$turn" -eq 4 ]; then
+        # Turn 4: clean turn after cancelled turn (verifies pending downgrade was cleared).
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"modelVersion":"gemini-4-neon"}}}\n' "$id"
+      else
+        # Turn 5: control generic JSON-RPC error with NO observed downgrade stays AgentError.
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Internal error"}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ "$turn" -eq 2 ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Internal error"}}\n' "$prompt_id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id"
+      fi
+      ;;
+  esac
+done
+"#;
+        let mut client =
+            AcpClient::spawn("bash", &["-c".to_string(), script.to_string()], &[], false)
+                .await
+                .expect("spawn fake ACP server");
+        let sid = client
+            .session_new_full("/tmp", vec![], None, None)
+            .await
+            .expect("session/new")
+            .session_id;
+
+        let normal_timeout = std::time::Duration::from_secs(5);
+        let short_idle = std::time::Duration::from_millis(80);
+
+        // 1. Normal prompt: observed downgrade survives generic JSON-RPC error.
+        let err1 = client
+            .session_prompt_with_idle_timeout(&sid, "t1", normal_timeout, normal_timeout)
+            .await
+            .expect_err("turn 1 must fail closed as ModelDowngrade");
+        assert!(
+            matches!(
+                err1,
+                AcpError::ModelDowngrade { ref requested, ref served }
+                    if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+            ),
+            "turn 1 expected ModelDowngrade, got {err1:?}"
+        );
+
+        // 2. Idle cleanup drain: observed downgrade survives generic JSON-RPC error on drain.
+        let err2_idle = client
+            .session_prompt_with_idle_timeout(&sid, "t2", short_idle, normal_timeout)
+            .await
+            .expect_err("turn 2 must hit idle timeout");
+        assert!(
+            matches!(err2_idle, AcpError::IdleTimeout(_)),
+            "{err2_idle:?}"
+        );
+        let err2_drain = client
+            .cancel_with_cleanup(&sid, short_idle)
+            .await
+            .expect_err("turn 2 drain must promote observed downgrade over generic RPC error");
+        assert!(
+            matches!(
+                err2_drain,
+                AcpError::ModelDowngrade { ref requested, ref served }
+                    if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
+            ),
+            "turn 2 drain expected ModelDowngrade, got {err2_drain:?}"
+        );
+
+        // 3. Genuine cancellation precedence over observed downgrade on drain.
+        let err3_idle = client
+            .session_prompt_with_idle_timeout(&sid, "t3", short_idle, normal_timeout)
+            .await
+            .expect_err("turn 3 must hit idle timeout");
+        assert!(
+            matches!(err3_idle, AcpError::IdleTimeout(_)),
+            "{err3_idle:?}"
+        );
+        let stop3 = client
+            .cancel_with_cleanup(&sid, short_idle)
+            .await
+            .expect("genuine cancellation must retain precedence");
+        assert_eq!(stop3, StopReason::Cancelled);
+
+        // 4. Next clean turn succeeds (no stale downgrade leaked from turn 3).
+        let stop4 = client
+            .session_prompt_with_idle_timeout(&sid, "t4", normal_timeout, normal_timeout)
+            .await
+            .expect("turn 4 clean completion");
+        assert_eq!(stop4, StopReason::EndTurn);
+
+        // 5. Control: generic RPC error without observed downgrade remains AgentError.
+        let err5 = client
+            .session_prompt_with_idle_timeout(&sid, "t5", normal_timeout, normal_timeout)
+            .await
+            .expect_err("turn 5 must return AgentError");
+        assert!(
+            matches!(err5, AcpError::AgentError { code: -32603, .. }),
+            "turn 5 expected AgentError(-32603), got {err5:?}"
+        );
+
+        client.shutdown().await;
     }
 
     #[tokio::test]

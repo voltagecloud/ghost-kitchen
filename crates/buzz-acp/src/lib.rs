@@ -6819,6 +6819,23 @@ fn handle_prompt_result(
                     to require. Update the agent runtime or change its permission mode."
                     .to_string();
                 spawn_failure_notice(rest_client, &batch, content);
+            } else if let PromptOutcome::Error(acp::AcpError::ModelDowngrade {
+                ref requested,
+                ref served,
+            }) = result.outcome
+            {
+                tracing::warn!(
+                    channel_id = %batch.channel_id,
+                    %requested,
+                    %served,
+                    "dead-lettering batch immediately — silent upstream model downgrade rejected"
+                );
+                let content = format!(
+                    "⚠️ I rejected the last response because the upstream provider silently \
+                     downgraded the model (requested `{requested}`, served `{served}`). \
+                     Please re-send the request or switch models/accounts."
+                );
+                spawn_failure_notice(rest_client, &batch, content);
             } else if let Some(limit) = account_limit::AccountLimit::of(&result.outcome) {
                 // No retry succeeds until someone adds credits, the usage
                 // window resets, or the agent moves to another account. The
@@ -16309,6 +16326,132 @@ mod error_outcome_emission_tests {
             1,
             "non-auth application error must preserve the event for retry"
         );
+    }
+
+    #[tokio::test]
+    async fn model_downgrade_dead_letters_and_posts_notice_without_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (notice_tx, mut notice_rx) = mpsc::channel::<String>(4);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let tx = notice_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = tx.send(req).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+
+        let keys = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "run neon")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let channel_id = uuid::Uuid::new_v4();
+        let batch = FlushBatch {
+            channel_id,
+            scope: scope::SessionScope::Conversation { channel_id },
+            events: vec![BatchEvent {
+                edit: None,
+                event,
+                prompt_tag: "test".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+
+        let agent = dummy_agent(0).await;
+        let mut pool = AgentPool::from_slots(vec![None]);
+        let task_id = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_id,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 0,
+                channel_id: None,
+                scope: None,
+                turn_id: "downgrade-turn".to_string(),
+                recoverable_batch: None,
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: None,
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
+            },
+        );
+        let mut queue = EventQueue::new(config::DedupMode::Queue);
+        let mut config = test_config();
+        config.exit_after_inactivity_secs = 900;
+        let rest = relay::RestClient {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{addr}"),
+            keys,
+            auth_tag_json: None,
+        };
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![SlotCircuit {
+            crash_times: Vec::new(),
+            open_until: None,
+            respawn_in_flight: false,
+        }];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+        let result = PromptResult {
+            agent,
+            source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
+            turn_id: "downgrade-turn".to_string(),
+            outcome: PromptOutcome::Error(acp::AcpError::ModelDowngrade {
+                requested: "gemini-4-neon-high".into(),
+                served: "3.1-flash-lite-05-2026".into(),
+            }),
+            batch: Some(batch),
+        };
+        let action = handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            result,
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            Some(&rest),
+            &mut tokio::time::Instant::now(),
+        );
+        assert!(
+            matches!(action, LoopAction::Continue),
+            "model downgrade dead-letters without tearing down hosted sandbox"
+        );
+        assert_eq!(
+            queue.pending_channels(),
+            0,
+            "model downgrade must NOT requeue/replay the batch"
+        );
+        assert_eq!(
+            queue.queued_event_count(channel_id),
+            0,
+            "model downgrade must drop the batch after notice"
+        );
+        let posted = tokio::time::timeout(std::time::Duration::from_secs(5), notice_rx.recv())
+            .await
+            .expect("notice timeout")
+            .expect("notice posted");
+        assert!(
+            posted.contains("gemini-4-neon-high") && posted.contains("3.1-flash-lite-05-2026"),
+            "failure notice must identify requested and served models: {posted}"
+        );
+        server.abort();
     }
 
     fn queued_test_event(
