@@ -21,8 +21,12 @@ Pass the original run UUID and full SHA as the two positional arguments to
 | --- | --- |
 | `resume_pr` | Repeats verification and independent review once on a retained draft after a malformed review response. Keeps the same coding attempt. |
 | `publish_pr` | Queues publication for a verified run or promotes a reviewed draft. On person-only approval targets when explicitly requested by the owner, promotes an existing eligible draft under the same verification, review, and exclusion checks. The target's review comment policy still applies. |
-| `merge_pr` | Submits the reviewed commit to the Land Queue. Explicit owner-directed `merge_pr` bypasses `exclude_paths` (such as migrations), while unattended auto-merge stays blocked on excluded paths. On person-only approval targets when explicitly requested by the owner, never impersonates approval and instead directs the owner to **The Pass > Approve head**. Report the result after checking the queue and PR. |
+| `merge_pr` | Submits the reviewed commit to the Land Queue. Explicit owner-directed `merge_pr` bypasses `exclude_paths` (such as migrations), while unattended auto-merge stays blocked on excluded paths. |
 | `update_branch` | Updates a behind same-repo PR branch with GitHub's server-side merge commit ("Update branch -> Update with merge commit") from the enrolled default base. Requires the original conversation binding, preserves draft state, and invalidates prior approvals so fresh CI and review run on the new head. |
+
+`merge_pr` is a write. Require explicit owner authorization for the specific PR and exact reviewed head. On eligible person-only targets, `merge_pr` can record human approval for that head and submit it to the Land Queue. Never use `merge_pr` to check status or get a link. For button-only approval, direct the owner to The Pass > Approve head and do not invoke `merge_pr`.
+
+Check the queue and PR. Respect required checks. Stop and report any hold or stale head. A changed head needs fresh review and owner authorization. Approval and queue submission alone do not establish a merge. Confirm the merge on the PR before reporting it. Deployment requires separate approval.
 
 Review-mode forge targets accept all four actions. Person-only approval forge
 targets also accept `publish_pr` and `merge_pr` when explicitly requested by
