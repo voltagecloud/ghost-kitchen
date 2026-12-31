@@ -800,6 +800,12 @@ test("parseState accepts valid v1 and v2 schemas and rejects unknown versions, b
     JSON.stringify({ version: 2, chats: {}, swarms: { chat: h1 } }),
     JSON.stringify({ version: 1, chats: {}, automated: { chat: ["zz"] } }),
     // Malformed chat fields (no silent fallback)
+    JSON.stringify({ version: 1, chats: { " chat": validChat() } }),
+    JSON.stringify({ version: 1, chats: { "chat ": validChat() } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { " chat": [h1] } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { "chat ": [h1] } }),
+    JSON.stringify({ version: 1, chats: {}, automated: { " chat ": [h1] } }),
+    JSON.stringify({ version: 1, chats: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`chat-${i}`, validChat()])) }),
     JSON.stringify({ version: 1, chats: { chat: validChat({ shared: "true" }) } }),
     JSON.stringify({ version: 1, chats: { chat: validChat({ lastSeq: -1 }) } }),
     JSON.stringify({ version: 1, chats: { chat: validChat({ sequence: 1.5 }) } }),
@@ -904,6 +910,8 @@ test("parseState and recordAutomatedPrompt normalize case, merge duplicates, pre
   await assert.rejects(() => wCap.chats.recordAutomatedPrompt("chat", "one-too-many"), /hash limit/);
   await assert.rejects(() => wCap.chats.recordAutomatedPrompt("__proto__", "bad"), /invalid automated prompt provenance/);
   await assert.rejects(() => wCap.chats.recordAutomatedPrompt("Constructor", "bad"), /invalid automated prompt provenance/);
+  await assert.rejects(() => wCap.chats.recordAutomatedPrompt(" chat", "bad"), /invalid automated prompt provenance/);
+  await assert.rejects(() => wCap.chats.recordAutomatedPrompt("chat ", "bad"), /invalid automated prompt provenance/);
   assert.equal(await readFile(wCap.stateFile, "utf8"), rawAtCap);
 });
 

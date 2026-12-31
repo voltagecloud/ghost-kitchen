@@ -178,7 +178,7 @@ const parseHashMap = (raw) => {
   const sets = new Map();
   let totalUnique = 0;
   for (const [id, hashes] of Object.entries(raw)) {
-    if (!safeKey(id) || !id.trim() || !Array.isArray(hashes)) throw new Error("invalid shared chat state");
+    if (!safeKey(id) || id !== id.trim() || !Array.isArray(hashes)) throw new Error("invalid shared chat state");
     const key = automatedKey(id);
     if (!safeKey(key)) throw new Error("invalid shared chat state");
     let bucket = sets.get(key);
@@ -342,9 +342,11 @@ export function parseState(text) {
   if (parsed.version === LEGACY_VERSION && !Object.hasOwn(parsed, "swarms")) {
     throw new Error("invalid shared chat state");
   }
+  const chatEntries = Object.entries(parsed.chats);
+  if (chatEntries.length > MAX_CHATS) throw new Error("shared chat state exceeds chat limit");
   const chats = {};
-  for (const [id, chat] of Object.entries(parsed.chats)) {
-    if (!safeKey(id)) throw new Error("invalid shared chat state");
+  for (const [id, chat] of chatEntries) {
+    if (!safeKey(id) || id !== id.trim()) throw new Error("invalid shared chat state");
     chats[id] = parseChat(chat, parsed.version);
   }
   let automated = {};
@@ -773,7 +775,7 @@ export function createSharedChats({
     }); },
     /** Durably record the digest of an automated prompt (e.g. swarm summary) before delivery. */
     recordAutomatedPrompt: (agentId, text) => serialize(async () => {
-      if (typeof agentId !== "string" || !agentId.trim() || typeof text !== "string" || !text.length) {
+      if (typeof agentId !== "string" || !agentId.length || agentId !== agentId.trim() || typeof text !== "string" || !text.length) {
         throw new Error("invalid automated prompt provenance");
       }
       const key = automatedKey(agentId);

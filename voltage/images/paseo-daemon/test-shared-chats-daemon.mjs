@@ -104,8 +104,23 @@ async function start(person, port, people) {
   await until(`${person.name}'s plugin`, async () => (await json("plugin", "ls").catch(() => [])).some((plugin) => plugin.id === "buzz-channels" && plugin.status === "running"), 60_000);
   const client = createHostClient(`127.0.0.1:${port}`, { clientId: `test-${person.name}`, clientType: "cli" });
   await client.connect();
-  return { json, client, cwd, rpc: (method, input) => client.invokePluginRpc("buzz-channels", method, input) };
+  return { json, client, cwd, proc, rpc: (method, input) => client.invokePluginRpc("buzz-channels", method, input) };
 }
+const stopDaemon = async (proc) => {
+  if (!proc) return;
+  const exited = () => proc.exitCode !== null || proc.signalCode !== null;
+  if (exited()) return;
+  const waitExit = (ms) => Promise.race([
+    new Promise((resolve) => (exited() ? resolve() : proc.once("exit", resolve))),
+    sleep(ms),
+  ]);
+  try { process.kill(-proc.pid, "SIGTERM"); } catch { /* Gone. */ }
+  await waitExit(8000);
+  if (!exited()) {
+    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* Gone. */ }
+    await waitExit(2000);
+  }
+};
 const posts = async () => (await readFile(relay, "utf8")).split("\n").filter(Boolean).map(JSON.parse);
 /** The owner's channel reads and the reply streams started so far. */
 const called = async () => {
@@ -247,12 +262,8 @@ try {
   const v2SwarmHash = createHash("sha256").update(v2SwarmNotice).digest("hex");
 
   await owner.client.close();
-  const ownerProc = daemons[0];
-  try { process.kill(-ownerProc.pid, "SIGTERM"); } catch { /* Gone. */ }
-  await Promise.race([
-    new Promise((resolve) => (ownerProc.exitCode !== null || ownerProc.signalCode ? resolve() : ownerProc.once("exit", resolve))),
-    sleep(8000),
-  ]);
+  await stopDaemon(owner.proc);
+  assert.ok(owner.proc.exitCode !== null || owner.proc.signalCode !== null, "owner daemon exited before restart");
 
   await writeFile(state, JSON.stringify({
     version: 2,
@@ -293,11 +304,7 @@ try {
   await Promise.all([ownerRestarted.client.close(), mate.client.close()]);
 } catch (error) { failed = error; }
 finally {
-  for (const proc of daemons) {
-    try { process.kill(-proc.pid, "SIGTERM"); } catch { /* Gone. */ }
-    await Promise.race([new Promise((resolve) => (proc.exitCode !== null || proc.signalCode ? resolve() : proc.once("exit", resolve))), sleep(8000)]);
-    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* Gone. */ }
-  }
+  for (const proc of daemons) await stopDaemon(proc);
   if (failed) for (const person of [OWNER, MATE]) {
     const log = await readFile(path.join(work, person.name, ".paseo/daemon.log"), "utf8").catch(() => "");
     console.error(`-- ${person.name}\n${log.split("\n").filter((line) => /buzz-channels|shared chat/.test(line)).slice(-12).join("\n").slice(-3000)}`);
