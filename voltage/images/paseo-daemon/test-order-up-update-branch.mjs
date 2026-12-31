@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
@@ -222,6 +223,42 @@ async function withToolsProcess(extraEnv, fn) {
     });
   }
 }
+
+test("Order Up guidance treats merge_pr as an owner-authorized approval write", async () => {
+  const guide = await readFile(path.join(here, "order-up.md"), "utf8");
+  const entrypoint = await readFile(path.join(here, "entrypoint.sh"), "utf8");
+  await withToolsProcess({
+    ORDER_UP_SERVER_API: "http://127.0.0.1:8741",
+    ORDER_UP_API_TOKEN: apiToken,
+    ORDER_UP_ORIGIN_CONTEXT: originContext,
+    ORDER_UP_ORIGIN_PROOF: originProof,
+  }, async ({ rpc }) => {
+    const { tools } = await rpc("tools/list");
+    const guidance = {
+      guide: guide.split("## Finish an existing pull request from chat")[1]?.split("## ")[0],
+      prompt: entrypoint.split("const orderUpPrompt =")[1]?.split("const instructions")[0],
+      description: tools.find(({ name }) => name === "order_up_write")?.description,
+    };
+    for (const [surface, text] of Object.entries(guidance)) {
+      assert.ok(text, surface);
+      const copy = text.replaceAll("`", "").replace(/\s+/g, " ");
+      for (const rule of [
+        /merge_pr is a write/i,
+        /explicit owner authorization for the specific PR and exact reviewed head/i,
+        /person-only[^.]*merge_pr can record human approval[^.]*Land Queue/i,
+        /never use merge_pr[^.]*status[^.]*link/i,
+        /button-only[^.]*The Pass > Approve head[^.]*do not invoke merge_pr/i,
+        /exclude_paths[^.]*unattended auto-merge stays blocked/i,
+        /run_pr/i, /original run UUID/i, /full (commit )?SHA/i,
+        /publish_pr/i, /eligible[^.]*exclusion checks/i,
+        /required checks/i, /stop[^.]*hold[^.]*stale head/i,
+        /confirm[^.]*merge[^.]*PR/i,
+        /deployment requires separate approval/i,
+      ]) assert.match(copy, rule, surface + " missing " + rule);
+      assert.doesNotMatch(copy, /merge_pr guides to|instead directs the owner/i, surface);
+    }
+  });
+});
 
 test("updateBranchResult validates updated and up_to_date responses and strips extra fields", () => {
   for (const is_draft of [true, false]) {
