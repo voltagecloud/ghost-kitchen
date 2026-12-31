@@ -17,9 +17,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const THREAD_LINK = /^buzz:\/\/message\?channel=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})&id=([0-9a-f]{64})$/;
 /**
  * Events per `buzz paseo speakers` call. The shared runner keeps at most
- * 4 MiB of output; 8 posts at the relay's advertised 64 KiB content limit
- * stay under it even when JSON escapes every byte (6x). A larger post that
- * still overflows splits its call in halves.
+ * 4 MiB of output. Eight ordinary bridge posts of up to 320 KiB each fit
+ * with room for metadata. If a response overflows, split the call in halves.
  */
 const BATCH = 8;
 /** How long a lookup waits for the rows rendered with it. */

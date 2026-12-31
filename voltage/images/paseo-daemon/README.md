@@ -95,7 +95,9 @@ Other binary file types retain their existing path-reference behavior.
 
 For remote Ghost Kitchen providers, the signed channel message includes the extracted text as literal attachment content.
 The existing session selects the destination channel and thread. Channel membership controls who can read the message.
-The typed prompt, attachment labels and formatted file contents must fit in 64 KiB together. Uploads over this limit fail before posting.
+The typed prompt, attachment labels and formatted file contents must fit in 256 KiB together.
+The complete signed message, including tags and JSON escaping, must fit in 320 KiB.
+The bridge rejects oversized prompts before posting. Upgrade the Sandbox manager before the daemon so larger mentions can launch a worker.
 The bridge resolves notifying mentions from the typed prompt alone.
 Recovery can reuse text attachments in their original channel. If `/fresh` routes to a different channel, attach the files again.
 Image uploads retain the existing native image path.

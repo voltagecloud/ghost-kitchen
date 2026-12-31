@@ -11,7 +11,9 @@ use super::{registry::Identity, Error};
 
 const LABEL: &str = "buzz.voltage.cloud/mention-inbox";
 const DATA: &str = "inbox.json";
-const MAX_BYTES: usize = 512 * 1024;
+// Reserve the pending mention separately so a large prompt cannot crowd
+// out the existing receipts, notices and lease. Still below a 1 MiB Secret.
+const MAX_BYTES: usize = 512 * 1024 + buzz_sdk::MAX_MENTION_EVENT_BYTES;
 const MAX_RECEIPTS: usize = 4096;
 pub(super) const LEASE_SECONDS: u64 = 360;
 pub(super) const OVERLAP_SECONDS: u64 = 120;
@@ -185,7 +187,7 @@ impl Journal {
             _ => Error::Storage,
         })?;
         // Retain only metadata (name/resourceVersion/labels) between writes so
-        // idle workers do not pin duplicate 512 KiB Secret bodies in memory.
+        // idle workers do not pin duplicate Secret bodies in memory.
         self.secret.data = None;
         self.secret.string_data = None;
         Ok(())
