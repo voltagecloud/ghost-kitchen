@@ -611,6 +611,35 @@ test("pill: choices are editable drafts only for a current question the member o
   }
 });
 
+test("pill: a summary cut at whitespace never offers an incomplete answer", async (t) => {
+  const now = clock(t);
+  const thread = meetingThread(now);
+  thread.agents[0].text = ("x".repeat(258) + " A) Pilot B) Everyone except UK").slice(0, 280);
+  const view = await pillOf(t);
+  await view.set(thread, now * 1000);
+  await view.open();
+  assert.equal(view.button("Review answers for Tyr"), null);
+  assert.ok(view.button("Reply to Tyr"));
+});
+
+test("pill: stale inbox removes open mention choices even with live activity", async (t) => {
+  const now = clock(t);
+  const mention = { channel, root_id: root, owner_mention: {
+    event_id: hex(0x99), event_time: now - 30, author: hex(0x11), preview: "@Graham Region? A) West B) East", unread: true,
+  } };
+  const inbox = { status: "live", supported: true, items: [mention] };
+  const view = await pillOf(t, { viewer: sam, inbox });
+  await view.set(meetingThread(now), now * 1000);
+  await view.open();
+  await act(async () => { view.button("Review answers for Loki").props.onPress(); });
+  assert.ok(view.button("Draft reply to Loki · A · West"));
+  inbox.status = "stale";
+  await view.set(meetingThread(now), now * 1000);
+  assert.equal(view.button("Draft reply to Loki · A · West"), null);
+  assert.equal(view.button("Review answers for Loki"), null);
+  assert.ok(view.button("Reply to Loki"));
+});
+
 test("pill: writing a custom answer preserves the draft and a changed question closes the old choices", async (t) => {
   const now = clock(t);
   const inserted = [];

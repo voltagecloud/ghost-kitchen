@@ -6,7 +6,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { channelMembers, channelViewerRole, threadControl, threadState, type ActivitySnapshot, type InboxSnapshot, type ThreadSummary } from "../shared/contracts";
 import { memberUri, mentionOptions, mentionText } from "../shared/threads.mjs";
-import { questionChoices } from "../shared/question-choices.mjs";
+import type { questionChoices } from "../shared/question-choices.mjs";
 import { personColor } from "../shared/colors.mjs";
 import {
   PAUSE_HELP, STALE_AFTER_SECS, VERIFY_MS, agentLine, pauseControl, pillStatus, questionLead, statusModel, verifyControl, visibility,
@@ -218,7 +218,7 @@ export function contributeThreadPill(client: PluginClientContext, useActivity: (
     const canPost = channel?.canPost === true && role != null && role !== "guest";
     const model = statusModel(thread, {
       snapshot, source, readAt: read?.readAt ?? null, reason: read?.reason ?? (expired ? "last read is stale" : ""), viewer: snapshot?.viewer ?? null, nowSecs,
-      inbox: inbox?.supported === true ? inbox.items : [], focus, roles, canPost, channel: route.channel,
+      inbox: inbox?.supported === true ? inbox.items : [], inboxLive: inbox?.status === "live", focus, roles, canPost, channel: route.channel,
     });
     const reason = read?.reason ?? "";
     // A fresh role read can revoke access before activity catches up.
@@ -226,11 +226,10 @@ export function contributeThreadPill(client: PluginClientContext, useActivity: (
     return { goals: visibleGoals, route, key, roster, role, model, control, phase, reason, lastResumeAt: lastResume.get(key) ?? null, nowSecs };
   }
 
-  function QuestionReplies({ text, name, colors, draft }: {
-    text: string; name: string; colors: Colors; draft: (answer?: string) => void;
+  function QuestionReplies({ choices, name, colors, draft }: {
+    choices: ReturnType<typeof questionChoices>; name: string; colors: Colors; draft: (answer?: string) => void;
   }) {
     const [review, setReview] = useState(false);
-    const choices = questionChoices(text);
     if (!choices.length) return (
       <Button label="Reply" name={`Reply to ${name}`} hint={`Closes this and mentions ${name} in the composer`}
         colors={colors} onPress={() => draft()} />
@@ -338,8 +337,8 @@ export function contributeThreadPill(client: PluginClientContext, useActivity: (
                 <Text style={[styles.line, fg]}>{question.text}</Text>
               </View>
               {question.owes.you && model.canPost ? (
-                <QuestionReplies key={JSON.stringify([key,question.id,question.eventId,question.text,question.at])}
-                  text={model.fresh.stale ? "" : question.text} name={question.asker.name} colors={colors}
+                <QuestionReplies key={JSON.stringify([key, question.id, question.eventId, question.text, question.at, question.choices.length, model.fresh.stale])}
+                  choices={model.fresh.stale ? [] : question.choices} name={question.asker.name} colors={colors}
                   draft={(answer) => { void reply(question.asker.pubkey, answer); }} />
               ) : null}
             </View>

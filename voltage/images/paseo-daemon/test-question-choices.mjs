@@ -12,6 +12,7 @@ test("explicit choices preserve order and the author's recommendation", () => {
 
 test("open, ambiguous, truncated or addressed choices keep normal reply", () => {
   for (const text of [
+    "A) One B) C) Three", "A) One B) Two C)", "1. One 2. 3. Three", "1. One 2. Two 3.",
     "How far?", "A) One", "A) One C) Three", "A) One B) One", "A) One B) Two C) Three D) Four",
     "A) One B) Two…", "A) One B) Two...", "A) One B) @someone", "A) One B) nostr:someone", "A) One B) /clear",
     "A) One (recommended) B) Two (recommended)", "x".repeat(267) + " A) One B) Two",
