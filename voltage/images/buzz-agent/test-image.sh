@@ -17,6 +17,7 @@ docker run --rm -i --network none --user 0:0 --tmpfs /run --entrypoint python3 "
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-source.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-workflow.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-parent-pr.py"
+docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-reliability.py"
 # The image deliberately lacks the installer. Mount the two checked-in files read-only at a test
 # location, run by path as the nonroot user, and require the packaged buzz-job-git.
 docker run --rm --network none --user 10001:10001 \
