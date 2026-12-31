@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The model gets structured Buzz operations, never the gateway or Git token.
 import { writePreview } from "./channels/server/previews.mjs";
-import { draftRequest, stagingRequest, stagingStatus, updateBranchResult } from "./order-up.mjs";
+import { draftRequest, runPrResult, stagingRequest, stagingStatus, updateBranchResult } from "./order-up.mjs";
 import { childEnvironment } from "./github-child.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -164,7 +164,7 @@ const orderUpReadOps = [
   "fleet_test_health",
   "fleet_land_queue",
 ];
-const orderUpPrOps = ["publish_pr", "merge_pr", "resume_pr", "update_branch"];
+const orderUpPrOps = ["publish_pr", "merge_pr", "resume_pr", "verify_pr", "update_branch"];
 const previewOps = orderUpOriginContext && orderUpOriginProof ? ["share_result", "reply_share"] : [];
 const orderUpWriteOps = [...previewOps, ...orderUpPrOps, "edit_draft_description", "link_replacement", ...(stagingReleases ? ["release_staging"] : []), "enqueue_run", "attach_session", "reply_question", "cancel_run", "retry_run", "stop_sandbox", "spawn_worker", "cancel_worker"];
 
@@ -348,13 +348,8 @@ async function executeOrderUp(name, input, signal) {
     if (text !== undefined) throw new Error("order_up_read does not accept text");
     if (operation === "run_pr") {
       if (args.length !== 1 || !uuidPattern.test(args[0])) throw new Error("run_pr requires the original run UUID");
-      reqPath = `/api/v1/runs/${encodeURIComponent(args[0])}`;
-      postProcess = (raw) => {
-        const { run } = JSON.parse(raw);
-        if (run?.id !== args[0]) throw new Error("unexpected Order Up run");
-        const { id, identifier, attempt, stage, head, pr_url, target_id } = run;
-        return JSON.stringify({ id, identifier, attempt, stage, head, pr_url, target_id });
-      };
+      reqPath = `/api/v1/runs/${encodeURIComponent(args[0])}/pr-status`;
+      postProcess = (raw) => runPrResult(raw, args[0]);
     } else if (operation === "targets") {
       if (args.length) throw new Error("targets takes no arguments");
       method = "POST";
@@ -544,7 +539,7 @@ async function executeOrderUp(name, input, signal) {
         reqPath = "/api/v1/rpc";
         body = { action: operation, run_id: args[0], head: args[1] };
         // The daemon signs the requesting conversation. A model cannot name a destination.
-        if (operation === "resume_pr" && orderUpOriginContext && orderUpOriginProof) {
+        if ((operation === "resume_pr" || operation === "verify_pr") && orderUpOriginContext && orderUpOriginProof) {
           extraHeaders["X-Order-Up-Origin-Context"] = orderUpOriginContext;
           extraHeaders["X-Order-Up-Origin-Proof"] = orderUpOriginProof;
         }
@@ -599,13 +594,24 @@ async function executeOrderUp(name, input, signal) {
     }
     body.target_id = matches[0].id;
   }
-  const response = await fetch(`${orderUpBaseUrl}${reqPath}`, {
+  let response = await fetch(`${orderUpBaseUrl}${reqPath}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     redirect: "error",
     signal: combined,
   });
+  // Mixed-version compatibility: older controllers without /pr-status return 404/405.
+  // Fall back to GET /api/v1/runs/{id} so run_pr keeps working across rolling upgrades.
+  if (operation === "run_pr" && (response.status === 404 || response.status === 405)) {
+    const legacyPath = `/api/v1/runs/${encodeURIComponent(args[0])}`;
+    response = await fetch(`${orderUpBaseUrl}${legacyPath}`, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: combined,
+    });
+  }
   const outputLimit = 512 * 1024;
   const cluster = response.ok && reqPath === "/api/v1/cluster";
   const raw = await boundedText(response, operation === "targets" ? snapshotLimit
