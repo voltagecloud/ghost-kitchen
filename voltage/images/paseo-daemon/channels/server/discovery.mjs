@@ -1,8 +1,8 @@
 import path from "node:path";
 
 /** Only the configured owner's CLI may supply routing directories. */
-export async function discover(cli, owner, home) {
-  const result = await cli(["--format", "json", "paseo", "workspace", "list", "--owner=" + owner, "--with-shared"], 30_000);
+export async function discover(workspaceList, home) {
+  const result = await workspaceList();
   const invalid = () => { throw new Error("Could not confirm workspaces."); };
   if (result.code !== 0 || !home) invalid();
   let list;

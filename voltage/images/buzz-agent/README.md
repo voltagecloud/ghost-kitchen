@@ -13,6 +13,18 @@ If a target repository pins a different Playwright version, set `PLAYWRIGHT_BROW
 Ghost Kitchen selects the runtime, model, persona, and arguments for each session.
 The image builds the Ghost Kitchen source of the commit it is built from; npm dependencies use the committed lockfile.
 
+## Long-running commands
+
+For cold builds and test suites, request `timeout_ms=1200000` on the `buzz-dev-mcp` shell.
+Shorter explicit timeouts still apply. The default is two minutes and the maximum is twenty.
+The result reports the effective `timeout_ms` and whether the shell timed out.
+
+The image patches the pinned Codex ACP adapter when it translates the harness's
+per-session `buzz-dev-mcp` entry into Codex configuration. Its `tool_timeout_sec`
+is 1260, leaving one minute after the shell cap for cleanup and returning output.
+The harness idle timeout defaults to 1500 seconds. When upgrading the adapter,
+check that a shell call lasting over 300 seconds returns its result through Codex.
+
 ## Build and test
 
 The build context is the repository root. `Dockerfile.dockerignore` next to the Dockerfile selects it.

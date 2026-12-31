@@ -2,6 +2,7 @@
 """Publish staged changes from an isolated Order Up job. No shared credentials or Git config."""
 import argparse
 import contextlib
+import datetime
 import hashlib
 import http.client
 import io
@@ -28,6 +29,7 @@ import urllib.request
 SERVER = "/run/buzz-observations/job-git.sock"
 CLIENT = "/run/buzz-tools-observations/job-git.sock"
 MAX_PATCH = 16 * 1024 * 1024
+MAX_BODY = 60000
 MAX_HEADER = 80 * 1024
 MAX_PACK = 1024 * 1024 * 1024
 BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
@@ -74,6 +76,12 @@ TOOLING_READ_SECONDS = 15
 class Refused(Exception):
     """Only fixed, non-sensitive messages cross the process boundary."""
 
+    def __init__(self, reason='request refused', *, code='policy_denied', retryable=False, extra=None):
+        super().__init__(reason)
+        self.code = code
+        self.retryable = bool(retryable)
+        self.extra = dict(extra) if extra else {}
+
 
 def _shutdown(sock):
     try:
@@ -82,18 +90,29 @@ def _shutdown(sock):
         pass
 
 
-def check(condition, reason='request refused'):
+def check(condition, reason='request refused', *, code='policy_denied', retryable=False, extra=None):
     if not condition:
-        raise Refused(reason)
+        raise Refused(reason, code=code, retryable=retryable, extra=extra)
+
+
+def _utc_now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _format_expiry(ts):
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def execute(args, env, cwd, data=b'', output=subprocess.PIPE, timeout=180, limit=None):
     def bound():
         resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-    result = subprocess.run(args, env=env, cwd=cwd, input=data, stdout=output,
-                            stderr=subprocess.DEVNULL, timeout=timeout,
-                            preexec_fn=bound if limit else None)
-    check(result.returncode == 0, 'Git operation failed')
+    try:
+        result = subprocess.run(args, env=env, cwd=cwd, input=data, stdout=output,
+                                stderr=subprocess.DEVNULL, timeout=timeout,
+                                preexec_fn=bound if limit else None)
+    except subprocess.TimeoutExpired:
+        raise Refused('Git operation timed out', code='timeout', retryable=True) from None
+    check(result.returncode == 0, 'Git operation failed', code='git_failed', retryable=True)
     return result.stdout
 
 
@@ -228,6 +247,14 @@ class Forge:
                 check(self.repair['number'] != self.parent_pr['number']
                       and self.repair['branch'] == self.branch,
                       'invalid draft repair settings')
+        read_only = settings.get('read_only', False)
+        check(type(read_only) is bool, 'invalid read_only setting')
+        self.read_only = read_only
+        if self.read_only:
+            check(not self.allow_open_revision and self.revision is None
+                  and self.workflow_draft is None and self.parent_pr is None
+                  and self.repair is None,
+                  'read-only mode cannot combine with write leases')
         mirror_dir = settings.get('mirror_dir')
         if mirror_dir is not None:
             check(isinstance(mirror_dir, str) and bool(mirror_dir) and '\0' not in mirror_dir,
@@ -239,26 +266,36 @@ class Forge:
         else:
             self.mirror_dir = None
         self.url = 'https://github.com/' + self.repo + '.git'
-        key = root / 'key'
-        key.write_text(settings['identity']['ssh_signing_key'].rstrip() + '\n')
-        key.chmod(0o600)
         self.env = dict(PATH='/usr/bin:/bin', HOME=str(root), LANG='C.UTF-8',
                         GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
                         GIT_TERMINAL_PROMPT='0')
         self.git('init', '--bare', '--quiet')
-        identity = settings['identity']
-        for name, value in [('user.name', identity['name']), ('user.email', identity['email']),
-                            ('user.signingKey', str(key)), ('gpg.format', 'ssh'),
-                            ('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),
-                            ('protocol.allow', 'never'), ('protocol.https.allow', 'always')]:
+        base_git_config = [
+            ('core.hooksPath', '/dev/null'),
+            ('http.followRedirects', 'false'),
+            ('protocol.allow', 'never'),
+            ('protocol.https.allow', 'always'),
+        ]
+        if not self.read_only:
+            identity = settings['identity']
+            key = root / 'key'
+            key.write_text(identity['ssh_signing_key'].rstrip() + '\n')
+            key.chmod(0o600)
+            base_git_config.extend([
+                ('user.name', identity['name']),
+                ('user.email', identity['email']),
+                ('user.signingKey', str(key)),
+                ('gpg.format', 'ssh'),
+            ])
+        for name, value in base_git_config:
             self.git('config', '--local', name, value)
 
     def live(self):
-        check(time.time() < self.expires, 'job grant expired')
+        check(time.time() < self.expires, 'job grant expired', code='grant_expired')
 
     def credential(self, repo):
         token = self.tokens.get(repo.split('/')[0].lower(), self.default_token)
-        check(token, 'missing GitHub credential')
+        check(token, 'missing GitHub credential', code='github_denied')
         return token
 
     def git(self, *args, data=b'', output=subprocess.PIPE, remote=False, timeout=180, cwd=None, limit=None):
@@ -280,7 +317,18 @@ class Forge:
             with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as reply:
                 return json.loads(reply.read(2 * 1024 * 1024))
         except urllib.error.HTTPError as e:
-            raise Refused('GitHub rejected the request (HTTP %d)' % e.code) from None
+            if e.code == 404:
+                raise Refused('GitHub rejected the request (HTTP 404)',
+                              code='repository_inaccessible', retryable=False) from None
+            if e.code == 429 or e.code >= 500:
+                raise Refused('GitHub rejected the request (HTTP %d)' % e.code,
+                              code='github_unavailable', retryable=True) from None
+            raise Refused('GitHub rejected the request (HTTP %d)' % e.code,
+                          code='github_denied', retryable=False) from None
+        except TimeoutError:
+            raise Refused('GitHub API request timed out', code='timeout', retryable=True) from None
+        except urllib.error.URLError:
+            raise Refused('GitHub API connection failed', code='connection_failed', retryable=True) from None
 
     def resolve_parent_pr(self):
         """Resolve and verify the pinned parent PR live from GitHub."""
@@ -650,12 +698,15 @@ class Forge:
             check(len(self.pinned_prs) < MAX_SOURCES, 'too many pinned source pull requests')
             pin = self._read_source_pr(number)
             if expected_sha is not None:
-                check(pin['head'] == expected_sha, 'pull request head does not match expected commit')
+                check(pin['head'] == expected_sha, 'pull request head does not match expected commit',
+                      code='head_drift')
         else:
             if expected_sha is not None:
-                check(existing['head'] == expected_sha, 'pull request head does not match pinned snapshot')
+                check(existing['head'] == expected_sha, 'pull request head does not match pinned snapshot',
+                      code='head_drift')
             pin = existing
-            check(self._read_source_pr(number) == pin, 'pull request moved or metadata changed')
+            check(self._read_source_pr(number) == pin, 'pull request moved or metadata changed',
+                  code='head_drift')
 
         def verify_current():
             check(self._read_source_pr(number) == pin, 'pull request moved or metadata changed')
@@ -849,6 +900,211 @@ class Forge:
         self.live()
         return dict(id=TOOLING_ID, files=[meta for _, meta in files], size=pack.tell())
 
+    def _write_lease_mode(self):
+        if self.read_only:
+            return 'read_only'
+        if self.workflow_draft is not None:
+            return 'workflow_draft'
+        if self.parent_pr is not None:
+            return 'stacked_child'
+        if self.repair is not None:
+            return 'repair'
+        if self.revision is not None or self.allow_open_revision:
+            return 'open_revision'
+        return 'draft_only'
+
+    def _status_payload(self, number, parent_info, target_base):
+        """Build authoritative, strictly read-only PR status and permitted-actions metadata."""
+        observed_at = _utc_now_iso()
+        lease_mode = self._write_lease_mode()
+        write_lease = {
+            'mode': lease_mode,
+            'active': not self.read_only,
+            'expires_at': _format_expiry(self.expires),
+        }
+        if self.revision is not None:
+            write_lease['assigned_pr'] = self.revision['number']
+            write_lease['assigned_branch'] = self.revision['branch']
+            write_lease['expected_head'] = self.revision['head']
+        elif self.repair is not None:
+            write_lease['assigned_pr'] = self.repair['number']
+            write_lease['assigned_branch'] = self.repair['branch']
+            write_lease['expected_head'] = self.repair['head']
+
+        permitted = ['status', 'source_pr']
+        denied = {}
+        if self.sources:
+            permitted.append('source')
+        if self.tooling:
+            permitted.append('tooling')
+
+        if number is None:
+            info = dict(
+                branch=self.branch,
+                repository=self.repo,
+                base=self.base,
+                write_lease=write_lease,
+                observed_at=observed_at,
+                observation_source='controller_lease',
+            )
+            if parent_info is not None:
+                info.update(target_base=target_base, parent_pr=dict(parent_info))
+            if self.read_only:
+                denied['checkout'] = {'code': 'read_only_sandbox', 'reason': 'read-only review sandbox cannot create writable checkouts'}
+                denied['publish'] = {'code': 'read_only_sandbox', 'reason': 'read-only review sandbox cannot publish or modify branches'}
+            elif self.revision is not None:
+                denied['checkout'] = {'code': 'revision_pr_required', 'reason': f"pass --pr {self.revision['number']} for the assigned revision"}
+                denied['publish'] = {'code': 'revision_pr_required', 'reason': f"pass --pr {self.revision['number']} for the assigned revision"}
+            elif self.workflow_draft is not None and self._workflow_draft_used:
+                permitted.append('checkout')
+                denied['publish'] = {'code': 'policy_denied', 'reason': 'workflow draft scope already used'}
+            else:
+                permitted.extend(['checkout', 'publish'])
+            if self.revision is not None:
+                info['revision_assignment'] = {
+                    'number': self.revision['number'],
+                    'branch': self.revision['branch'],
+                    'expected_head': self.revision['head'],
+                    'head_matches': None,
+                }
+            info['permitted_actions'] = sorted(permitted)
+            info['denied_actions'] = denied
+            return info
+
+        check(type(number) is int and 0 < number < 10**10, 'invalid pull request number', code='invalid_request')
+        pr = self.api(f'repos/{self.repo}/pulls/{number}')
+        check(isinstance(pr, dict) and pr.get('number') == number, 'invalid pull request metadata', code='github_denied')
+        head_obj = pr.get('head') or {}
+        base_obj = pr.get('base') or {}
+        head_repo = (head_obj.get('repo') or {}).get('full_name')
+        base_repo_obj = base_obj.get('repo')
+        base_repo = (base_repo_obj or {}).get('full_name') if base_repo_obj is not None else self.repo
+        check(head_repo == self.repo and base_repo == self.repo,
+              'pull request must belong to the assigned repository', code='repository_mismatch')
+
+        raw_state = pr.get('state')
+        merged = bool(pr.get('merged', False))
+        pr_state = 'merged' if merged else (raw_state if raw_state in ('open', 'closed') else 'unknown')
+        draft = pr.get('draft') if type(pr.get('draft')) is bool else 'unknown'
+        head_branch = head_obj.get('ref')
+        observed_head = head_obj.get('sha')
+        base_branch = base_obj.get('ref')
+        base_sha = base_obj.get('sha') if isinstance(base_obj.get('sha'), str) and re.fullmatch(OID, base_obj['sha']) else None
+        check(isinstance(observed_head, str) and re.fullmatch(OID, observed_head),
+              'invalid pull request metadata', code='github_denied')
+
+        expected_head = None
+        if self.revision is not None and self.revision['number'] == number:
+            expected_head = self.revision['head']
+        elif self.repair is not None and self.repair['number'] == number:
+            expected_head = self.repair['head']
+        head_matches = (observed_head == expected_head) if expected_head is not None else None
+
+        if 'auto_merge' in pr:
+            auto_merge = pr['auto_merge'] is not None
+        else:
+            auto_merge = 'unknown'
+
+        raw_labels = pr.get('labels')
+        if isinstance(raw_labels, list):
+            labels = sorted(
+                lbl['name'] for lbl in raw_labels
+                if isinstance(lbl, dict) and isinstance(lbl.get('name'), str)
+            )
+        else:
+            labels = None
+
+        mergeable_state = pr.get('mergeable_state') if isinstance(pr.get('mergeable_state'), str) else 'unknown'
+
+        write_denial = None
+        if self.read_only:
+            write_denial = ('read_only_sandbox', 'read-only review sandbox cannot modify or publish PRs')
+        elif self.workflow_draft is not None:
+            write_denial = ('policy_denied', 'workflow draft is limited to a single new draft PR')
+        elif parent_info is not None and number == parent_info['number']:
+            write_denial = ('policy_denied', 'cannot target parent pull request')
+        elif self.revision is not None and number != self.revision['number']:
+            write_denial = ('policy_denied', f"sandbox is bound to PR #{self.revision['number']}, not #{number}")
+        elif pr_state != 'open' or merged:
+            write_denial = ('pr_not_open', f'pull request is {pr_state}')
+        elif base_branch != target_base:
+            write_denial = ('base_mismatch', f"PR targets `{base_branch}`, expected `{target_base}`")
+        elif head_branch == target_base or not isinstance(head_branch, str) or not re.fullmatch(BRANCH, head_branch):
+            write_denial = ('policy_denied', 'PR head branch is not controller-owned (`order-up/*`)')
+        elif draft is not True and not (parent_info is None and self.allow_open_revision and draft is False):
+            write_denial = ('not_draft', 'sandbox only writes to draft pull requests unless open revision is authorized')
+        elif (not (draft is True and self.revision is None and parent_info is None)) and head_branch != self.branch:
+            write_denial = ('branch_mismatch', f"PR head branch `{head_branch}` does not match assigned branch `{self.branch}`")
+        elif expected_head is not None and observed_head != expected_head:
+            write_denial = ('head_drift', 'PR head changed from assigned revision; request a fresh revision')
+        else:
+            actor_id = (self.api('user') or {}).get('id')
+            pr_author_id = (pr.get('user') or {}).get('id')
+            if pr_author_id != actor_id:
+                write_denial = ('not_pr_author', 'pull request is owned by a different GitHub user')
+
+        if write_denial is None:
+            permitted.extend(['checkout', 'publish'])
+        else:
+            code, reason = write_denial
+            if not self.read_only:
+                raise Refused(
+                    reason,
+                    code=code,
+                    extra={
+                        'expected_head': expected_head,
+                        'observed_head': observed_head,
+                    },
+                )
+            denied['checkout'] = {'code': code, 'reason': reason}
+            denied['publish'] = {'code': code, 'reason': reason}
+
+        info = dict(
+            branch=head_branch,
+            repository=self.repo,
+            base=self.base,
+            base_branch=base_branch,
+            base_sha=base_sha,
+            pr_number=number,
+            pr_url=f'https://github.com/{self.repo}/pull/{number}',
+            state=pr_state,
+            draft=draft,
+            merged=merged,
+            head=observed_head,
+            observed_head=observed_head,
+            expected_head=expected_head,
+            head_matches=head_matches,
+            auto_merge=auto_merge,
+            labels=labels,
+            mergeable_state=mergeable_state,
+            write_lease=write_lease,
+            permitted_actions=sorted(permitted),
+            denied_actions=denied,
+            observed_at=observed_at,
+            observation_source='github_api',
+        )
+        if parent_info is not None:
+            info.update(target_base=target_base, parent_pr=dict(parent_info))
+        if self.revision is not None:
+            info['revision_assignment'] = {
+                'number': self.revision['number'],
+                'branch': self.revision['branch'],
+                'expected_head': self.revision['head'],
+                'head_matches': head_matches,
+            }
+        return info
+
+    def _remote_branch_oid(self, branch):
+        try:
+            out = self.git('ls-remote', '--heads', self.url, 'refs/heads/' + branch, remote=True, timeout=30)
+        except Refused:
+            return None
+        for line in out.decode('ascii', 'ignore').splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == 'refs/heads/' + branch and re.fullmatch(OID, parts[0]):
+                return parts[0]
+        return None
+
     def dispatch(self, req, patch, pack):
         self.live()
         action = req['action']
@@ -869,19 +1125,8 @@ class Forge:
         target_base = parent_info['branch'] if parent_info is not None else self.base
         if parent_info is not None and number is not None:
             check(number != parent_info['number'], 'cannot target parent pull request')
-        branch, parent = self.pull(number) if number is not None else (self.branch, None)
-        if self.revision is not None and number is not None:
-            # Pin the start of the update. confirm_push must see the new signed head.
-            check(parent == self.revision['head'], 'revision head changed; request a fresh revision')
-        if action == 'publish' and self.repair is not None:
-            check(number == self.repair['number'] and branch == self.repair['branch']
-                  and parent == self.repair['head'], 'expected the original rejected draft and head')
-        info = dict(branch=branch, repository=self.repo, base=self.base)
-        if parent_info is not None:
-            info.update(target_base=target_base, parent_pr=dict(parent_info))
-        if number is not None:
-            info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
         if action == 'status':
+            info = self._status_payload(number, parent_info, target_base)
             if self.sources:
                 info = dict(info, sources=sorted(self.sources))
             if self.pinned_prs:
@@ -894,14 +1139,31 @@ class Forge:
                 })
             return dict(info, tooling=[TOOLING_ID]) if self.tooling else info
         check(action in ('checkout', 'publish'))
+        check(not self.read_only, 'read-only sandbox cannot modify or publish branches',
+              code='read_only_sandbox')
+        branch, parent = self.pull(number) if number is not None else (self.branch, None)
+        if self.revision is not None and number is not None:
+            # Pin the start of the update. confirm_push must see the new signed head.
+            check(parent == self.revision['head'], 'revision head changed; request a fresh revision',
+                  code='head_drift')
+        if action == 'publish' and self.repair is not None:
+            check(number == self.repair['number'] and branch == self.repair['branch']
+                  and parent == self.repair['head'], 'expected the original rejected draft and head',
+                  code='head_drift')
+        info = dict(branch=branch, repository=self.repo, base=self.base)
+        if parent_info is not None:
+            info.update(target_base=target_base, parent_pr=dict(parent_info))
+        if number is not None:
+            info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
         if action == 'publish' and self.workflow_draft is not None:
             check(not self._workflow_draft_used, 'workflow draft scope already used')
-            check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired')
+            check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired',
+                  code='grant_expired')
         source = branch if number is not None else target_base
         head = self.fetch(source)
         if parent_info is not None and number is None:
-            check(head == parent_info['head'], 'parent pull request head moved')
-        check(parent is None or parent == head, 'draft branch moved')
+            check(head == parent_info['head'], 'parent pull request head moved', code='head_drift')
+        check(parent is None or parent == head, 'draft branch moved', code='head_drift')
         if action == 'checkout':
             if parent_info is not None:
                 self._verify_parent_ancestry(
@@ -909,14 +1171,16 @@ class Forge:
                     child_branch=branch if number is not None else None,
                     child_head=parent,
                 )
-                check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed')
+                check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed',
+                      code='head_drift')
             self.git('pack-objects', '--stdout', '--revs', data=(head + '\n').encode(), output=pack)
             self.live()
             check(0 < pack.tell() <= MAX_PACK, 'checkout too large')
             return dict(info, head=head, source=source, size=pack.tell())
-        check(req['parent'] == head, 'source moved, check out again and reapply changes')
+        check(req['parent'] == head, 'source moved, check out again and reapply changes',
+              code='stale_head')
         if self.workflow_draft is not None:
-            check(head == self.workflow_draft['base'], 'workflow draft base moved')
+            check(head == self.workflow_draft['base'], 'workflow draft base moved', code='head_drift')
         default_tip = (self._verify_parent_ancestry(
             parent_info,
             child_branch=branch if number is not None else None,
@@ -925,24 +1189,27 @@ class Forge:
         signed = self.commit(head, req, patch, default_tip=default_tip)
         # Re-check eligibility after preparing the commit. Never rewrite history, even on retries.
         if parent_info is not None:
-            check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed')
+            check(self.resolve_parent_pr() == parent_info, 'parent pull request moved or changed',
+                  code='head_drift')
             reverified_default = self._verify_parent_ancestry(
                 parent_info,
                 child_branch=branch if number is not None else None,
                 child_head=parent,
             )
-            check(reverified_default == default_tip, 'default branch moved during publish')
+            check(reverified_default == default_tip, 'default branch moved during publish',
+                  code='head_drift')
             check(branch == self.branch and branch != target_base and branch != self.base,
                   'refusing to push to parent or default branch')
         if number is not None:
-            check(self.pull(number) == (branch, head), 'draft branch moved')
+            check(self.pull(number) == (branch, head), 'draft branch moved', code='head_drift')
         else:
             check(not self.git('ls-remote', '--heads', self.url, 'refs/heads/' + branch, remote=True),
                   'run branch already exists')
         if self.workflow_draft is not None:
             self.live()
             check(not self._workflow_draft_used, 'workflow draft scope already used')
-            check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired')
+            check(time.time() < self.workflow_draft['expires'], 'workflow draft scope expired',
+                  code='grant_expired')
             self._workflow_draft_used = True
         ref = 'refs/heads/' + branch
         # A revision or stacked child update is a direct child of the pinned head.
@@ -950,14 +1217,28 @@ class Forge:
         lease = (['--force-with-lease=' + ref + ':' + head]
                  if (self.revision is not None or (parent_info is not None and number is not None))
                  else [])
-        self.git('push', '--quiet', *lease, self.url, signed + ':' + ref, remote=True)
+        try:
+            self.git('push', '--quiet', *lease, self.url, signed + ':' + ref, remote=True)
+        except Refused as push_err:
+            # Before reporting failure on an ambiguous push (timeout or dropped connection),
+            # check whether the exact signed commit already landed on the remote branch.
+            landed_oid = self._remote_branch_oid(branch)
+            if landed_oid != signed:
+                raise Refused(
+                    str(push_err),
+                    code=push_err.code,
+                    retryable=push_err.retryable,
+                    extra={'push_confirmed': False},
+                ) from None
         if number is None:
             try:
                 created = self.api(f'repos/{self.repo}/pulls', dict(head=branch, base=target_base,
                                    draft=True, title=req['message'].splitlines()[0], body=req['body']))
                 number = created['number']
             except Exception:
-                raise Refused('signed branch pushed, draft creation failed') from None
+                raise Refused('signed branch pushed, draft creation failed',
+                              code='github_denied', retryable=True,
+                              extra={'push_confirmed': True, 'head': signed}) from None
         self.confirm_push(number, branch, parent, signed)
         return dict(info, status='done', head=signed, pr_url=f'https://github.com/{self.repo}/pull/{number}')
 
@@ -1046,15 +1327,17 @@ class Forge:
             if allowed_workflow is not None and path == allowed_workflow:
                 continue
             if path.endswith(b'/AGENTS.md') or path == b'AGENTS.md':
-                raise Refused('protected AGENTS.md change; restore agent instructions to the Order Up base')
+                raise Refused('protected AGENTS.md change; restore agent instructions to the Order Up base',
+                              code='protected_path')
             check(not any(path == rule or path.startswith(rule + b'/') for rule in self.protected),
-                  'protected policy change; compare the staged tree with the Order Up base')
+                  'protected policy change; compare the staged tree with the Order Up base',
+                  code='protected_path')
 
     def commit(self, head, req, patch, *, default_tip=None):
         message = req['message']
         check(isinstance(message, str) and 0 < len(message.strip()) <= 4096
               and 0 < len(message.splitlines()[0].strip()) <= 200 and '\0' not in message)
-        check(isinstance(req['body'], str) and len(req['body']) <= 60000)
+        check(isinstance(req['body'], str) and len(req['body']) <= MAX_BODY)
         check(0 < len(patch) <= MAX_PATCH and re.fullmatch(OID, req['tree']))
         self.git('read-tree', head)
         self.git('apply', '--cached', '--binary', '--whitespace=nowarn', '-', data=patch)
@@ -1065,17 +1348,24 @@ class Forge:
         else:
             changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', head, tree)
             check(changed and not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
-                                      for p in changed.split(b'\0')), 'empty or restricted changes')
+                                      for p in changed.split(b'\0')),
+                  'empty or restricted changes', code='protected_path')
             if default_tip is not None:
                 if default_tip != head:
                     self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, default_tip, remote=True)
                 from_default = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', default_tip, tree)
                 check(not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
-                              for p in from_default.split(b'\0')), 'empty or restricted changes')
+                              for p in from_default.split(b'\0')),
+                      'empty or restricted changes', code='protected_path')
         self.check_policy(head, tree)
         signer = self.git('var', 'GIT_COMMITTER_IDENT').decode().rsplit(' ', 2)[0]
         body = message.strip() + '\n\nSigned-off-by: ' + signer + '\n'
-        return self.git('commit-tree', '-S', tree, '-p', head, data=body.encode()).decode().strip()
+        try:
+            return self.git('commit-tree', '-S', tree, '-p', head, data=body.encode()).decode().strip()
+        except Refused as err:
+            if err.code == 'timeout':
+                raise
+            raise Refused('commit signing unavailable', code='signing_unavailable', retryable=True) from None
 
 
 def parse_parent_pr(raw):
@@ -1236,19 +1526,39 @@ def send_source(conn, forge, info, pack):
 def handle(conn, forge):
     peer(conn, 10002)
     conn.settimeout(30)
+    cid = os.urandom(6).hex()
     with conn.makefile('rwb') as stream, tempfile.TemporaryFile() as pack:
+        action = 'unknown'
         try:
             req = receive(stream)
+            if isinstance(req, dict) and isinstance(req.get('action'), str):
+                action = req['action']
             size = req.get('length', 0)
             check(type(size) is int and 0 <= size <= MAX_PATCH)
             patch = stream.read(size)
             check(len(patch) == size)
             info = forge.dispatch(req, patch, pack)
         except Refused as e:
-            send(stream, {'error': str(e)})
+            payload = {
+                'error': str(e),
+                'error_code': e.code,
+                'retryable': e.retryable,
+                'correlation_id': cid,
+            }
+            payload.update(e.extra)
+            print(f'job-git: cid={cid} action={action} code={e.code} retryable={e.retryable}',
+                  file=sys.stderr, flush=True)
+            send(stream, payload)
             return
         except Exception:
-            send(stream, {'error': 'invalid job request or unavailable forge'})
+            print(f'job-git: cid={cid} action={action} code=internal_error retryable=True',
+                  file=sys.stderr, flush=True)
+            send(stream, {
+                'error': 'invalid job request or unavailable forge',
+                'error_code': 'internal_error',
+                'retryable': True,
+                'correlation_id': cid,
+            })
             return
         if req['action'] in ('source', 'source_pr', 'tooling'):
             return send_source(conn, forge, info, pack)
@@ -1470,6 +1780,30 @@ def route_provider_client():
               {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'})
 
 
+def read_body_file(path):
+    """Validate and read a PR body file before contacting the job-git daemon."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        raise Refused(f'PR body file not found: {path}', code='missing_body_file') from None
+    except PermissionError:
+        raise Refused(f'PR body file is not readable: {path}', code='invalid_body_file') from None
+    except OSError:
+        raise Refused(f'PR body file cannot be accessed: {path}', code='invalid_body_file') from None
+    check(stat.S_ISREG(info.st_mode), f'PR body file must be a regular file: {path}',
+          code='invalid_body_file')
+    check(info.st_size <= MAX_BODY, f'PR body file exceeds {MAX_BODY} bytes',
+          code='invalid_body_file')
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        raise Refused(f'PR body file is not valid readable UTF-8: {path}',
+                      code='invalid_body_file') from None
+    check(len(text) <= MAX_BODY, f'PR body file exceeds {MAX_BODY} characters',
+          code='invalid_body_file')
+    return text
+
+
 def client():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -1480,7 +1814,9 @@ def client():
             cmd.add_argument('directory', type=Path)
         if name == 'publish':
             cmd.add_argument('-m', '--message', required=True)
-            cmd.add_argument('--body-file', type=Path)
+            body_group = cmd.add_mutually_exclusive_group()
+            body_group.add_argument('--body', help='inline PR description (bounded to 60000 characters)')
+            body_group.add_argument('--body-file', type=Path, help='readable UTF-8 file containing the PR description')
     cmd = actions.add_parser('source', help='read-only snapshot of an operator-approved source ID')
     cmd.add_argument('id')
     cmd.add_argument('directory', type=Path)
@@ -1501,34 +1837,79 @@ def client():
             req['expected_sha'] = args.expected_sha
     patch = b''
     if args.action == 'publish':
-        def git(*args):
-            return execute(['git', *args], os.environ, Path.cwd())
+        if args.body_file is not None:
+            body_text = read_body_file(args.body_file)
+        elif args.body is not None:
+            check(len(args.body) <= MAX_BODY and '\0' not in args.body,
+                  f'inline PR body exceeds {MAX_BODY} characters or contains NUL',
+                  code='invalid_body')
+            body_text = args.body
+        else:
+            body_text = args.message
+
+        def git(*git_args):
+            return execute(['git', *git_args], os.environ, Path.cwd())
         with tempfile.TemporaryFile() as staged:
             execute(['git', 'diff', '--binary', '--cached', '--no-ext-diff', '--no-textconv',
                      '--no-renames', 'HEAD'], os.environ, Path.cwd(), output=staged)
             staged.seek(0)
             patch = staged.read(MAX_PATCH + 1)
-        check(0 < len(patch) <= MAX_PATCH, 'stage your changes first (16 MiB maximum patch)')
+        check(0 < len(patch) <= MAX_PATCH, 'stage your changes first (16 MiB maximum patch)',
+              code='invalid_request')
         req.update(parent=git('rev-parse', 'HEAD').decode().strip(), tree=git('write-tree').decode().strip(),
-                   length=len(patch), message=args.message,
-                   body=args.body_file.read_text() if args.body_file else args.message)
-    with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(600)
-        conn.connect(CLIENT)
-        peer(conn, 10001)
-        with conn.makefile('rwb') as stream:
-            send(stream, req)
-            stream.write(patch)
-            stream.flush()
-            info = receive(stream)
-            check('error' not in info, info.get('error'))
-            if args.action == 'checkout':
-                install(args.directory, info, stream)
-            elif args.action in ('source', 'source-pr'):
-                install_source(args.directory, info, stream)
-            elif args.action == 'tooling':
-                install_tooling(args.directory, info, stream)
-            print(json.dumps(info))
+                   length=len(patch), message=args.message, body=body_text)
+    sock_path = Path(CLIENT)
+    try:
+        sock_stat = sock_path.stat()
+    except FileNotFoundError:
+        raise Refused('job Git socket missing; verify sandbox tools isolation', code='missing_socket') from None
+    except OSError:
+        raise Refused('job Git socket inaccessible', code='missing_socket') from None
+    check(stat.S_ISSOCK(sock_stat.st_mode), 'job Git socket path is not a UNIX socket',
+          code='missing_socket')
+    try:
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(600)
+            conn.connect(CLIENT)
+            peer(conn, 10001)
+            with conn.makefile('rwb') as stream:
+                send(stream, req)
+                stream.write(patch)
+                stream.flush()
+                info = receive(stream)
+                if 'error' in info:
+                    extra = {}
+                    for key in ('correlation_id', 'push_confirmed', 'head'):
+                        if key in info:
+                            extra[key] = info[key]
+                    raise Refused(
+                        info.get('error') or 'request refused',
+                        code=info.get('error_code', 'policy_denied'),
+                        retryable=bool(info.get('retryable', False)),
+                        extra=extra,
+                    )
+                if args.action == 'checkout':
+                    install(args.directory, info, stream)
+                elif args.action in ('source', 'source-pr'):
+                    install_source(args.directory, info, stream)
+                elif args.action == 'tooling':
+                    install_tooling(args.directory, info, stream)
+                print(json.dumps(info))
+    except Refused:
+        raise
+    except TimeoutError:
+        raise Refused('job Git operation timed out', code='timeout', retryable=True) from None
+    except (ConnectionRefusedError, BrokenPipeError, ConnectionResetError, FileNotFoundError):
+        raise Refused('job Git service connection failed', code='connection_failed', retryable=True) from None
+
+
+def _format_cli_error(error):
+    cid = error.extra.get('correlation_id') or os.urandom(6).hex()
+    retryable = 'true' if error.retryable else 'false'
+    parts = [f'code={error.code}', f'retryable={retryable}', f'cid={cid}']
+    if 'push_confirmed' in error.extra:
+        parts.append('push_confirmed=' + ('true' if error.extra['push_confirmed'] else 'false'))
+    return f'{error} [{" ".join(parts)}]'
 
 
 if __name__ == '__main__':
@@ -1539,6 +1920,7 @@ if __name__ == '__main__':
             route_provider_client()
             client()
     except Refused as error:
-        sys.exit(str(error))
+        sys.exit(_format_cli_error(error))
     except Exception:
-        sys.exit('job Git operation unavailable')
+        cid = os.urandom(6).hex()
+        sys.exit(f'job Git operation unavailable [code=internal_error retryable=true cid={cid}]')

@@ -361,13 +361,23 @@ async fn embedded_text_stays_in_the_signed_channel_message_and_confirmed_recover
         client.request(1, "initialize", json!({})).await;
         let (new, _) = client.request(2, "session/new", json!({})).await;
         let session = new["result"]["sessionId"].as_str().unwrap().to_owned();
+        // Escaping alone can push a valid UTF-8 prompt beyond mention launch.
+        client.send(prompt(7, &session, &"\"".repeat(170 * 1024))).await;
+        assert!(client.response(7).await.0["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("320 KiB"));
+        assert!(submitted.try_recv().is_err());
+
+        let instruction = format!("Quote the canary from the attachment\n{}", "é".repeat(40 * 1024));
         client.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{
             "sessionId":session,"prompt":[
-                {"type":"text","text":"Quote the canary from the attachment"},
+                {"type":"text","text":instruction},
                 {"type":"resource","resource":{"uri":uri,"text":text,"mimeType":"text/plain"}}
             ]
         }})).await;
         let message = recv(&mut submitted).await;
+        assert!(message.content.starts_with(&instruction));
         for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
             assert!(message
                 .content
@@ -402,13 +412,13 @@ async fn embedded_text_stays_in_the_signed_channel_message_and_confirmed_recover
         assert!(client.response(4).await.0.get("error").is_some());
         client.send(json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{
             "sessionId":session,"prompt":[
-                {"type":"resource","resource":{"uri":"buzz-upload:large.md","text":"a".repeat(65_536)}}
+                {"type":"resource","resource":{"uri":"buzz-upload:large.md","text":"a".repeat(262_144)}}
             ]
         }})).await;
         assert!(client.response(5).await.0["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("64 KiB"));
+            .contains("256 KiB"));
         assert!(submitted.try_recv().is_err());
         relay_tx
             .send(RelayInbound::Event(Box::new(thread_reply(

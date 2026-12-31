@@ -11,6 +11,7 @@
 // server stands in for the assistant and for the teammate's thread bridge.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -103,8 +104,23 @@ async function start(person, port, people) {
   await until(`${person.name}'s plugin`, async () => (await json("plugin", "ls").catch(() => [])).some((plugin) => plugin.id === "buzz-channels" && plugin.status === "running"), 60_000);
   const client = createHostClient(`127.0.0.1:${port}`, { clientId: `test-${person.name}`, clientType: "cli" });
   await client.connect();
-  return { json, client, cwd, rpc: (method, input) => client.invokePluginRpc("buzz-channels", method, input) };
+  return { json, client, cwd, proc, rpc: (method, input) => client.invokePluginRpc("buzz-channels", method, input) };
 }
+const stopDaemon = async (proc) => {
+  if (!proc) return;
+  const exited = () => proc.exitCode !== null || proc.signalCode !== null;
+  if (exited()) return;
+  const waitExit = (ms) => Promise.race([
+    new Promise((resolve) => (exited() ? resolve() : proc.once("exit", resolve))),
+    sleep(ms),
+  ]);
+  try { process.kill(-proc.pid, "SIGTERM"); } catch { /* Gone. */ }
+  await waitExit(8000);
+  if (!exited()) {
+    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* Gone. */ }
+    await waitExit(2000);
+  }
+};
 const posts = async () => (await readFile(relay, "utf8")).split("\n").filter(Boolean).map(JSON.parse);
 /** The owner's channel reads and the reply streams started so far. */
 const called = async () => {
@@ -235,14 +251,60 @@ try {
   assert.equal((await posts()).length, 7);
   console.log("ok: a choice made for another provider sends nothing");
 
-  await Promise.all([owner.client.close(), mate.client.close()]);
+  // Restart recovery from a legacy v2 state file: retained binding, v2 swarm
+  // hash kept private, new human message posted once, authorized teammate reply
+  // delivered once, atomic conversion to v1, and zero unsupported-state logs.
+  await owner.rpc("chat.share", { agentId, shared: true });
+  const beforeRestartPosts = (await posts()).length;
+  const v1BeforeRestart = JSON.parse(await readFile(state, "utf8"));
+  const { turnOrigins: _dropOrigins, ...v2Chat } = v1BeforeRestart.chats[agentId];
+  const v2SwarmNotice = "[Buzz swarm] Legacy v2 notice (99999999-9999-4999-8999-999999999999) — completed (1 worker).\n- [w-1] completed: Done";
+  const v2SwarmHash = createHash("sha256").update(v2SwarmNotice).digest("hex");
+
+  await owner.client.close();
+  await stopDaemon(owner.proc);
+  assert.ok(owner.proc.exitCode !== null || owner.proc.signalCode !== null, "owner daemon exited before restart");
+
+  await writeFile(state, JSON.stringify({
+    version: 2,
+    chats: { [agentId]: { ...v2Chat, outbox: [] } },
+    swarms: { [agentId.toUpperCase()]: [v2SwarmHash.toUpperCase()] },
+  }));
+
+  const ownerRestarted = await start(OWNER, port, [{ name: "Mate", keys: [MATE.key, MATE.gateway] }]);
+  const recovered = await ownerRestarted.rpc("chat.share-state", { agentId });
+  assert.equal(recovered.shared, true);
+  assert.equal(recovered.channel, CHANNEL);
+  assert.equal(recovered.root, root);
+
+  await ownerRestarted.json("agent", "send", agentId, "--prompt", v2SwarmNotice);
+  await sleep(3000);
+  assert.equal((await posts()).length, beforeRestartPosts, "v2 swarm hash stays private after restart");
+
+  await ownerRestarted.json("agent", "send", agentId, "--prompt", "Human message after v2 restart");
+  await until("human message posted after v2 restart", async () => (await posts()).length === beforeRestartPosts + 2);
+  assert.deepEqual((await texts()).slice(beforeRestartPosts), [
+    "Human message after v2 restart",
+    "Assistant: Answer to: Human message after v2 restart",
+  ]);
+
+  await reply(MATE.gateway, "Teammate reply after v2 restart", 3);
+  await until("teammate reply answered after v2 restart", async () => (await texts()).includes("Assistant: Answer to: Mate: Teammate reply after v2 restart"));
+  assert.equal((await texts()).filter((line) => line === "Assistant: Answer to: Mate: Teammate reply after v2 restart").length, 1);
+
+  const converted = JSON.parse(await readFile(state, "utf8"));
+  assert.equal(converted.version, 1);
+  assert.equal(converted.swarms, undefined);
+  assert.ok(converted.automated[agentId.toLowerCase()].includes(v2SwarmHash));
+
+  const ownerLog = await readFile(path.join(work, "owner", ".paseo/daemon.log"), "utf8").catch(() => "");
+  assert.equal(ownerLog.includes("unsupported shared chat state"), false, "zero unsupported shared chat state logs");
+  console.log("ok: restart recovery from v2 state retains binding, keeps swarm hash private, and converts atomically to v1");
+
+  await Promise.all([ownerRestarted.client.close(), mate.client.close()]);
 } catch (error) { failed = error; }
 finally {
-  for (const proc of daemons) {
-    try { process.kill(-proc.pid, "SIGTERM"); } catch { /* Gone. */ }
-    await Promise.race([new Promise((resolve) => (proc.exitCode !== null || proc.signalCode ? resolve() : proc.once("exit", resolve))), sleep(8000)]);
-    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* Gone. */ }
-  }
+  for (const proc of daemons) await stopDaemon(proc);
   if (failed) for (const person of [OWNER, MATE]) {
     const log = await readFile(path.join(work, person.name, ".paseo/daemon.log"), "utf8").catch(() => "");
     console.error(`-- ${person.name}\n${log.split("\n").filter((line) => /buzz-channels|shared chat/.test(line)).slice(-12).join("\n").slice(-3000)}`);

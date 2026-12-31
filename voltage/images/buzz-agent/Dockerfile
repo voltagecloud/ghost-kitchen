@@ -179,6 +179,8 @@ RUN npm ci --omit=dev --no-audit --no-fund \
     # This image is Debian (glibc), not Alpine (musl).
     && rm -rf node_modules/@anthropic-ai/*-linux-*-musl \
     && npm cache clean --force
+RUN --mount=type=bind,source=voltage/images/buzz-agent/patch-codex-timeout.mjs,target=/tmp/patch-codex-timeout.mjs \
+    node /tmp/patch-codex-timeout.mjs
 COPY --from=builder /build/target/sprig/sprig /usr/local/bin/sprig
 COPY --from=crap-tools /opt/crap-tools/bin/knots /usr/local/bin/knots
 COPY --chmod=0644 voltage/images/buzz-agent/buzz_env.py /usr/local/bin/buzz_env.py

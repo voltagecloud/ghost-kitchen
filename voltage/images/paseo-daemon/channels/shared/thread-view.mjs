@@ -38,7 +38,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ROLES = new Set(["you", "person", "agent"]);
 const TYPES = new Set(["message", "progress", "private", "control", "tool"]);
 const PROGRESS_STATES = new Set(["working", "waiting", "blocked", "needs-you", "stopped", "private", "unknown"]);
-const MAX_BODY = 64 * 1024;
+const MAX_BODY = 256 * 1024;
 const MAX_NAME = 128;
 const MAX_JSON = 16 * 1024;
 

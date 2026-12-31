@@ -184,3 +184,43 @@ export function updateBranchResult(raw, expectedRunId, expectedHead, statusCode 
   }
   invalid();
 }
+
+const runPrAllowedFields = [
+  "id",
+  "identifier",
+  "attempt",
+  "stage",
+  "head",
+  "pr_url",
+  "target_id",
+  "repository",
+  "published_branch",
+  "github_status",
+  "pr",
+  "land_queue",
+  "repository_policy",
+  "active_revision_owner",
+  "auto_merge_routing",
+  "permitted_actions",
+  "denied_actions",
+  "observed_at",
+  "source",
+];
+
+// Whitelist authoritative PR status and policy fields returned by either
+// GET /api/v1/runs/{id}/pr-status or the legacy GET /api/v1/runs/{id} fallback.
+// Never pass through untrusted prompt/instructions text or unrelated fields.
+export function runPrResult(raw, expectedRunId) {
+  const parsed = JSON.parse(raw);
+  const record = parsed?.run && typeof parsed.run === "object" ? parsed.run : parsed;
+  if (!record || typeof record !== "object" || record.id !== expectedRunId) {
+    throw new Error("unexpected Order Up run");
+  }
+  const out = {};
+  for (const key of runPrAllowedFields) {
+    if (Object.hasOwn(record, key)) {
+      out[key] = record[key];
+    }
+  }
+  return JSON.stringify(out);
+}

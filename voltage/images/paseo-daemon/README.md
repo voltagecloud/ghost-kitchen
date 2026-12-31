@@ -95,7 +95,9 @@ Other binary file types retain their existing path-reference behavior.
 
 For remote Ghost Kitchen providers, the signed channel message includes the extracted text as literal attachment content.
 The existing session selects the destination channel and thread. Channel membership controls who can read the message.
-The typed prompt, attachment labels and formatted file contents must fit in 64 KiB together. Uploads over this limit fail before posting.
+The typed prompt, attachment labels and formatted file contents must fit in 256 KiB together.
+The complete signed message, including tags and JSON escaping, must fit in 320 KiB.
+The bridge rejects oversized prompts before posting. Upgrade the Sandbox manager before the daemon so larger mentions can launch a worker.
 The bridge resolves notifying mentions from the typed prompt alone.
 Recovery can reuse text attachments in their original channel. If `/fresh` routes to a different channel, attach the files again.
 Image uploads retain the existing native image path.
@@ -859,6 +861,15 @@ A `buzz-threads` session looks like a Paseo chat, not a message list ([Decision 
 The plugin's transformer asks the bridge for structured items (`_meta.buzz.threadItems`), and the bridge sends one `_buzz/thread_item` notification per verified post instead of a `[Name] text` chunk.
 A host without this plugin never asks, so it keeps the text chunks.
 The transformer runs only where the plugin owns the provider (`BUZZ_PASEO_PLUGIN_PROVIDERS=1`). The image leaves the flag unset, so its sessions keep the text chunks; the roster strip below the conversation still works, because it is drawn by the app from the channel snapshot.
+
+Open **In this thread** to review a question addressed to you.
+If the question lists two or three answers, choose **Review answers**.
+Select a draft or choose **Write my own**. Both open the thread composer with the asker mentioned.
+Edit the reply and send it when ready. The original question stays visible in the thread.
+
+Agents can put a question like `Needs you: Rollout? A) Pilot (recommended) B) Everyone C) Wait` on their first line.
+Use consecutive letters or numbers. Mark at most one recommendation. Keep the whole question under 280 characters.
+Use ordinary prose for open questions. The client only displays recommendations the asker supplied.
 
 What each feature needs:
 

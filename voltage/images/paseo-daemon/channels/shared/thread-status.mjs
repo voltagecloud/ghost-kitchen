@@ -13,6 +13,7 @@
 // read on its own.
 
 import { REASONS, effectiveState, stateWords } from "./progress.mjs";
+import { questionChoices } from "./question-choices.mjs";
 import { age } from "./thread-view.mjs";
 
 /** The snapshot refreshes every 60 s; older than this, the footer says it may be out of date. */
@@ -119,7 +120,7 @@ export function activityLine(people, { viewer = null, max = 3 } = {}) {
  * sorts first and is marked, so opening the thread lands on it. Other
  * owners' questions are shown but never say "you".
  */
-export function questions(thread, people, { viewer = null, inbox = [], focus = null, channel = null } = {}) {
+export function questions(thread, people, { viewer = null, inbox = [], inboxLive = false, focus = null, channel = null } = {}) {
   if (!thread) return [];
   const list = [];
   for (const person of people) {
@@ -129,6 +130,7 @@ export function questions(thread, people, { viewer = null, inbox = [], focus = n
         id: `needs:${agent.pubkey}`, eventId: null, source: "needs-you",
         asker: { pubkey: agent.pubkey, name: agent.name, agent: true, owner: person.pubkey },
         owes: { pubkey: person.pubkey, name: person.you ? "You" : person.name, you: person.you },
+        choices: questionChoices(agent.text),
         text: plain(agent.text, MAX_QUESTION_CHARS) || "Waiting on a decision", at: agent.at ?? 0,
       });
     }
@@ -153,6 +155,7 @@ export function questions(thread, people, { viewer = null, inbox = [], focus = n
       id: `mention:${mention.event_id}`, eventId: mention.event_id, source: "mention",
       asker: { pubkey: mention.author, name: nameByKey.get(mention.author) ?? `${mention.author.slice(0, 8)}…`, agent: false, owner: null },
       owes: { pubkey: viewer, name: "You", you: true },
+      choices: inboxLive ? questionChoices(mention.preview) : [],
       text: plain(mention.preview, MAX_QUESTION_CHARS), at: mention.event_time,
     });
   }
@@ -296,14 +299,14 @@ export function agentLine(agent, nowSecs) {
  * activity `snapshot`, a `thread` read of its own, `loading`, or
  * `unavailable` with its `reason`.
  */
-export function statusModel(thread, { snapshot = null, source = "snapshot", readAt = null, reason = "", viewer = null, nowSecs, inbox = [], focus = null, roles = new Map(), canPost, channel = null } = {}) {
+export function statusModel(thread, { snapshot = null, source = "snapshot", readAt = null, reason = "", viewer = null, nowSecs, inbox = [], inboxLive = false, focus = null, roles = new Map(), canPost, channel = null } = {}) {
   const people = attendance(thread, { viewer, nowSecs, roles });
   // A thread read on its own (`thread.state`) is as fresh as that read.
   const fresh = source === "thread" ? { stale: false, line: `Read on its own ${age(Math.floor(readAt / 1000), nowSecs)} to check the full thread history` }
     : source === "unavailable" ? { stale: true, line: `This thread's state can't be read here: ${reason || "unknown reason"}` }
       : source === "loading" ? { stale: true, line: "Checking the full thread history…" }
         : freshness(snapshot, nowSecs);
-  const asks = questions(thread, people, { viewer, inbox, focus, channel });
+  const asks = questions(thread, people, { viewer, inbox, inboxLive, focus, channel });
   const agentCount = people.reduce((sum, person) => sum + person.agents.length, 0);
   const humanCount = people.filter((person) => person.pubkey !== null).length;
   const pausedBy = thread?.paused ? { ...thread.paused, you: Boolean(viewer && thread.paused.pubkey === viewer) } : null;

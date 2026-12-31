@@ -178,10 +178,7 @@ test("discovery deduplicates owned and invited channels and rejects failed reads
   const channel = "11111111-1111-4111-8111-111111111111";
   const owned = { channel, name: "Studio", directory: "studio" };
   const invite = { channel, name: "Studio", directory: "@" + channel, can_post: true };
-  const read = data => discover(async args => {
-    assert.ok(args.includes("--owner=" + owner));
-    return { code: 0, stdout: JSON.stringify(data) };
-  }, owner, "/test");
+  const read = data => discover(async () => ({ code: 0, stdout: JSON.stringify(data) }), "/test");
   assert.deepEqual(await read({ workspaces: [owned], shared: [invite, invite] }),
     [{ ...owned, guest: false, directory: "/test/workspaces/studio" }]);
   const second = { ...owned, directory: "studio-two" };
@@ -189,7 +186,7 @@ test("discovery deduplicates owned and invited channels and rejects failed reads
   assert.deepEqual(both.map(row => row.directory), ["/test/workspaces/studio", "/test/workspaces/studio-two"]);
   await assert.rejects(read({ workspaces: [] }));
   await assert.rejects(read({ workspaces: [], shared: [{ ...invite, directory: ".." }] }));
-  await assert.rejects(discover(async () => ({ code: 1 }), owner, "/test"));
+  await assert.rejects(discover(async () => ({ code: 1 }), "/test"));
 });
 
 test("opening checks the configured owner's current role and refuses a missing or malformed role", async () => {
@@ -203,4 +200,31 @@ test("opening checks the configured owner's current role and refuses a missing o
   assert.deepEqual(await read("guest"), { role: "guest" });
   for (const role of [null, undefined, "obsolete"]) assert.deepEqual(await read(role), { role: null });
   await assert.rejects(read("member", 1));
+});
+
+test("discovery and activity share an in-flight list only", async () => {
+  const { createActivity, createWorkspaceList } = await import("./channels/server/activity.mjs");
+  const { discover } = await import("./channels/server/discovery.mjs");
+  let calls = 0;
+  const workspaceList = createWorkspaceList(owner, async (command, args) => {
+    assert.equal(command, "buzz");
+    assert.deepEqual(args, ["paseo", "workspace", "list", "--owner", owner, "--with-shared"]);
+    calls++;
+    if (calls === 2) throw new Error("relay unavailable");
+    return { code: 0, stdout: JSON.stringify({ workspaces: [], shared: [] }) };
+  });
+  const feed = createActivity({ owner, workspaceList, exec: async () => ({ code: 0, stdout: "[]" }) });
+  try {
+    const [rows] = await Promise.all([discover(workspaceList, "/test"), feed.refresh()]);
+    assert.deepEqual(rows, []);
+    assert.equal(feed.current().status, "live");
+    assert.equal(calls, 1);
+    await Promise.all([assert.rejects(workspaceList(), /relay unavailable/),
+      assert.rejects(discover(workspaceList, "/test"), /relay unavailable/)]);
+    assert.equal(calls, 2);
+    assert.deepEqual(await discover(workspaceList, "/test"), []);
+    assert.equal(calls, 3);
+  } finally {
+    await feed.close();
+  }
 });

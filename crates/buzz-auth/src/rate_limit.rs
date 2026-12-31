@@ -60,6 +60,10 @@ pub enum LimitType {
     Messages,
     /// HTTP REST API calls.
     ApiCalls,
+    /// HTTP bridge reads (/query and /count) when independently limited.
+    ApiReads,
+    /// HTTP bridge writes (/events) when independently limited.
+    ApiWrites,
     /// Relay-proxied GIF metadata searches.
     GifSearches,
     /// All WebSocket events (broader than `Messages`).
@@ -74,6 +78,8 @@ impl LimitType {
         match self {
             Self::Messages => "msg",
             Self::ApiCalls => "api",
+            Self::ApiReads => "api_read",
+            Self::ApiWrites => "api_write",
             Self::GifSearches => "gif",
             Self::WsEvents => "ws",
             Self::IpConnections => "conn",
@@ -97,6 +103,12 @@ pub struct RateLimitConfig {
     /// Maximum HTTP API calls per minute for human users. Default: 300.
     #[serde(default = "default_human_api")]
     pub human_api_calls_per_min: u64,
+    /// Separate /query and /count budget. None uses the shared API counter.
+    #[serde(default)]
+    pub api_reads_per_min: Option<u64>,
+    /// Separate /events budget. None uses the shared API counter.
+    #[serde(default)]
+    pub api_writes_per_min: Option<u64>,
     /// Maximum WebSocket events per second for human users. Default: 10.
     #[serde(default = "default_human_ws")]
     pub human_ws_events_per_sec: u64,
@@ -145,6 +157,8 @@ impl Default for RateLimitConfig {
             human_messages_per_min: default_human_msg(),
             gif_searches_per_min: default_gif_searches(),
             human_api_calls_per_min: default_human_api(),
+            api_reads_per_min: None,
+            api_writes_per_min: None,
             human_ws_events_per_sec: default_human_ws(),
             agent_standard_messages_per_min: default_agent_std_msg(),
             agent_standard_api_calls_per_min: default_agent_std_api(),

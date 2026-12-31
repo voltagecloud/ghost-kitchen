@@ -117,6 +117,8 @@ test("renderer route check: an item renders only on the session's recorded chann
   assert.deepEqual(routeOf({ "buzz-channels.thread": link }), { channel, root }, "a session without a recorded channel uses its link");
   assert.equal(routeOf({ "buzz-channels.thread": link, "buzz-channels.channel": "22222222-2222-4222-8222-222222222222" }), null);
   assert.equal(routeOf({}), null);
+  const full = "x".repeat(256 * 1024);
+  assert.equal(parseItem(base({ type: "message", body: full + "!" })).body, full);
   const item = parseItem(base({ type: "message", body: "hi" }));
   assert.equal(onRoute(item, route), true);
   assert.equal(onRoute({ ...item, channel: "22222222-2222-4222-8222-222222222222" }, route), false);
