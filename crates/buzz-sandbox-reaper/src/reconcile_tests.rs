@@ -570,38 +570,8 @@ async fn a_cas_conflict_re_reads_and_re_classifies() {
     );
 }
 
-#[tokio::test]
-async fn expired_tombstones_are_deleted_with_uid_and_version_preconditions() {
-    let state = fake::Shared::default();
-    {
-        let mut s = state.lock().unwrap();
-        let tombstone = |s: &fake::State, name: &str, ended_ago: i64| {
-            sandbox(
-                s,
-                name,
-                ended_ago + 600,
-                "Suspended",
-                json!({(LIFECYCLE): "ended", (ENDED_AT): ago(s, ended_ago),
-                    (ENDED_REASON): "stopped", (CHECKPOINT): "missing"}),
-            )
-        };
-        let old = tombstone(&s, "old", 30 * 24 * 3600);
-        let recent = tombstone(&s, "recent", 30 * 24 * 3600 - 1);
-        s.sandboxes.insert("old".into(), old);
-        s.sandboxes.insert("recent".into(), recent);
-    }
-    let r = reconciler(&state, FakeStore::default());
-    assert_eq!(pass(&r, &mut Memory::default()).await.unwrap().deleted, 1);
-    let sent = writes(&state);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].method, http::Method::DELETE);
-    assert!(sent[0].path.ends_with("/sandboxes/old"));
-    assert_eq!(
-        sent[0].body["preconditions"],
-        json!({"uid": "sb-old", "resourceVersion": "1"})
-    );
-    assert!(state.lock().unwrap().sandboxes.contains_key("recent"));
-}
+#[path = "reconcile/inventory_tests.rs"]
+mod inventory_tests;
 
 #[tokio::test]
 async fn foreign_owners_are_left_alone_and_reported_once() {
