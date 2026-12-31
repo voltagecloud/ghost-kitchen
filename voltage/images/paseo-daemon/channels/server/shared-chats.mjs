@@ -18,6 +18,7 @@ import { isNativeAssistant, scrub, utf8Prefix } from "./scrub.mjs";
 import { SHARE_KEY, VISIT_KEY } from "../shared/share-new.mjs";
 
 const VERSION = 1;
+const LEGACY_VERSION = 2;
 /** How often to read while the reply stream is down or work is left over. */
 export const INTERVAL_MS = 15_000;
 /** How often to read while the stream is live, in case it missed something. */
@@ -28,13 +29,16 @@ export const RETRY_MS = [500, 1000, 2000, 4000, 8000];
 export const OVERLAP_SECS = 120;
 /** Teammate prompts in a row, per hour, before the chat waits for its owner. */
 export const MAX_UNATTENDED = 30;
+/** Hard safety bounds for state size and automated prompt hash tables. */
+export const MAX_STATE_BYTES = 4 * 1024 * 1024;
+export const MAX_AUTOMATED_PER_AGENT = 4096;
+export const MAX_AUTOMATED_AGENTS = 1024;
+export const MAX_AUTOMATED_TOTAL = 16_384;
 const HOUR_SECS = 60 * 60;
 const MAX_CHATS = 64;
 const UNSTARTED_SECS = 24 * 60 * 60;
 const MAX_SEEN = 1024;
 const MAX_INJECTED = 256;
-const MAX_AUTOMATED = 256;
-const MAX_AUTOMATED_CHATS = 128;
 const MAX_TURN_ORIGINS = 128;
 const MAX_ATTEMPTS = 5;
 const PART_BYTES = 6000;
@@ -47,16 +51,253 @@ const TIMEOUT_MS = 30_000;
 /** Paseo gives up on an `agent.open.before` hook after 30 seconds. */
 export const BORN_MS = 20_000;
 const HEX64 = /^[0-9a-f]{64}$/;
+const HEX64_CI = /^[0-9a-f]{64}$/i;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const ORDER_UP_WAKE_PREFIX = "order-up-wake:";
+const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const V1_TOP_KEYS = new Set(["version", "chats", "automated"]);
+const V2_TOP_KEYS = new Set(["version", "chats", "swarms"]);
+const SWARM_WAKEUP_HEADER = /^\[Buzz swarm\] .+ \([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\) — (completed|finished with failures|cancelled) \((\d+) worker(s?)\)\.$/i;
+const SWARM_WAKEUP_WORKER = /^- \[[^\]]+\] [^:\n]+: .+$/;
+const SWARM_WAKEUP_ACTION_COMPLETED = "Action: Synthesize the completed worker results above and report back to the developer.";
+const SWARM_WAKEUP_ACTION_FAILED = "Action: Review the worker outcomes above, report the partial results and failures to the developer, or follow up on failed workers.";
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const nonNegInt = (value) => Number.isSafeInteger(value) && value >= 0;
+const safeKey = (key) => typeof key === "string" && key.length > 0 && !RESERVED_KEYS.has(key);
+const hasReservedKey = (obj) => Object.keys(obj).some((key) => RESERVED_KEYS.has(key));
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const automatedKey = (agentId) => agentId.toLowerCase();
 const isOrderUpWake = (item) => [item?.messageId, item?.clientMessageId]
   .some((id) => typeof id === "string" && id.startsWith(ORDER_UP_WAKE_PREFIX) && id.length > ORDER_UP_WAKE_PREFIX.length);
 const tagged = (event) => isTagged(event)
   || (Array.isArray(event.tags) && event.tags.some((tag) => Array.isArray(tag) && (tag[0] === "paseo" || tag[0] === "auth")));
+
+/** Recognize a full `formatSwarmWakeup` fan-in notice without matching single-line human lookalikes. */
+export function isLegacySwarmWakeup(text) {
+  if (typeof text !== "string" || !text.startsWith("[Buzz swarm] ")) return false;
+  const lines = text.split("\n");
+  if (lines.length < 2) return false;
+  const header = SWARM_WAKEUP_HEADER.exec(lines[0]);
+  if (!header) return false;
+  const status = header[1];
+  const count = Number(header[2]);
+  const plural = header[3];
+  if (!Number.isSafeInteger(count) || (count === 1 ? plural !== "" : plural !== "s")) return false;
+  const expectedFooter = status === "finished with failures"
+    ? SWARM_WAKEUP_ACTION_FAILED
+    : SWARM_WAKEUP_ACTION_COMPLETED;
+  if (lines[lines.length - 1] !== expectedFooter) return false;
+  const workerLines = lines.slice(1, -1);
+  return workerLines.length === count && workerLines.every((line) => SWARM_WAKEUP_WORKER.test(line));
+}
+
+const isVerifiedOutboxItem = (item, turnOrigins) => {
+  if (!record(item)) return false;
+  if (item.origin !== "human" || !safeKey(item.turnId)) return false;
+  if (item.role === "assistant") {
+    return record(turnOrigins) && Object.hasOwn(turnOrigins, item.turnId) && turnOrigins[item.turnId] === "human";
+  }
+  return item.role === "developer";
+};
+
+const trimTurnOrigins = (turnOrigins, outbox = []) => {
+  const keys = Object.keys(turnOrigins);
+  if (keys.length <= MAX_TURN_ORIGINS) return turnOrigins;
+  const pinned = new Set(
+    outbox.map((item) => item?.turnId).filter((id) => typeof id === "string" && Object.hasOwn(turnOrigins, id)),
+  );
+  const recentBudget = Math.max(0, MAX_TURN_ORIGINS - pinned.size);
+  const unpinned = keys.filter((key) => !pinned.has(key));
+  const keptUnpinned = recentBudget > 0 ? new Set(unpinned.slice(-recentBudget)) : new Set();
+  const result = {};
+  for (const key of keys) {
+    if (pinned.has(key) || keptUnpinned.has(key)) result[key] = turnOrigins[key];
+  }
+  return result;
+};
+
+const validateOutboxItem = (item, version) => {
+  if (!record(item) || hasReservedKey(item)) throw new Error("invalid shared chat state");
+  if (typeof item.content !== "string") throw new Error("invalid shared chat state");
+  if (item.role !== "developer" && item.role !== "assistant") throw new Error("invalid shared chat state");
+  if (typeof item.entry !== "string" || !HEX64.test(item.entry)) throw new Error("invalid shared chat state");
+  if (!Number.isSafeInteger(item.part) || item.part < 1) throw new Error("invalid shared chat state");
+  if (!Number.isSafeInteger(item.parts) || item.parts < item.part) throw new Error("invalid shared chat state");
+  if (version === LEGACY_VERSION && (Object.hasOwn(item, "origin") || Object.hasOwn(item, "turnId"))) {
+    throw new Error("invalid shared chat state");
+  }
+  if (item.origin !== undefined && item.origin !== "human" && item.origin !== "automated") {
+    throw new Error("invalid shared chat state");
+  }
+  if (item.turnId !== undefined && !safeKey(item.turnId)) {
+    throw new Error("invalid shared chat state");
+  }
+  let metadata;
+  if (item.metadata !== undefined) {
+    if (!record(item.metadata) || hasReservedKey(item.metadata)) throw new Error("invalid shared chat state");
+    const m = item.metadata;
+    if (typeof m.session !== "string" || !HEX64.test(m.session)
+      || typeof m.entry !== "string" || !HEX64.test(m.entry) || m.entry !== item.entry
+      || m.role !== item.role
+      || !Number.isSafeInteger(m.part) || m.part !== item.part
+      || !Number.isSafeInteger(m.parts) || m.parts !== item.parts
+      || !Number.isSafeInteger(m.sequence) || m.sequence < 1
+      || !nonNegInt(m.created_at)
+      || (m.root !== undefined && (typeof m.root !== "string" || !HEX64.test(m.root)))) {
+      throw new Error("invalid shared chat state");
+    }
+    metadata = {
+      session: m.session, entry: m.entry, role: m.role, part: m.part, parts: m.parts,
+      sequence: m.sequence, created_at: m.created_at,
+      ...(m.root !== undefined ? { root: m.root } : {}),
+    };
+  }
+  return {
+    content: item.content, role: item.role, entry: item.entry, part: item.part, parts: item.parts,
+    ...(metadata ? { metadata } : {}),
+    ...(item.origin !== undefined ? { origin: item.origin } : {}),
+    ...(item.turnId !== undefined ? { turnId: item.turnId } : {}),
+  };
+};
+
+const validateInboxItem = (item) => {
+  if (!record(item) || hasReservedKey(item)) throw new Error("invalid shared chat state");
+  if (typeof item.id !== "string" || !HEX64.test(item.id)
+    || typeof item.name !== "string" || !item.name.trim()
+    || typeof item.content !== "string"
+    || !nonNegInt(item.attempts)
+    || !nonNegInt(item.retryAt)) {
+    throw new Error("invalid shared chat state");
+  }
+  return { id: item.id, name: item.name, content: item.content, attempts: item.attempts, retryAt: item.retryAt };
+};
+
+const parseHashMap = (raw) => {
+  if (!record(raw) || hasReservedKey(raw)) throw new Error("invalid shared chat state");
+  const sets = new Map();
+  let totalUnique = 0;
+  for (const [id, hashes] of Object.entries(raw)) {
+    if (!safeKey(id) || id !== id.trim() || !Array.isArray(hashes)) throw new Error("invalid shared chat state");
+    const key = automatedKey(id);
+    if (!safeKey(key)) throw new Error("invalid shared chat state");
+    let bucket = sets.get(key);
+    if (!bucket) {
+      if (sets.size >= MAX_AUTOMATED_AGENTS) throw new Error("shared chat state exceeds agent key limit");
+      bucket = new Set();
+      sets.set(key, bucket);
+    }
+    for (const hash of hashes) {
+      if (typeof hash !== "string" || !HEX64_CI.test(hash)) throw new Error("invalid shared chat state");
+      const normalized = hash.toLowerCase();
+      if (!bucket.has(normalized)) {
+        if (bucket.size >= MAX_AUTOMATED_PER_AGENT || totalUnique >= MAX_AUTOMATED_TOTAL) {
+          throw new Error("shared chat state exceeds hash limit");
+        }
+        bucket.add(normalized);
+        totalUnique += 1;
+      }
+    }
+  }
+  const automated = {};
+  for (const [key, bucket] of sets) automated[key] = [...bucket];
+  return automated;
+};
+
+const parseChat = (chat, version) => {
+  if (!record(chat) || hasReservedKey(chat)) throw new Error("invalid shared chat state");
+  if (typeof chat.channel !== "string" || !UUID.test(chat.channel)
+    || !(chat.root === null || (typeof chat.root === "string" && HEX64.test(chat.root)))
+    || !["lastSeq", "sequence", "createdAt", "cursor"].every((key) => nonNegInt(chat[key]))
+    || typeof chat.shared !== "boolean") {
+    throw new Error("invalid shared chat state");
+  }
+  if (chat.since !== undefined && !nonNegInt(chat.since)) throw new Error("invalid shared chat state");
+  if (chat.held !== undefined && typeof chat.held !== "boolean") throw new Error("invalid shared chat state");
+  if (chat.others !== undefined && !nonNegInt(chat.others)) throw new Error("invalid shared chat state");
+  if (chat.failed !== undefined && !nonNegInt(chat.failed)) throw new Error("invalid shared chat state");
+  if (chat.epoch !== undefined && (typeof chat.epoch !== "string" || !chat.epoch)) throw new Error("invalid shared chat state");
+  if (chat.privateTurn !== undefined && (typeof chat.privateTurn !== "string" || !chat.privateTurn)) throw new Error("invalid shared chat state");
+  if (chat.born !== undefined && (typeof chat.born !== "string" || !chat.born)) throw new Error("invalid shared chat state");
+
+  const seen = {};
+  if (chat.seen !== undefined) {
+    if (!record(chat.seen) || hasReservedKey(chat.seen)) throw new Error("invalid shared chat state");
+    for (const [eventId, at] of Object.entries(chat.seen)) {
+      if (!safeKey(eventId) || !HEX64.test(eventId) || !nonNegInt(at)) throw new Error("invalid shared chat state");
+      seen[eventId] = at;
+    }
+  }
+
+  let injected = [];
+  if (chat.injected !== undefined) {
+    if (!Array.isArray(chat.injected) || !chat.injected.every((hash) => typeof hash === "string" && HEX64.test(hash))) {
+      throw new Error("invalid shared chat state");
+    }
+    injected = [...chat.injected];
+  }
+
+  let turns = [];
+  if (chat.turns !== undefined) {
+    if (!Array.isArray(chat.turns) || !chat.turns.every((at) => nonNegInt(at))) {
+      throw new Error("invalid shared chat state");
+    }
+    turns = [...chat.turns];
+  }
+
+  let inbox = [];
+  if (chat.inbox !== undefined) {
+    if (!Array.isArray(chat.inbox)) throw new Error("invalid shared chat state");
+    inbox = chat.inbox.map(validateInboxItem);
+  }
+
+  let turnOrigins = {};
+  if (version === LEGACY_VERSION) {
+    if (Object.hasOwn(chat, "turnOrigins")) throw new Error("invalid shared chat state");
+  } else if (chat.turnOrigins !== undefined) {
+    if (!record(chat.turnOrigins) || hasReservedKey(chat.turnOrigins)) throw new Error("invalid shared chat state");
+    for (const [turnId, origin] of Object.entries(chat.turnOrigins)) {
+      if (!safeKey(turnId) || (origin !== "human" && origin !== "automated")) {
+        throw new Error("invalid shared chat state");
+      }
+      turnOrigins[turnId] = origin;
+    }
+  }
+
+  let outbox = [];
+  if (chat.outbox !== undefined) {
+    if (!Array.isArray(chat.outbox)) throw new Error("invalid shared chat state");
+    const validated = chat.outbox.map((item) => validateOutboxItem(item, version));
+    if (version === VERSION) {
+      outbox = validated.filter((item) => isVerifiedOutboxItem(item, turnOrigins));
+    }
+  }
+
+  turnOrigins = trimTurnOrigins(turnOrigins, outbox);
+
+  return {
+    channel: chat.channel,
+    root: chat.root,
+    sequence: chat.sequence,
+    createdAt: chat.createdAt,
+    shared: chat.shared,
+    lastSeq: chat.lastSeq,
+    cursor: chat.cursor,
+    ...(chat.since !== undefined ? { since: chat.since } : {}),
+    ...(chat.epoch !== undefined ? { epoch: chat.epoch } : {}),
+    ...(chat.privateTurn !== undefined ? { privateTurn: chat.privateTurn } : {}),
+    ...(chat.born !== undefined ? { born: chat.born } : {}),
+    ...(chat.held !== undefined ? { held: chat.held } : {}),
+    ...(chat.others !== undefined ? { others: chat.others } : {}),
+    ...(chat.failed !== undefined ? { failed: chat.failed } : {}),
+    seen,
+    injected,
+    turns,
+    outbox,
+    inbox,
+    turnOrigins,
+  };
+};
 
 /**
  * The allow list: `[{"name": "...", "keys": ["<hex>", ...]}]`, with each
@@ -86,38 +327,33 @@ export function replyPrompt(name, content) {
 
 /** The valid chats of a saved state. An unreadable file throws: guessing could post private text. */
 export function parseState(text) {
+  if (typeof text !== "string") throw new Error("invalid shared chat state");
+  if (Buffer.byteLength(text, "utf8") > MAX_STATE_BYTES) throw new Error("shared chat state exceeds size limit");
   const parsed = JSON.parse(text);
-  if (!record(parsed) || parsed.version !== VERSION || !record(parsed.chats)) throw new Error("unsupported shared chat state");
-  const chats = {};
-  for (const [id, chat] of Object.entries(parsed.chats)) {
-    if (!record(chat) || !UUID.test(chat.channel) || !(chat.root === null || HEX64.test(chat.root))
-      || !["lastSeq", "sequence", "createdAt", "cursor"].every((key) => Number.isSafeInteger(chat[key]))) throw new Error("invalid shared chat state");
-    let turnOrigins = {};
-    if (chat.turnOrigins !== undefined) {
-      if (!record(chat.turnOrigins)) throw new Error("invalid shared chat state");
-      for (const [turnId, origin] of Object.entries(chat.turnOrigins)) {
-        if (!turnId || (origin !== "human" && origin !== "automated")) throw new Error("invalid shared chat state");
-        turnOrigins[turnId] = origin;
-      }
-      const keys = Object.keys(turnOrigins);
-      if (keys.length > MAX_TURN_ORIGINS) turnOrigins = Object.fromEntries(keys.slice(-MAX_TURN_ORIGINS).map((key) => [key, turnOrigins[key]]));
-    }
-    chats[id] = {
-      ...chat, shared: chat.shared === true, seen: record(chat.seen) ? chat.seen : {},
-      injected: Array.isArray(chat.injected) ? chat.injected : [], turns: Array.isArray(chat.turns) ? chat.turns : [],
-      outbox: Array.isArray(chat.outbox) ? chat.outbox : [], inbox: Array.isArray(chat.inbox) ? chat.inbox : [],
-      turnOrigins,
-    };
+  if (!record(parsed) || hasReservedKey(parsed)) throw new Error("unsupported shared chat state");
+  if (parsed.version !== VERSION && parsed.version !== LEGACY_VERSION) throw new Error("unsupported shared chat state");
+  const allowedTop = parsed.version === VERSION ? V1_TOP_KEYS : V2_TOP_KEYS;
+  for (const key of Object.keys(parsed)) {
+    if (!allowedTop.has(key)) throw new Error("invalid shared chat state");
   }
-  const automated = {};
-  if (parsed.automated !== undefined) {
-    if (!record(parsed.automated)) throw new Error("invalid shared chat state");
-    for (const [id, hashes] of Object.entries(parsed.automated)) {
-      if (!id || !Array.isArray(hashes) || !hashes.every((hash) => typeof hash === "string" && HEX64.test(hash))) {
-        throw new Error("invalid shared chat state");
-      }
-      automated[automatedKey(id)] = [...new Set(hashes)].slice(-MAX_AUTOMATED);
-    }
+  if (!Object.hasOwn(parsed, "chats") || !record(parsed.chats) || hasReservedKey(parsed.chats)) {
+    throw new Error("unsupported shared chat state");
+  }
+  if (parsed.version === LEGACY_VERSION && !Object.hasOwn(parsed, "swarms")) {
+    throw new Error("invalid shared chat state");
+  }
+  const chatEntries = Object.entries(parsed.chats);
+  if (chatEntries.length > MAX_CHATS) throw new Error("shared chat state exceeds chat limit");
+  const chats = {};
+  for (const [id, chat] of chatEntries) {
+    if (!safeKey(id) || id !== id.trim()) throw new Error("invalid shared chat state");
+    chats[id] = parseChat(chat, parsed.version);
+  }
+  let automated = {};
+  if (parsed.version === LEGACY_VERSION) {
+    automated = parseHashMap(parsed.swarms);
+  } else if (Object.hasOwn(parsed, "automated")) {
+    automated = parseHashMap(parsed.automated);
   }
   return { chats, automated };
 }
@@ -146,8 +382,12 @@ export function createSharedChats({
     return loading;
   };
   const save = async () => {
+    const serialized = `${JSON.stringify({ version: VERSION, chats: state.chats, automated: state.automated })}\n`;
+    if (Buffer.byteLength(serialized, "utf8") > MAX_STATE_BYTES) {
+      throw new Error("shared chat state exceeds size limit");
+    }
     const file = await open(`${stateFile}.tmp`, "w", 0o600);
-    try { await file.writeFile(`${JSON.stringify({ version: VERSION, chats: state.chats, automated: state.automated })}\n`); await file.sync(); } finally { await file.close(); }
+    try { await file.writeFile(serialized); await file.sync(); } finally { await file.close(); }
     await rename(`${stateFile}.tmp`, stateFile);
   };
   const cli = async (command, args, input) => {
@@ -225,8 +465,9 @@ export function createSharedChats({
     if (provider !== choice.provider) throw new Error("the choice was made for another provider");
     await serialize(async () => {
       if (expired()) return;
+      if (!safeKey(agentId)) throw new Error("invalid agent id");
       await ensure();
-      if (state.chats[agentId]) return;
+      if (Object.hasOwn(state.chats, agentId)) return;
       const workspace = !background && isNativeAssistant(provider) ? await workspaceOf({ cwd }) : null;
       if (workspace?.channel.toLowerCase() !== choice.channel) {
         throw new Error("This chat cannot be shared with the chosen workspace.");
@@ -256,6 +497,12 @@ export function createSharedChats({
   const flush = async (agentId, chat) => {
     while (chat.shared && chat.outbox.length > 0) {
       const item = chat.outbox[0];
+      if (!isVerifiedOutboxItem(item, chat.turnOrigins)) {
+        log("withheld unverified shared chat outbox item");
+        const removed = chat.outbox.shift();
+        try { await save(); } catch (error) { chat.outbox.unshift(removed); throw error; }
+        continue;
+      }
       if (!item.metadata) {
         // Clients sort by whole seconds, and the CLI refuses a future one.
         const at = Math.max(secs(), chat.createdAt + 1);
@@ -276,25 +523,23 @@ export function createSharedChats({
   };
 
   const setTurnOrigin = (chat, id, origin) => {
-    if (typeof id !== "string" || !id) return;
+    if (!safeKey(id)) return;
     chat.turnOrigins ??= {};
-    if (chat.turnOrigins[id] === "automated") return;
-    if (origin === "automated" || !(id in chat.turnOrigins)) chat.turnOrigins[id] = origin;
-    const keys = Object.keys(chat.turnOrigins);
-    if (keys.length > MAX_TURN_ORIGINS) {
-      chat.turnOrigins = Object.fromEntries(keys.slice(-MAX_TURN_ORIGINS).map((key) => [key, chat.turnOrigins[key]]));
-    }
+    if (Object.hasOwn(chat.turnOrigins, id) && chat.turnOrigins[id] === "automated") return;
+    if (origin === "automated" || !Object.hasOwn(chat.turnOrigins, id)) chat.turnOrigins[id] = origin;
+    chat.turnOrigins = trimTurnOrigins(chat.turnOrigins, chat.outbox);
   };
 
   /** Queue the finished turn's messages and post them. */
   const publish = async (agentId, turnId) => {
-    const chat = state.chats[agentId];
+    const chat = Object.hasOwn(state.chats, agentId) ? state.chats[agentId] : undefined;
     if (!chat?.shared) return;
     const read = await timeline(agentId, chat.lastSeq, chat.epoch);
     const ceiling = Math.max(0, ...read.entries.filter((entry) => entry.turnId === turnId).map((entry) => entry.seqEnd));
-    const automatedHashes = state.automated[automatedKey(agentId)] ?? [];
+    const key = automatedKey(agentId);
+    const automatedHashes = Object.hasOwn(state.automated, key) ? state.automated[key] : [];
     const isAutomated = (item) => isOrderUpWake(item)
-      || (typeof item?.text === "string" && automatedHashes.includes(digest(item.text)));
+      || (typeof item?.text === "string" && (automatedHashes.includes(digest(item.text)) || isLegacySwarmWakeup(item.text)));
     for (const entry of read.allEntries) {
       if (entry.item?.type !== "user_message" || typeof entry.turnId !== "string" || !entry.turnId) continue;
       if (isAutomated(entry.item)) setTurnOrigin(chat, entry.turnId, "automated");
@@ -312,14 +557,14 @@ export function createSharedChats({
       // be newer than the moment the owner shared the chat.
       if (!read.whole && entry.turnId !== turnId) continue;
       if (entry.seqEnd > ceiling || !["user_message", "assistant_message"].includes(type) || typeof text !== "string" || !text.trim()) continue;
-      if (typeof entry.turnId !== "string" || !entry.turnId) continue;
+      if (!safeKey(entry.turnId)) continue;
       // The turn that ran when the owner shared the chat answers a private prompt.
       if (chat.privateTurn && entry.turnId === chat.privateTurn) continue;
       if (type === "user_message") {
         if (isAutomated(entry.item) || chat.injected.includes(digest(text))) continue;
         chat.turns = [];
         chat.held = false;
-      } else if (chat.turnOrigins?.[entry.turnId] !== "human") {
+      } else if (!record(chat.turnOrigins) || !Object.hasOwn(chat.turnOrigins, entry.turnId) || chat.turnOrigins[entry.turnId] !== "human") {
         continue;
       }
       const role = type === "user_message" ? "developer" : "assistant";
@@ -327,7 +572,10 @@ export function createSharedChats({
       const parts = [];
       while (rest) { const part = utf8Prefix(rest, PART_BYTES); parts.push(part); rest = rest.slice(part.length); }
       const id = digest(`${agentId}\0${read.epoch}\0${entry.seqStart}\0${role}`);
-      parts.forEach((content, index) => chat.outbox.push({ content, role, entry: id, part: index + 1, parts: parts.length }));
+      parts.forEach((content, index) => chat.outbox.push({
+        content, role, entry: id, part: index + 1, parts: parts.length,
+        origin: "human", turnId: entry.turnId,
+      }));
     }
     chat.lastSeq = read.epoch === chat.epoch ? Math.max(chat.lastSeq, ceiling) : ceiling || read.last;
     chat.epoch = read.epoch;
@@ -393,7 +641,7 @@ export function createSharedChats({
     const byRoot = new Map(chats.filter((chat) => chat.root).map((chat) => [chat.root, chat]));
     const candidates = events.filter((event) => event.kind === 9 && !tagged(event) && threadRoot(event) !== event.id).flatMap((event) => {
       const chat = byRoot.get(threadRoot(event));
-      return chat && !(event.id in chat.seen) && event.created_at >= chat.since ? [{ event, chat }] : [];
+      return chat && !Object.hasOwn(chat.seen, event.id) && event.created_at >= (chat.since ?? 0) ? [{ event, chat }] : [];
     }).sort((a, b) => a.event.created_at - b.event.created_at || a.event.id.localeCompare(b.event.id));
     // The rest was handled before, or never directs a chat.
     const open = new Set(candidates.map(({ event }) => event.id));
@@ -483,7 +731,8 @@ export function createSharedChats({
   const describe = async (agentId) => {
     const { agent } = await paseo.agents.ref(agentId).refresh() ?? {};
     const workspace = agent && isNativeAssistant(agent.provider) && !agent.background ? await workspaceOf(agent) : null;
-    return { available: workspace !== null, workspace: workspace?.name ?? null, ...view(state.chats[agentId]) };
+    const chat = Object.hasOwn(state.chats, agentId) ? state.chats[agentId] : undefined;
+    return { available: workspace !== null, workspace: workspace?.name ?? null, ...view(chat) };
   };
 
   return {
@@ -495,8 +744,9 @@ export function createSharedChats({
     }); },
     /** Share a chat from now on, or make it private again. */
     set: (agentId, shared, api) => { attach(api); return serialize(async () => {
+      if (!safeKey(agentId)) throw new Error("invalid agent id");
       await ensure();
-      const existing = state.chats[agentId];
+      const existing = Object.hasOwn(state.chats, agentId) ? state.chats[agentId] : undefined;
       if (!shared) {
         if (existing) { Object.assign(existing, { shared: false, outbox: [], inbox: [], held: false }); await save(); follow(); }
         return describe(agentId);
@@ -525,29 +775,35 @@ export function createSharedChats({
     }); },
     /** Durably record the digest of an automated prompt (e.g. swarm summary) before delivery. */
     recordAutomatedPrompt: (agentId, text) => serialize(async () => {
-      if (typeof agentId !== "string" || !agentId.trim() || typeof text !== "string" || !text.length) {
+      if (typeof agentId !== "string" || !agentId.length || agentId !== agentId.trim() || typeof text !== "string" || !text.length) {
+        throw new Error("invalid automated prompt provenance");
+      }
+      const key = automatedKey(agentId);
+      if (!safeKey(agentId) || !safeKey(key)) {
         throw new Error("invalid automated prompt provenance");
       }
       await ensure();
-      const key = automatedKey(agentId), hash = digest(text);
-      const existing = state.automated[key] ?? [];
+      const hash = digest(text);
+      const existing = Object.hasOwn(state.automated, key) ? state.automated[key] : [];
       if (existing.includes(hash)) return;
-      let evictedKey = null, evictedValue;
-      if (!(key in state.automated) && Object.keys(state.automated).length >= MAX_AUTOMATED_CHATS) {
-        const sharedKeys = new Set(Object.entries(state.chats).filter(([, chat]) => chat.shared).map(([id]) => automatedKey(id)));
-        const keys = Object.keys(state.automated);
-        evictedKey = keys.find((candidate) => !sharedKeys.has(candidate)) ?? keys[0];
-        evictedValue = state.automated[evictedKey];
-        delete state.automated[evictedKey];
+      if (!Object.hasOwn(state.automated, key) && Object.keys(state.automated).length >= MAX_AUTOMATED_AGENTS) {
+        throw new Error("shared chat state exceeds agent key limit");
       }
-      const previous = state.automated[key];
-      state.automated[key] = [...existing, hash].slice(-MAX_AUTOMATED);
+      if (existing.length >= MAX_AUTOMATED_PER_AGENT) {
+        throw new Error("shared chat state exceeds hash limit");
+      }
+      let totalUnique = 0;
+      for (const hashes of Object.values(state.automated)) totalUnique += hashes.length;
+      if (totalUnique >= MAX_AUTOMATED_TOTAL) {
+        throw new Error("shared chat state exceeds hash limit");
+      }
+      const previous = Object.hasOwn(state.automated, key) ? state.automated[key] : undefined;
+      state.automated[key] = [...existing, hash];
       try {
         await save();
       } catch (error) {
         if (previous === undefined) delete state.automated[key];
         else state.automated[key] = previous;
-        if (evictedKey !== null) state.automated[evictedKey] = evictedValue;
         throw error;
       }
     }),
@@ -573,7 +829,7 @@ export function createSharedChats({
         server.addHook("agent.archive.after", ({ agent }) => serialize(async () => {
           await ensure();
           const key = automatedKey(agent.id);
-          if (state.chats[agent.id] || key in state.automated) {
+          if (Object.hasOwn(state.chats, agent.id) || Object.hasOwn(state.automated, key)) {
             delete state.chats[agent.id];
             delete state.automated[key];
             await save();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -336,6 +337,91 @@ test("swarm watch persists provenance via beforeSend before delivery and retries
     // Subsequent tick does not resend.
     await watch.tick();
     assert.equal(sent.length, 1);
+
+    await watch.close();
+    await chats.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("swarm watch beforeSend upgrades a v2 shared-chat file to v1 without dropping legacy hashes", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "swarm-watch-v2-upgrade-"));
+  try {
+    const stateFile = path.join(dir, "buzz-swarm-watch.json");
+    const queueFile = path.join(dir, "buzz-swarm-watch-queue.jsonl");
+    const sharedStateFile = path.join(dir, "buzz-shared-chats.json");
+    const hash = (text) => createHash("sha256").update(text).digest("hex");
+    const legacyHashes = Array.from({ length: 300 }, (_, i) => hash(`legacy-swarm-${i}`).toUpperCase());
+    const sent = [];
+
+    await writeFile(sharedStateFile, JSON.stringify({
+      version: 2,
+      chats: {
+        [PARENT_ID]: {
+          channel: CHANNEL_ID,
+          root: "a".repeat(64),
+          sequence: 1,
+          createdAt: 1_700_000_000,
+          shared: true,
+          lastSeq: 1,
+          cursor: 1_700_000_000,
+          since: 1_700_000_000,
+          seen: {},
+          injected: [],
+          turns: [],
+          outbox: [],
+          inbox: [],
+        },
+      },
+      swarms: {
+        [PARENT_ID.toUpperCase()]: legacyHashes,
+      },
+    }));
+
+    const chats = createSharedChats({
+      owner: OWNER,
+      stateFile: sharedStateFile,
+      bound: async () => [],
+      intervalMs: 1e8,
+      now: () => 1_700_000_000_000,
+    });
+
+    const watch = createSwarmWatch({
+      owner: OWNER,
+      stateFile,
+      queueFile,
+      exec: async () => ({
+        code: 0,
+        stdout: JSON.stringify(swarmDetail({
+          state: "completed",
+          updated_at: 1300,
+          parent_summary_event_id: "e".repeat(64),
+          workers: [{ roster_name: "bob-1", state: "completed", summary_excerpt: "Upgraded cleanly" }],
+        })),
+        stderr: "",
+      }),
+      cli: {
+        async inspect(id) { return { id, status: "idle", archived: false, title: "PA" }; },
+        async logs() { return []; },
+        async sendParent(parent, text) { sent.push({ parent, text }); },
+      },
+      beforeSend: async ({ parent, text }) => {
+        await chats.recordAutomatedPrompt(parent, text);
+      },
+      now: () => 1_700_000_000_000,
+    });
+
+    await watch.trackSwarm({ swarmId: SWARM_ID, parent: PARENT_ID, title: "V2 upgrade test", workerCount: 1 });
+    await watch.tick();
+    assert.equal(sent.length, 1);
+
+    const saved = JSON.parse(await readFile(sharedStateFile, "utf8"));
+    assert.equal(saved.version, 1);
+    assert.equal(saved.swarms, undefined);
+    assert.equal(saved.automated[PARENT_ID].length, 301);
+    assert.equal(saved.automated[PARENT_ID][0], legacyHashes[0].toLowerCase());
+    assert.ok(saved.automated[PARENT_ID].includes(hash(sent[0].text)));
 
     await watch.close();
     await chats.close();

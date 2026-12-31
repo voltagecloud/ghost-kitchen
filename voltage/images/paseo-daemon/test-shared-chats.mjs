@@ -6,7 +6,19 @@ import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
 import path from "node:path";
 import test from "node:test";
-import { createSharedChats, MAX_UNATTENDED, parsePeople, replyPrompt } from "./channels/server/shared-chats.mjs";
+import {
+  createSharedChats,
+  isLegacySwarmWakeup,
+  MAX_AUTOMATED_AGENTS,
+  MAX_AUTOMATED_PER_AGENT,
+  MAX_AUTOMATED_TOTAL,
+  MAX_STATE_BYTES,
+  MAX_UNATTENDED,
+  parsePeople,
+  parseState,
+  replyPrompt,
+} from "./channels/server/shared-chats.mjs";
+import { formatSwarmWakeup } from "./channels/server/swarm-watch.mjs";
 import { createReplyStream } from "./channels/server/reply-stream.mjs";
 import * as copy from "./channels/server/scrub.mjs";
 import * as client from "./channels/shared/share-new.mjs";
@@ -701,4 +713,418 @@ test("human text resembling automated notices is still shared and teammate repli
     "Assistant: Looks good.",
     "Assistant: Ack from assistant",
   ]);
+});
+
+const validChat = (overrides = {}) => ({
+  channel: CHANNEL,
+  root: key(10),
+  sequence: 2,
+  createdAt: 1_799_999_000,
+  shared: true,
+  lastSeq: 5,
+  cursor: 1_799_999_100,
+  since: 1_799_998_900,
+  epoch: "e1",
+  seen: { [key(11)]: 1_799_999_050 },
+  injected: [hex("injected-reply")],
+  turns: [1_799_999_060],
+  outbox: [],
+  inbox: [],
+  ...overrides,
+});
+
+test("parseState accepts valid v1 and v2 schemas and rejects unknown versions, bad hashes, malformed records, prototype keys, and mixed schemas without touching the file", async (t) => {
+  const h1 = hex("swarm-prompt-1");
+  const v1 = parseState(JSON.stringify({
+    version: 1,
+    chats: { chat: validChat({ turnOrigins: { t1: "human", t2: "automated" } }) },
+    automated: { chat: [h1] },
+  }));
+  assert.equal(v1.chats.chat.shared, true);
+  assert.deepEqual(v1.chats.chat.turnOrigins, { t1: "human", t2: "automated" });
+  assert.deepEqual(v1.automated.chat, [h1]);
+
+  const v1NoAutomated = parseState(JSON.stringify({
+    version: 1,
+    chats: { chat: validChat() },
+  }));
+  assert.deepEqual(v1NoAutomated.automated, {});
+
+  const v2 = parseState(JSON.stringify({
+    version: 2,
+    chats: { chat: validChat() },
+    swarms: { chat: [h1] },
+  }));
+  assert.equal(v2.chats.chat.shared, true);
+  assert.deepEqual(v2.chats.chat.turnOrigins, {});
+  assert.deepEqual(v2.automated.chat, [h1]);
+
+  const badPayloads = [
+    // Unknown versions
+    JSON.stringify({ version: 0, chats: {} }),
+    JSON.stringify({ version: 3, chats: {}, swarms: {} }),
+    JSON.stringify({ version: "2", chats: {}, swarms: {} }),
+    JSON.stringify({ chats: {} }),
+    // Ambiguous mixed representations
+    JSON.stringify({ version: 1, chats: {}, swarms: {} }),
+    JSON.stringify({ version: 2, chats: {}, swarms: {}, automated: {} }),
+    JSON.stringify({ version: 2, chats: {}, automated: {} }),
+    JSON.stringify({ version: 2, chats: {} }),
+    JSON.stringify({ version: 2, chats: { chat: validChat({ turnOrigins: { t1: "human" } }) }, swarms: {} }),
+    JSON.stringify({
+      version: 2,
+      chats: { chat: validChat({ outbox: [{ content: "hi", role: "developer", entry: hex("e1"), part: 1, parts: 1, origin: "human" }] }) },
+      swarms: {},
+    }),
+    JSON.stringify({
+      version: 2,
+      chats: { chat: validChat({ outbox: [{ content: "hi", role: "developer", entry: hex("e1"), part: 1, parts: 1, turnId: "t1" }] }) },
+      swarms: {},
+    }),
+    JSON.stringify({ version: 1, chats: {}, extra: true }),
+    JSON.stringify({ version: 2, chats: {}, swarms: {}, extra: true }),
+    // Reserved prototype keys
+    '{"version":1,"chats":{},"__proto__":{}}',
+    '{"version":1,"chats":{"__proto__":' + JSON.stringify(validChat()) + "}}",
+    '{"version":1,"chats":{"constructor":' + JSON.stringify(validChat()) + "}}",
+    '{"version":1,"chats":{"prototype":' + JSON.stringify(validChat()) + "}}",
+    '{"version":2,"chats":{},"swarms":{"__proto__":[]}}',
+    '{"version":2,"chats":{},"swarms":{"Constructor":["' + h1 + '"]}}',
+    '{"version":1,"chats":{"chat":' + JSON.stringify(validChat({ seen: {} })).replace('"seen":{}', '"seen":{"__proto__":1}') + "}}",
+    '{"version":1,"chats":{"chat":' + JSON.stringify(validChat()).slice(0, -1) + ',"turnOrigins":{"constructor":"human"}}}}',
+    // Bad hashes
+    JSON.stringify({ version: 2, chats: {}, swarms: { chat: ["not-a-hash"] } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { chat: ["a".repeat(63)] } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { chat: ["g".repeat(64)] } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { chat: [123] } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { chat: h1 } }),
+    JSON.stringify({ version: 1, chats: {}, automated: { chat: ["zz"] } }),
+    // Malformed chat fields (no silent fallback)
+    JSON.stringify({ version: 1, chats: { " chat": validChat() } }),
+    JSON.stringify({ version: 1, chats: { "chat ": validChat() } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { " chat": [h1] } }),
+    JSON.stringify({ version: 2, chats: {}, swarms: { "chat ": [h1] } }),
+    JSON.stringify({ version: 1, chats: {}, automated: { " chat ": [h1] } }),
+    JSON.stringify({ version: 1, chats: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`chat-${i}`, validChat()])) }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ shared: "true" }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ lastSeq: -1 }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ sequence: 1.5 }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ createdAt: -5 }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ cursor: -1 }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ since: -1 }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ since: "100" }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ held: "yes" }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ others: -1 }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ failed: "1" }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ epoch: "" }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ privateTurn: "" }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ born: 42 }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ seen: [] }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ seen: { "bad-id": 1 } }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ seen: { [key(11)]: -1 } }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ injected: {} }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ injected: ["not-hex"] }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ turns: {} }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ turns: [-1] }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ inbox: {} }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ inbox: [{ id: "bad", name: "Sam", content: "hi", attempts: 0, retryAt: 0 }] }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ outbox: {} }) } }),
+    JSON.stringify({ version: 1, chats: { chat: validChat({ outbox: [{ content: "hi", role: "unknown", entry: hex("e1"), part: 1, parts: 1 }] }) } }),
+  ];
+
+  for (const payload of badPayloads) {
+    assert.throws(() => parseState(payload), `expected rejection for: ${payload.slice(0, 120)}`);
+  }
+
+  // Source file must remain completely untouched on failed load.
+  const w = await world(t);
+  const rawBad = JSON.stringify({ version: 2, chats: { chat: validChat({ turnOrigins: { t1: "human" } }) }, swarms: {} });
+  await writeFile(w.stateFile, rawBad);
+  await assert.rejects(() => w.view(), /invalid shared chat state/);
+  assert.equal(await readFile(w.stateFile, "utf8"), rawBad);
+});
+
+test("parseState and recordAutomatedPrompt normalize case, merge duplicates, preserve oversize legacy records, and enforce hard safety caps", async (t) => {
+  const h1 = hex("hash-1");
+  const h2 = hex("hash-2");
+  const h3 = hex("hash-3");
+
+  // Case normalization + duplicate merging across within-array entries and case-variant agent keys.
+  const merged = parseState(JSON.stringify({
+    version: 2,
+    chats: {},
+    swarms: {
+      "Agent-A": [h1.toUpperCase(), h2, h1],
+      "agent-a": [h2.toUpperCase(), h3.toUpperCase()],
+    },
+  }));
+  assert.deepEqual(merged.automated, { "agent-a": [h1, h2, h3] });
+
+  // Duplicate-heavy array (5000 entries collapsing to 10 unique hashes) succeeds.
+  const tenHashes = Array.from({ length: 10 }, (_, i) => hex(`dup-${i}`));
+  const dupHeavy = Array.from({ length: 5000 }, (_, i) => tenHashes[i % 10].toUpperCase());
+  const parsedDupHeavy = parseState(JSON.stringify({ version: 2, chats: {}, swarms: { chat: dupHeavy } }));
+  assert.deepEqual(parsedDupHeavy.automated.chat, tenHashes);
+
+  // Oversize legacy records (>256 hashes, >128 agent keys) load cleanly and are not truncated by recordAutomatedPrompt.
+  const manyHashes = Array.from({ length: 300 }, (_, i) => hex(`legacy-hash-${i}`));
+  const manySwarms = { CHAT: manyHashes.map((h) => h.toUpperCase()) };
+  for (let i = 0; i < 150; i++) manySwarms[`Other-${i}`] = [hex(`other-${i}`)];
+  const w = await world(t);
+  await writeFile(w.stateFile, JSON.stringify({ version: 2, chats: { chat: validChat() }, swarms: manySwarms }));
+
+  await w.chats.recordAutomatedPrompt("chat", "new-automated-prompt");
+  const savedRaw = await readFile(w.stateFile, "utf8");
+  const saved = JSON.parse(savedRaw);
+  assert.equal(saved.version, 1);
+  assert.equal(saved.swarms, undefined);
+  assert.equal(saved.automated.chat.length, 301, "must not truncate >256 migrated hashes");
+  assert.equal(Object.keys(saved.automated).length, 151, "must not drop >128 migrated agent keys");
+  assert.ok(saved.automated.chat.includes(hex("new-automated-prompt")));
+  assert.doesNotThrow(() => parseState(savedRaw), "written state must always parse cleanly");
+
+  // Hard cap rejections in parseState.
+  const tooManyPerAgent = Array.from({ length: MAX_AUTOMATED_PER_AGENT + 1 }, (_, i) => hex(`cap-a-${i}`));
+  assert.throws(() => parseState(JSON.stringify({ version: 2, chats: {}, swarms: { chat: tooManyPerAgent } })), /hash limit/);
+
+  const tooManyAgents = {};
+  for (let i = 0; i < MAX_AUTOMATED_AGENTS + 1; i++) tooManyAgents[`a-${i}`] = [hex(`cap-k-${i}`)];
+  assert.throws(() => parseState(JSON.stringify({ version: 2, chats: {}, swarms: tooManyAgents })), /agent key limit/);
+
+  const tooManyTotal = {};
+  const perAgent = MAX_AUTOMATED_PER_AGENT;
+  const agentsNeeded = Math.floor(MAX_AUTOMATED_TOTAL / perAgent) + 1;
+  for (let a = 0; a < agentsNeeded; a++) {
+    tooManyTotal[`t-${a}`] = Array.from({ length: perAgent }, (_, i) => hex(`cap-t-${a}-${i}`));
+  }
+  assert.throws(() => parseState(JSON.stringify({ version: 2, chats: {}, swarms: tooManyTotal })), /hash limit/);
+
+  const oversizedText = " ".repeat(MAX_STATE_BYTES + 1);
+  assert.throws(() => parseState(oversizedText), /size limit/);
+
+  // recordAutomatedPrompt fails closed at hard cap and on reserved keys without touching disk.
+  const wCap = await world(t);
+  const atCap = Array.from({ length: MAX_AUTOMATED_PER_AGENT }, (_, i) => hex(`at-cap-${i}`));
+  const rawAtCap = JSON.stringify({ version: 2, chats: {}, swarms: { chat: atCap } });
+  await writeFile(wCap.stateFile, rawAtCap);
+  await assert.rejects(() => wCap.chats.recordAutomatedPrompt("chat", "one-too-many"), /hash limit/);
+  await assert.rejects(() => wCap.chats.recordAutomatedPrompt("__proto__", "bad"), /invalid automated prompt provenance/);
+  await assert.rejects(() => wCap.chats.recordAutomatedPrompt("Constructor", "bad"), /invalid automated prompt provenance/);
+  await assert.rejects(() => wCap.chats.recordAutomatedPrompt(" chat", "bad"), /invalid automated prompt provenance/);
+  await assert.rejects(() => wCap.chats.recordAutomatedPrompt("chat ", "bad"), /invalid automated prompt provenance/);
+  assert.equal(await readFile(wCap.stateFile, "utf8"), rawAtCap);
+});
+
+test("v2 recovery preserves state fields, withholds v2 outbox items, keeps hashed and legacy unhashed swarm prompts private, and avoids historical replay", async (t) => {
+  const w = await world(t);
+  const rootId = key(99);
+  const existingSeen = key(88);
+  const hashedSwarmNotice = "[Buzz swarm] Hashed legacy swarm (22222222-2222-4222-8222-222222222222) — completed (1 worker).\n- [w-1] completed: done";
+  const legacyUnhashedCompleted = formatSwarmWakeup({
+    swarm_id: "33333333-3333-4333-8333-333333333333",
+    title: "Unhashed completed swarm",
+    state: "completed",
+    workers: [{ roster_name: "bob-1", state: "completed", summary_excerpt: "Finished task" }],
+  });
+  const legacyUnhashedFailed = formatSwarmWakeup({
+    swarm_id: "44444444-4444-4444-8444-444444444444",
+    title: "Unhashed failed swarm",
+    state: "partial_failed",
+    workers: [{ roster_name: "charlie-1", state: "failed", last_error_code: "exit_1" }],
+  });
+  assert.equal(isLegacySwarmWakeup(legacyUnhashedCompleted), true);
+  assert.equal(isLegacySwarmWakeup(legacyUnhashedFailed), true);
+  assert.equal(isLegacySwarmWakeup("[Buzz swarm] Synthetic (55555555-5555-4555-8555-555555555555) — completed (2 workers)."), false);
+
+  // Seed historical timeline entries before lastSeq = 2 that must never replay.
+  w.say("user_message", "Old private question", "t-old");
+  w.say("assistant_message", "Old private answer", "t-old");
+
+  const seenAt = Math.floor(w.now / 1000) - 50;
+  await writeFile(w.stateFile, JSON.stringify({
+    version: 2,
+    chats: {
+      chat: validChat({
+        root: rootId,
+        lastSeq: 2,
+        sequence: 2,
+        createdAt: Math.floor(w.now / 1000) - 60,
+        cursor: Math.floor(w.now / 1000) - 30,
+        since: Math.floor(w.now / 1000) - 120,
+        epoch: "e1",
+        privateTurn: "t-priv",
+        born: "wks_1",
+        held: false,
+        others: 3,
+        failed: 1,
+        seen: { [existingSeen]: seenAt },
+        injected: [hex("already-injected")],
+        turns: [Math.floor(w.now / 1000) - 40],
+        inbox: [{ id: key(77), name: "Sam", content: "Pending teammate reply", attempts: 0, retryAt: 0 }],
+        outbox: [
+          { content: "Unverified v2 dev message", role: "developer", entry: hex("v2-dev"), part: 1, parts: 1 },
+          { content: "Assistant: Unverified v2 assistant message", role: "assistant", entry: hex("v2-asst"), part: 1, parts: 1 },
+        ],
+      }),
+    },
+    swarms: {
+      CHAT: [hex(hashedSwarmNotice).toUpperCase()],
+    },
+  }));
+
+  const stateView = await w.view();
+  assert.equal(stateView.shared, true);
+  assert.equal(stateView.channel, CHANNEL);
+  assert.equal(stateView.root, rootId);
+  assert.equal(stateView.others, 3);
+
+  // Poll ensures pending inbox reply is delivered and withheld v2 outbox items are NOT posted.
+  await w.poll();
+  assert.deepEqual(w.texts(), [], "v2 outbox items must be withheld");
+  assert.deepEqual(w.prompts, [replyPrompt("Sam", "Pending teammate reply")]);
+
+  // privateTurn stays private.
+  w.say("user_message", "Private turn prompt", "t-priv");
+  w.say("assistant_message", "Private turn answer", "t-priv");
+  await w.end("t-priv");
+
+  // Hashed v2 swarm prompt stays private.
+  w.say("user_message", hashedSwarmNotice, "t-swarm-hashed");
+  w.say("assistant_message", "Hashed swarm reply stays private", "t-swarm-hashed");
+  await w.end("t-swarm-hashed");
+
+  // Legacy unhashed swarm prompts (completed & partial_failed) stay private.
+  w.say("user_message", legacyUnhashedCompleted, "t-swarm-unhashed-1");
+  w.say("assistant_message", "Unhashed completed reply stays private", "t-swarm-unhashed-1");
+  await w.end("t-swarm-unhashed-1");
+
+  w.say("user_message", legacyUnhashedFailed, "t-swarm-unhashed-2");
+  w.say("assistant_message", "Unhashed failed reply stays private", "t-swarm-unhashed-2");
+  await w.end("t-swarm-unhashed-2");
+
+  // Order Up wake, mixed turn, and missing-origin turn stay private.
+  w.say("user_message", "[Order Up] Run SYNTH-10 — status", "t-ou", { messageId: "order-up-wake:ev-10" });
+  w.say("assistant_message", "Order Up reply stays private", "t-ou");
+  await w.end("t-ou");
+
+  w.say("user_message", "Mixed owner prompt", "t-mix");
+  w.say("user_message", legacyUnhashedCompleted, "t-mix");
+  w.say("assistant_message", "Mixed assistant reply stays private", "t-mix");
+  await w.end("t-mix");
+
+  w.say("assistant_message", "Missing-origin reply stays private", "t-no-user");
+  await w.end("t-no-user");
+
+  // New human turn posts cleanly to retained root without replaying old messages.
+  await w.turn("t-human", "Fresh owner question", "Fresh owner answer");
+
+  assert.deepEqual(w.texts(), ["Mixed owner prompt", "Fresh owner question", "Assistant: Fresh owner answer"]);
+  assert.ok(w.posts.every((post) => post.metadata.root === rootId));
+
+  // Converted state on disk is now clean v1 with preserved fields.
+  const onDisk = JSON.parse(await readFile(w.stateFile, "utf8"));
+  assert.equal(onDisk.version, 1);
+  assert.equal(onDisk.swarms, undefined);
+  assert.deepEqual(onDisk.automated, { chat: [hex(hashedSwarmNotice)] });
+  assert.equal(onDisk.chats.chat.root, rootId);
+  assert.equal(onDisk.chats.chat.born, "wks_1");
+  assert.equal(onDisk.chats.chat.others, 3);
+  assert.equal(onDisk.chats.chat.failed, 1);
+  assert.equal(onDisk.chats.chat.privateTurn, undefined);
+  assert.equal(onDisk.chats.chat.seen[existingSeen], seenAt);
+  assert.ok(onDisk.chats.chat.injected.includes(hex("already-injected")));
+});
+
+test("v1 outbox verification retains verified human items, withholds unverified items, and pins turnOrigins against eviction", async (t) => {
+  // Build >128 turnOrigins where "t-pinned" is the oldest entry.
+  const manyOrigins = { "t-pinned": "human", "t-auto": "automated" };
+  for (let i = 0; i < 150; i++) manyOrigins[`t-newer-${i}`] = "human";
+
+  const parsed = parseState(JSON.stringify({
+    version: 1,
+    chats: {
+      chat: validChat({
+        turnOrigins: manyOrigins,
+        outbox: [
+          { content: "Verified dev", role: "developer", entry: hex("o1"), part: 1, parts: 1, origin: "human", turnId: "t-pinned" },
+          { content: "Assistant: Verified asst", role: "assistant", entry: hex("o2"), part: 1, parts: 1, origin: "human", turnId: "t-pinned" },
+          { content: "Legacy unverified dev", role: "developer", entry: hex("o3"), part: 1, parts: 1 },
+          { content: "Assistant: Automated turn asst", role: "assistant", entry: hex("o4"), part: 1, parts: 1, origin: "human", turnId: "t-auto" },
+          { content: "Assistant: Missing turn asst", role: "assistant", entry: hex("o5"), part: 1, parts: 1, origin: "human", turnId: "t-missing" },
+        ],
+      }),
+    },
+    automated: {},
+  }));
+
+  assert.equal(parsed.chats.chat.outbox.length, 2);
+  assert.deepEqual(parsed.chats.chat.outbox.map((i) => i.content), ["Verified dev", "Assistant: Verified asst"]);
+  assert.equal(parsed.chats.chat.turnOrigins["t-pinned"], "human", "outbox-referenced turnId must be pinned");
+
+  // Flush posts only the verified items and keeps wire --paseo-transcript metadata unchanged.
+  const w = await world(t);
+  await writeFile(w.stateFile, JSON.stringify({
+    version: 1,
+    chats: { chat: parsed.chats.chat },
+    automated: {},
+  }));
+  await w.view();
+  await w.poll();
+  assert.deepEqual(w.texts(), ["Verified dev", "Assistant: Verified asst"]);
+  assert.equal("origin" in w.posts[0].metadata, false);
+  assert.equal("turnId" in w.posts[0].metadata, false);
+
+  // publish() pins outbox turnIds across >128 subsequent turns when send fails transiently.
+  const wPin = await world(t);
+  await wPin.set(true);
+  wPin.fail = (_cmd, args) => args.includes("send");
+  await wPin.turn("t-first", "Pinned question", "Pinned answer");
+  for (let i = 0; i < 140; i++) {
+    wPin.say("user_message", "[Order Up] Run SYNTH — ping", `t-ou-${i}`, { messageId: `order-up-wake:p-${i}` });
+    await wPin.end(`t-ou-${i}`);
+  }
+  await wPin.chats.close();
+  wPin.start();
+  wPin.fail = null;
+  await wPin.view();
+  await wPin.poll();
+  assert.deepEqual(wPin.texts(), ["Pinned question", "Assistant: Pinned answer"]);
+});
+
+test("v2 recovery handles interrupted writes, leftover partial .tmp, restart, repeat reads, and second save", async (t) => {
+  const w = await world(t);
+  const h1 = hex("interrupted-swarm-1");
+  const v2Raw = JSON.stringify({
+    version: 2,
+    chats: { chat: validChat({ root: null, lastSeq: 0, sequence: 0 }) },
+    swarms: { chat: [h1] },
+  });
+  await writeFile(w.stateFile, v2Raw);
+  // Leftover partial .tmp file from an interrupted earlier write must not break reads.
+  await writeFile(`${w.stateFile}.tmp`, '{"version":1,"chats":');
+
+  assert.equal((await w.view()).shared, true);
+  assert.equal((await w.view()).shared, true, "repeat read succeeds");
+
+  // Blocked .tmp fails atomically and leaves the v2 source file untouched.
+  await rm(`${w.stateFile}.tmp`);
+  await mkdir(`${w.stateFile}.tmp`);
+  await assert.rejects(() => w.chats.recordAutomatedPrompt("chat", "blocked-save"));
+  assert.equal(await readFile(w.stateFile, "utf8"), v2Raw, "source v2 file untouched on blocked .tmp");
+
+  // Unblock .tmp, first save converts to v1.
+  await rm(`${w.stateFile}.tmp`, { recursive: true });
+  await w.chats.recordAutomatedPrompt("chat", "first-save");
+  const afterFirst = JSON.parse(await readFile(w.stateFile, "utf8"));
+  assert.equal(afterFirst.version, 1);
+  assert.deepEqual(afterFirst.automated.chat, [h1, hex("first-save")]);
+
+  // Restart, repeat read, and second save all succeed cleanly.
+  await w.chats.close();
+  w.start();
+  assert.equal((await w.view()).shared, true);
+  await w.chats.recordAutomatedPrompt("chat", "second-save");
+  const afterSecond = JSON.parse(await readFile(w.stateFile, "utf8"));
+  assert.equal(afterSecond.version, 1);
+  assert.deepEqual(afterSecond.automated.chat, [h1, hex("first-save"), hex("second-save")]);
 });
