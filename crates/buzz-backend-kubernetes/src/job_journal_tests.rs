@@ -305,6 +305,23 @@ async fn pod_round_trip_may_omit_an_empty_value_but_not_the_variable() {
     check(&actual);
 }
 
+#[test]
+fn journal_requires_the_expected_user_namespace() {
+    let mut expected = PodSpec {
+        automount_service_account_token: Some(false),
+        ..Default::default()
+    };
+    let mut actual = expected.clone();
+    actual.host_users = Some(true);
+    assert_eq!(verify(Some(&actual), Some(&expected)), Ok(()));
+    expected.host_users = Some(false);
+    for host_users in [None, Some(true)] {
+        actual.host_users = host_users;
+        assert_eq!(verify(Some(&actual), Some(&expected)), Err(REFUSED));
+    }
+    assert_eq!(verify(Some(&expected), Some(&expected)), Ok(()));
+}
+
 #[tokio::test]
 async fn pod_mutations_cannot_hide_the_journal_or_weaken_isolation() {
     let mut launch = Launch::new();

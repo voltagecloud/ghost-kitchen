@@ -199,9 +199,8 @@ pub struct PodOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_mount: Option<ProcMount>,
     /// Managed-defaults-only. Positive Kubernetes storage quantity (e.g.
-    /// `"512Mi"`, `"1Gi"`) for a memory-backed `/dev/shm` `emptyDir` mounted
-    /// on both `agent` and `tools` containers so Chromium does not exhaust
-    /// Kubernetes' 64 MiB default `/dev/shm`.
+    /// `"512Mi"`, `"1Gi"`) for each container's private, memory-backed
+    /// `/dev/shm` volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_size_limit: Option<String>,
 }
@@ -447,6 +446,9 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
 
     let mut pod_options: PodOptions = match cfg.get("pod_options") {
         None => PodOptions::default(),
+        Some(value) if !value.is_object() => {
+            return Err("provider_config.pod_options must be an object".into())
+        }
         Some(value) => <PodOptions as serde::Deserialize>::deserialize(value)
             .map_err(|e| format!("provider_config.pod_options: {e}"))?,
     };
@@ -729,7 +731,7 @@ pub fn config_schema() -> serde_json::Value {
                     "shm_size_limit": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Managed-defaults-only. Positive Kubernetes storage quantity for a memory-backed /dev/shm emptyDir mounted on agent and tools containers (e.g. 512Mi or 1Gi)."
+                        "description": "Managed-defaults-only. Positive Kubernetes storage quantity for each container's private memory-backed /dev/shm emptyDir (e.g. 512Mi or 1Gi)."
                     }
                 }
             },
@@ -1240,6 +1242,22 @@ mod tests {
                     "pod_options field {field:?} contains I2-banned word {word:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pod_options_must_be_an_object() {
+        let mut cfg = minimal();
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::Value::Null,
+            serde_json::Value::Bool(true),
+        ] {
+            cfg["pod_options"] = invalid;
+            assert_eq!(
+                parse(&cfg).unwrap_err(),
+                "provider_config.pod_options must be an object"
+            );
         }
     }
 

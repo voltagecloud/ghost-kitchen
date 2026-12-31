@@ -45,6 +45,7 @@ const PROFILE_SECRET_VOLUME: &str = "buzz-profile";
 const GIT_MIRROR_VOLUME: &str = "buzz-git-mirror";
 /// Volume name and mount path for an optional memory-backed `/dev/shm`.
 const SHM_VOLUME: &str = "dshm";
+const TOOLS_SHM_VOLUME: &str = "tools-dshm";
 const SHM_PATH: &str = "/dev/shm";
 
 /// Container, volume and mount names for tool isolation.
@@ -160,7 +161,7 @@ fn tools_container(cfg: &ProviderConfig, resources: &ResourceRequirements) -> Co
     ];
     if cfg.pod_options.shm_size_limit.is_some() {
         mounts.push(VolumeMount {
-            name: SHM_VOLUME.to_string(),
+            name: TOOLS_SHM_VOLUME.to_string(),
             mount_path: SHM_PATH.to_string(),
             ..Default::default()
         });
@@ -599,14 +600,18 @@ pub fn build_pod(
                     });
                 }
                 if let Some(limit) = &cfg.pod_options.shm_size_limit {
-                    volumes.push(Volume {
-                        name: SHM_VOLUME.to_string(),
+                    let shm = |name: &str| Volume {
+                        name: name.to_string(),
                         empty_dir: Some(EmptyDirVolumeSource {
                             medium: Some("Memory".to_string()),
                             size_limit: Some(Quantity(limit.clone())),
                         }),
                         ..Default::default()
-                    });
+                    };
+                    volumes.push(shm(SHM_VOLUME));
+                    if cfg.pod_options.tool_isolation {
+                        volumes.push(shm(TOOLS_SHM_VOLUME));
+                    }
                 }
                 if cfg.pod_options.tool_isolation {
                     volumes.push(Volume {
@@ -1649,9 +1654,6 @@ mod tests {
     fn sandboxed_chromium_options_apply_to_agent_and_tools_while_keeping_pod_runtime_default() {
         // Default Pod preserves existing defaults: hostUsers omitted, Pod seccomp
         // RuntimeDefault, container seccomp/procMount omitted, no /dev/shm volume.
-        let baseline_cfg = provider_config();
-        let baseline_fp =
-            intent_template(&baseline_cfg, ["BUZZ_RELAY_URL".to_string()]).fingerprint();
         let baseline_pod = pod();
         let baseline_spec = spec(&baseline_pod);
         assert_eq!(baseline_spec.host_users, None);
@@ -1699,21 +1701,22 @@ mod tests {
             "Pod-level seccompProfile must remain RuntimeDefault"
         );
 
-        let shm_vol = pod_spec
-            .volumes
-            .as_ref()
-            .unwrap()
-            .iter()
-            .find(|v| v.name == SHM_VOLUME)
-            .expect("/dev/shm emptyDir volume");
-        let empty_dir = shm_vol.empty_dir.as_ref().expect("emptyDir source");
-        assert_eq!(empty_dir.medium.as_deref(), Some("Memory"));
-        assert_eq!(
-            empty_dir.size_limit.as_ref().map(|q| q.0.as_str()),
-            Some("512Mi")
-        );
+        assert_ne!(SHM_VOLUME, TOOLS_SHM_VOLUME);
+        for (name, volume) in [
+            (CONTAINER_NAME, SHM_VOLUME),
+            (TOOLS_CONTAINER_NAME, TOOLS_SHM_VOLUME),
+        ] {
+            let shm = pod_spec
+                .volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|v| v.name == volume)
+                .and_then(|v| v.empty_dir.as_ref())
+                .expect("private shm emptyDir");
+            assert_eq!(shm.medium.as_deref(), Some("Memory"));
+            assert_eq!(shm.size_limit.as_ref().map(|q| q.0.as_str()), Some("512Mi"));
 
-        for name in [CONTAINER_NAME, TOOLS_CONTAINER_NAME] {
             let c = container(&pod, name);
             let csc = c.security_context.as_ref().expect("container sc");
             let seccomp = csc
@@ -1731,7 +1734,7 @@ mod tests {
             assert!(
                 mounts
                     .iter()
-                    .any(|m| m.name == SHM_VOLUME && m.mount_path == SHM_PATH),
+                    .any(|m| m.name == volume && m.mount_path == SHM_PATH),
                 "{name} missing /dev/shm mount"
             );
         }
@@ -1780,13 +1783,19 @@ mod tests {
                 serde_json::json!({"shm_size_limit": "512Mi"}),
             ),
         ] {
-            let cfg = config::parse(&serde_json::json!({
-                "namespace": "buzz-agents-test",
-                "image": format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64)),
-                "pod_options": opts,
-            }))
-            .unwrap();
-            let fp = intent_template(&cfg, ["BUZZ_RELAY_URL".to_string()]).fingerprint();
+            let fingerprint = |opts: &serde_json::Value| {
+                let cfg = config::parse(&serde_json::json!({
+                    "namespace": "buzz-agents-test",
+                    "image": format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64)),
+                    "pod_options": opts,
+                }))
+                .unwrap();
+                intent_template(&cfg, ["BUZZ_RELAY_URL".to_string()]).fingerprint()
+            };
+            let fp = fingerprint(&opts);
+            let mut baseline = opts;
+            baseline.as_object_mut().unwrap().remove(label);
+            let baseline_fp = fingerprint(&baseline);
             assert_ne!(fp, baseline_fp, "{label} did not change fingerprint");
         }
     }

@@ -126,8 +126,8 @@ PY
   test "$PLAYWRIGHT_BROWSERS_PATH" = /opt/playwright-browsers
   test "$(stat -c %U /opt/playwright)" = root
   test "$(stat -c %U /opt/playwright-browsers)" = root
-  ! test -w /opt/playwright
-  ! test -w /opt/playwright-browsers
+  test ! -w /opt/playwright
+  test ! -w /opt/playwright-browsers
   test "$(command -v playwright)" = /usr/local/bin/playwright
   test "$(playwright --version)" = "Version 1.66.1"
   node - <<"JS"
