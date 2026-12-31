@@ -1407,3 +1407,54 @@ async fn unified_codex_renew_preserves_model_policy_and_clears_legacy_worker() {
     assert!(saved.token.is_none());
     assert!(saved.codex_grant().is_some());
 }
+
+#[tokio::test]
+async fn signin_spec_never_inherits_user_namespace_seccomp_or_shm_options() {
+    let mut f = fixture(Status::Pending).await;
+    let mut ctx_defaults = defaults();
+    ctx_defaults.insert(
+        "pod_options".into(),
+        json!({
+            "priority_class_name": "agent-session",
+            "node_selector": {"pool": "agents"},
+            "host_users": false,
+            "seccomp_localhost_profile": "buzz-worker-bwrap.json",
+            "proc_mount": "Unmasked",
+            "shm_size_limit": "512Mi",
+        }),
+    );
+    f.defaults = ctx_defaults;
+    for flow in [Flow::Terminal, Flow::Browser] {
+        let pod = signin_spec(
+            &f.context(),
+            &runner(),
+            KEY,
+            "claude",
+            "00".repeat(32).as_str(),
+            flow,
+            "nonce",
+        )
+        .expect("signin_spec");
+        let spec = pod.spec.expect("pod spec");
+        assert_eq!(spec.host_users, None);
+        assert_eq!(
+            spec.security_context
+                .as_ref()
+                .and_then(|sc| sc.seccomp_profile.as_ref())
+                .map(|p| p.type_.as_str()),
+            Some("RuntimeDefault")
+        );
+        let csc = spec.containers[0]
+            .security_context
+            .as_ref()
+            .expect("container sc");
+        assert_eq!(csc.seccomp_profile, None);
+        assert_eq!(csc.proc_mount, None);
+        assert!(spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|v| v.name != "dshm"));
+    }
+}

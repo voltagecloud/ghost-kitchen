@@ -24,3 +24,11 @@ Read its source, or ask the person you work for first.
 
 Keep details of an unfixed vulnerability out of public issues, pull requests, commit messages and public channels.
 Report them only where the person you work for has chosen, such as a private channel or the company tracker.
+
+## Browser and Playwright
+
+`PLAYWRIGHT_BROWSERS_PATH` (`/opt/playwright-browsers`) holds pre-installed Chromium (including headless shell) for Playwright `1.66.1` in a root-owned, read-only path outside `/home/agent`.
+The matching `playwright@1.66.1` CLI is pre-installed at `/usr/local/bin/playwright` (on `PATH` in both single-container sessions and isolated `tools` containers), and the pure-JS module lives at `/opt/playwright/node_modules/playwright` (usable offline via `require('/opt/playwright/node_modules/playwright')`, `await import('/opt/playwright/node_modules/playwright/index.mjs')`, or `NODE_PATH=/opt/playwright/node_modules node ...` when a repository has no `playwright` dependency).
+
+Keep Chromium's OS sandbox enabled: do not pass `--no-sandbox` or `PLAYWRIGHT_NO_SANDBOX=1` when user namespaces are available; if the Pod denies user namespaces, report that concrete blocker instead of disabling the sandbox.
+If a target repository pins a different Playwright version, Chromium's OS libraries are already installed — set `PLAYWRIGHT_BROWSERS_PATH` to a writable scratch directory (for example under `/tmp`) and install that version's browser there at runtime.

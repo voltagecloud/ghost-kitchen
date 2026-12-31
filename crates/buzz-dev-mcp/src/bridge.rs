@@ -54,7 +54,16 @@ const MAX_CONNECTIONS: usize = 32;
 const MAX_EXEC_OUTPUT: usize = 64 * 1024 * 1024;
 
 /// Variables the tools container's own environment may supply to a tool.
-const BASE_ENV: &[&str] = &["HOME", "PATH", "LANG", "LANGUAGE", "TZ", "TERM"];
+const BASE_ENV: &[&str] = &[
+    "HOME",
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "WALKTHROUGH_CACHE",
+];
 /// Variables a provider-side client may supply. Every one is a non-model value.
 const CLIENT_ENV: &[&str] = &[
     "BUZZ_OUTPUT_FORMAT",

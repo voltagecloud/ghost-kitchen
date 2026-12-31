@@ -348,6 +348,10 @@ impl Target {
         {
             options.remove("eks_irsa");
             options.remove("brain_reader_accounts");
+            options.remove("host_users");
+            options.remove("seccomp_localhost_profile");
+            options.remove("proc_mount");
+            options.remove("shm_size_limit");
         }
         // Only the manager's routing selects an enrolled account volume.
         config.remove("claude_account");
@@ -1025,19 +1029,35 @@ mod tests {
         let mut request: wire::DeployRequest = serde_json::from_value(serde_json::json!({
             "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x"},
             "provider_config": {"image": "attacker.invalid/x@sha256:00",
-                "pod_options":{"eks_irsa":{"region":"other","roles":{}},"brain_reader_accounts":["dev/runner"]},
+                "pod_options":{
+                    "eks_irsa":{"region":"other","roles":{}},
+                    "brain_reader_accounts":["dev/runner"],
+                    "host_users":false,
+                    "seccomp_localhost_profile":"buzz-worker-bwrap.json",
+                    "proc_mount":"Unmasked",
+                    "shm_size_limit":"512Mi"
+                },
                 "sandbox": {"channel_id": uuid::Uuid::new_v4().to_string(),
                     "thread_root": "a".repeat(64)}}
         }))
         .unwrap();
         target.confine(&mut request).unwrap();
         assert_eq!(request.provider_config["image"], image);
-        assert!(request.provider_config["pod_options"]
-            .get("eks_irsa")
-            .is_none());
-        assert!(request.provider_config["pod_options"]
-            .get("brain_reader_accounts")
-            .is_none());
+        for managed_only in [
+            "eks_irsa",
+            "brain_reader_accounts",
+            "host_users",
+            "seccomp_localhost_profile",
+            "proc_mount",
+            "shm_size_limit",
+        ] {
+            assert!(
+                request.provider_config["pod_options"]
+                    .get(managed_only)
+                    .is_none(),
+                "untrusted request retained managed-only pod_options.{managed_only}"
+            );
+        }
         for field in MANAGED_FIELDS {
             let mut bad = defaults.clone();
             bad.insert(field.to_string(), serde_json::json!("x"));

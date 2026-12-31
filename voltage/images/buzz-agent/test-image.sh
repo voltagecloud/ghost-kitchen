@@ -113,7 +113,7 @@ PY
     test -r "$skill/SKILL.md"
   done
   ! test -e /opt/engineering-skills/skills/cli-demo-video
-  # walkthrough-video tools, outside HOME and read-only for the agent.
+  # walkthrough-video and Playwright tools, outside HOME and read-only for the agent.
   ffmpeg -version >/dev/null
   test "$WALKTHROUGH_CACHE" = /opt/walkthrough-video
   test -x "$WALKTHROUGH_CACHE/venv/bin/piper"
@@ -122,6 +122,22 @@ PY
     test -r "$WALKTHROUGH_CACHE/voices/$voice.onnx"
     test -r "$WALKTHROUGH_CACHE/voices/$voice.onnx.json"
   done
+  test "$PLAYWRIGHT_BROWSERS_PATH" = /opt/playwright-browsers
+  test "$(stat -c %U /opt/playwright)" = root
+  test "$(stat -c %U /opt/playwright-browsers)" = root
+  ! test -w /opt/playwright
+  ! test -w /opt/playwright-browsers
+  test "$(command -v playwright)" = /usr/local/bin/playwright
+  test "$(playwright --version)" = "Version 1.66.1"
+  node - <<"JS"
+    const fs = require("fs");
+    const { chromium } = require("/opt/playwright/node_modules/playwright");
+    const bin = chromium.executablePath();
+    if (!bin.startsWith("/opt/playwright-browsers/")) {
+      throw new Error("unexpected chromium path: " + bin);
+    }
+    fs.accessSync(bin, fs.constants.X_OK);
+JS
 '
 # Use only the enrolled profile and leave it unchanged.
 docker run --rm --entrypoint sh \
@@ -146,12 +162,19 @@ for adapter in codex-acp claude-agent-acp; do
   docker run --rm "$IMAGE" auth-methods --agent-command "$adapter" --agent-args '' --json
 done
 # Shadow HOME like the provider volume. Runtime installs must remain available.
-docker run --rm --tmpfs /home/agent:uid=10001,gid=10001,mode=0700 \
+docker run --rm --network none --tmpfs /home/agent:uid=10001,gid=10001,mode=0700 \
   --entrypoint /bin/bash "$IMAGE" -ceu '
     test -w "$HOME"
     codex --version >/dev/null
     claude --version >/dev/null
-    command -v codex-acp claude-agent-acp buzz-dev-mcp >/dev/null
+    command -v codex-acp claude-agent-acp buzz-dev-mcp playwright >/dev/null
+    test "$(playwright --version)" = "Version 1.66.1"
+    test "$PLAYWRIGHT_BROWSERS_PATH" = /opt/playwright-browsers
+    node - <<"JS"
+      const fs = require("fs");
+      const { chromium } = require("/opt/playwright/node_modules/playwright");
+      fs.accessSync(chromium.executablePath(), fs.constants.X_OK);
+JS
   '
 # The pinned Antigravity CLI: root-owned, so its updater cannot replace it,
 # and its ACP server starts without an account or network.

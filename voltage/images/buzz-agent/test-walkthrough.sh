@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Prove the walkthrough-video toolchain works as the agent user with an empty
-# HOME, like the provider volume: install the browser that matches a pinned
-# Playwright, capture a page, narrate one line with Piper, and mux an MP4.
-# Needs network access for the npm package and the browser download.
+# Prove the walkthrough-video toolchain works offline as the agent user with an
+# empty HOME, like the provider volume: use the pre-baked Playwright + Chromium
+# without downloading a browser, capture a page, narrate one line with Piper,
+# and mux an MP4.
 set -euo pipefail
 IMAGE="${1:-buzz-agent:local}"
-docker run --rm --tmpfs /home/agent:uid=10001,gid=10001,mode=0700,exec \
+docker run --rm --network none --tmpfs /home/agent:uid=10001,gid=10001,mode=0700,exec \
   --entrypoint /bin/bash "$IMAGE" -ceu '
     work=$(mktemp -d)
     cd "$work"
-    # Outside a project, the install prints a warning box; failures still exit nonzero.
-    npx --yes playwright@1.64.1 install chromium >/dev/null 2>&1
-    npx --yes playwright@1.64.1 screenshot --viewport-size=1280,720 \
+    test "$PLAYWRIGHT_BROWSERS_PATH" = /opt/playwright-browsers
+    test "$(playwright --version)" = "Version 1.66.1"
+    playwright screenshot --viewport-size=1280,720 \
       "data:text/html,<h1>walkthrough check</h1>" frame.png
     echo "This is a walkthrough narration check." \
       | "$WALKTHROUGH_CACHE/venv/bin/piper" \

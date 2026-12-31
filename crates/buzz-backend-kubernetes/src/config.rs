@@ -178,6 +178,53 @@ pub struct PodOptions {
     /// Explicit EKS web identity for the agent, keyed by namespace/service account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eks_irsa: Option<crate::irsa::Config>,
+    /// Managed-defaults-only. Set `false` to run the Pod in Kubernetes user
+    /// namespaces (`spec.hostUsers: false`) so sandboxed Chromium and
+    /// bubblewrap can create unprivileged namespaces. Omit to keep host users.
+    /// Note: `hostUsers: false` requires Linux >= 6.3 idmap-capable storage
+    /// (ext4/xfs EBS PVCs work; NFS/EFS PVCs do not support idmap mounts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_users: Option<bool>,
+    /// Managed-defaults-only. Kubelet `Localhost` seccomp profile filename
+    /// (e.g. `buzz-worker-bwrap.json`) applied to `agent` and `tools`
+    /// containers while keeping Pod-level `seccompProfile: RuntimeDefault`.
+    /// Requires `host_users: Some(false)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seccomp_localhost_profile: Option<String>,
+    /// Managed-defaults-only. Optional container `securityContext.procMount`
+    /// applied to `agent` and `tools` containers. `ProcMount::Unmasked`
+    /// requires `host_users: Some(false)`. Chromium's user-namespace sandbox
+    /// works with default `/proc` masking; `Unmasked` is needed only when
+    /// workloads mount a fresh `procfs` (for example `bwrap`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_mount: Option<ProcMount>,
+    /// Managed-defaults-only. Positive Kubernetes storage quantity (e.g.
+    /// `"512Mi"`, `"1Gi"`) for a memory-backed `/dev/shm` `emptyDir` mounted
+    /// on both `agent` and `tools` containers so Chromium does not exhaust
+    /// Kubernetes' 64 MiB default `/dev/shm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size_limit: Option<String>,
+}
+
+/// Container `/proc` mount mode (`securityContext.procMount`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcMount {
+    /// Default container runtime `/proc` masking. Sufficient for Chromium's
+    /// Linux user-namespace sandbox.
+    Default,
+    /// Unmasked `/proc` (requires `host_users: false`). Needed only when
+    /// workloads mount a fresh `procfs` inside a user namespace (e.g. `bwrap`).
+    Unmasked,
+}
+
+impl ProcMount {
+    /// Exact Kubernetes API string value for `securityContext.procMount`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Unmasked => "Unmasked",
+        }
+    }
 }
 
 impl PodOptions {
@@ -325,6 +372,19 @@ fn valid_dns_subdomain(name: &str) -> bool {
         })
 }
 
+/// A kubelet `Localhost` seccomp profile filename: a single relative filename
+/// with no path separators, traversal (`..`), whitespace, or control
+/// characters (e.g. `buzz-worker-bwrap.json`).
+fn valid_seccomp_localhost_profile(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains("..")
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// A Kubernetes namespace name: RFC 1123 label, ≤63 chars. Validated here so a
 /// typo fails with a named field instead of an apiserver rejection partway
 /// through a deploy.
@@ -433,6 +493,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
             "ephemeral_storage_limit",
             &pod_options.ephemeral_storage_limit,
         ),
+        ("shm_size_limit", &pod_options.shm_size_limit),
     ] {
         if value
             .as_deref()
@@ -450,12 +511,37 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
             "ephemeral_storage_limit",
             &pod_options.ephemeral_storage_limit,
         ),
+        ("shm_size_limit", &pod_options.shm_size_limit),
     ] {
         if value.as_deref().is_some_and(zero_quantity) {
             return Err(format!(
                 "provider_config.pod_options.{field} must be greater than zero"
             ));
         }
+    }
+    if let Some(profile) = pod_options.seccomp_localhost_profile.as_deref() {
+        if !valid_seccomp_localhost_profile(profile) {
+            return Err(
+                "provider_config.pod_options.seccomp_localhost_profile must be a single \
+                 filename matching [A-Za-z0-9][A-Za-z0-9._-]{0,127} without '..' or path separators"
+                    .into(),
+            );
+        }
+        if pod_options.host_users != Some(false) {
+            return Err(
+                "provider_config.pod_options.seccomp_localhost_profile requires \
+                 provider_config.pod_options.host_users = false"
+                    .into(),
+            );
+        }
+    }
+    if pod_options.proc_mount == Some(ProcMount::Unmasked) && pod_options.host_users != Some(false)
+    {
+        return Err(
+            "provider_config.pod_options.proc_mount \"Unmasked\" requires \
+             provider_config.pod_options.host_users = false"
+                .into(),
+        );
     }
 
     let service_account = optional_string(cfg, "service_account")?;
@@ -623,7 +709,28 @@ pub fn config_schema() -> serde_json::Value {
                     "ephemeral_storage_limit": {"type": "string", "minLength": 1},
                     "active_deadline_seconds": {"type": "integer", "minimum": 1},
                     "enable_subagents": {"type": "boolean", "default": false},
-                    "priority_class_name": {"type": "string", "minLength": 1}
+                    "priority_class_name": {"type": "string", "minLength": 1},
+                    "host_users": {
+                        "type": "boolean",
+                        "description": "Managed-defaults-only. Set false to enable Kubernetes user namespaces (hostUsers: false) for sandboxed Chromium and bubblewrap. Omit to keep host users."
+                    },
+                    "seccomp_localhost_profile": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                        "description": "Managed-defaults-only. Kubelet Localhost seccomp profile filename (e.g. buzz-worker-bwrap.json) applied to agent and tools containers while keeping Pod-level RuntimeDefault. Requires host_users: false."
+                    },
+                    "proc_mount": {
+                        "type": "string",
+                        "enum": ["Default", "Unmasked"],
+                        "description": "Managed-defaults-only. Container securityContext.procMount for agent and tools containers. Unmasked requires host_users: false; Chromium's user-namespace sandbox works with Default, while bubblewrap requires Unmasked."
+                    },
+                    "shm_size_limit": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Managed-defaults-only. Positive Kubernetes storage quantity for a memory-backed /dev/shm emptyDir mounted on agent and tools containers (e.g. 512Mi or 1Gi)."
+                    }
                 }
             },
             "service_account": {
@@ -1121,6 +1228,136 @@ mod tests {
                     "field {field:?} contains I2-banned word {word:?}"
                 );
             }
+        }
+        for field in schema["properties"]["pod_options"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            for word in field.split(['_', '-']) {
+                assert!(
+                    !BANNED.contains(&word),
+                    "pod_options field {field:?} contains I2-banned word {word:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_namespace_seccomp_and_proc_mount_require_host_users_false() {
+        // Valid: host_users=false with Localhost seccomp, Default or Unmasked proc_mount, and shm_size_limit.
+        for proc_mount in [None, Some("Default"), Some("Unmasked")] {
+            let mut opts = serde_json::json!({
+                "host_users": false,
+                "seccomp_localhost_profile": "buzz-worker-bwrap.json",
+                "shm_size_limit": "512Mi",
+            });
+            if let Some(mode) = proc_mount {
+                opts["proc_mount"] = serde_json::json!(mode);
+            }
+            let mut cfg = minimal();
+            cfg["pod_options"] = opts;
+            let parsed = parse(&cfg).expect("valid user-namespace pod_options");
+            assert_eq!(parsed.pod_options.host_users, Some(false));
+            assert_eq!(
+                parsed.pod_options.seccomp_localhost_profile.as_deref(),
+                Some("buzz-worker-bwrap.json")
+            );
+            assert_eq!(parsed.pod_options.shm_size_limit.as_deref(), Some("512Mi"));
+        }
+
+        // Refuse Localhost seccomp without host_users=false (omitted or true).
+        for host_users in [None, Some(true)] {
+            let mut opts = serde_json::json!({
+                "seccomp_localhost_profile": "buzz-worker-bwrap.json",
+            });
+            if let Some(flag) = host_users {
+                opts["host_users"] = serde_json::json!(flag);
+            }
+            let mut cfg = minimal();
+            cfg["pod_options"] = opts;
+            let err = parse(&cfg).unwrap_err();
+            assert!(
+                err.contains("seccomp_localhost_profile") && err.contains("host_users"),
+                "{err}"
+            );
+        }
+
+        // Refuse Unmasked proc_mount without host_users=false (omitted or true).
+        for host_users in [None, Some(true)] {
+            let mut opts = serde_json::json!({
+                "proc_mount": "Unmasked",
+            });
+            if let Some(flag) = host_users {
+                opts["host_users"] = serde_json::json!(flag);
+            }
+            let mut cfg = minimal();
+            cfg["pod_options"] = opts;
+            let err = parse(&cfg).unwrap_err();
+            assert!(
+                err.contains("proc_mount") && err.contains("host_users"),
+                "{err}"
+            );
+        }
+
+        // Default proc_mount is allowed even without host_users=false.
+        let mut cfg = minimal();
+        cfg["pod_options"] = serde_json::json!({"proc_mount": "Default"});
+        assert_eq!(
+            parse(&cfg).unwrap().pod_options.proc_mount,
+            Some(ProcMount::Default)
+        );
+    }
+
+    #[test]
+    fn seccomp_localhost_profile_rejects_unsafe_filenames() {
+        let too_long = "a".repeat(129);
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden.json",
+            "-leading-dash.json",
+            "profiles/buzz-worker-bwrap.json",
+            "/etc/seccomp.json",
+            "a\\b.json",
+            "a..b.json",
+            "buzz worker.json",
+            " buzz-worker-bwrap.json",
+            "buzz-worker-bwrap.json ",
+            "buzz$worker.json",
+            "buzz;id.json",
+            "buzz\0.json",
+            too_long.as_str(),
+        ] {
+            let mut cfg = minimal();
+            cfg["pod_options"] = serde_json::json!({
+                "host_users": false,
+                "seccomp_localhost_profile": bad,
+            });
+            let err = parse(&cfg).unwrap_err();
+            assert!(
+                err.contains("seccomp_localhost_profile"),
+                "accepted bad profile {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn shm_size_limit_requires_positive_storage_quantity() {
+        for good in ["64Mi", "512Mi", "1Gi", "2G"] {
+            let mut cfg = minimal();
+            cfg["pod_options"] = serde_json::json!({"shm_size_limit": good});
+            assert_eq!(
+                parse(&cfg).unwrap().pod_options.shm_size_limit.as_deref(),
+                Some(good)
+            );
+        }
+        for bad in ["", "0", "0Mi", "-512Mi", "512MB", " 512Mi", "abc"] {
+            let mut cfg = minimal();
+            cfg["pod_options"] = serde_json::json!({"shm_size_limit": bad});
+            let err = parse(&cfg).unwrap_err();
+            assert!(err.contains("shm_size_limit"), "{bad:?}: {err}");
         }
     }
 }

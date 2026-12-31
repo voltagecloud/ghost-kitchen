@@ -138,14 +138,21 @@ RUN case "$TARGETARCH" in \
 # so its background updater cannot replace it.
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \
     sh /tmp/install-agy.sh /usr/local/bin/agy
-# Browser recording and narration for the walkthrough-video skill.
-# Each Playwright version has its own browser build, so the image carries only
-# the system libraries Chromium needs; the agent installs the browser that
-# matches the target repository's Playwright at runtime. Piper and its voices
-# live outside the /home/agent volume. The skill's setup script finds them
-# through WALKTHROUGH_CACHE and skips its own setup.
-ENV WALKTHROUGH_CACHE=/opt/walkthrough-video
-RUN npx --yes playwright@1.64.1 install-deps chromium \
+# Browser testing, recording, and narration (Playwright + walkthrough-video).
+# Pre-bake Playwright 1.66.1 (matching frontend-turbo/packages/e2e) and its
+# Chromium binaries (including headless shell) into root-owned, read-only paths
+# outside /home/agent so sessions and isolated tools containers can run offline
+# without a ~330 MiB runtime download. Repos pinning another Playwright version
+# can install into a writable scratch PLAYWRIGHT_BROWSERS_PATH using these OS
+# deps. Piper and its voices live outside /home/agent under WALKTHROUGH_CACHE.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
+    WALKTHROUGH_CACHE=/opt/walkthrough-video
+RUN install -d -m 0755 /opt/playwright "$PLAYWRIGHT_BROWSERS_PATH" \
+    && npm --prefix /opt/playwright install --no-save --no-audit --no-fund playwright@1.66.1 \
+    && ln -s /opt/playwright/node_modules/.bin/playwright /usr/local/bin/playwright \
+    && /opt/playwright/node_modules/.bin/playwright install-deps chromium \
+    && /opt/playwright/node_modules/.bin/playwright install chromium \
+    && chmod -R a+rX,go-w /opt/playwright "$PLAYWRIGHT_BROWSERS_PATH" \
     && rm -rf /var/lib/apt/lists/* /root/.npm \
     && python3 -m venv "$WALKTHROUGH_CACHE/venv" \
     && "$WALKTHROUGH_CACHE/venv/bin/pip" install --no-cache-dir piper-tts==1.8.0 \
