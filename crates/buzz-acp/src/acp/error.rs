@@ -56,8 +56,27 @@ pub enum AcpError {
     #[error("Silent model downgrade rejected: requested {requested}, served {served}")]
     ModelDowngrade { requested: String, served: String },
 
+    /// The guard refused the request before forwarding it.
+    #[error("Requested model could not be verified")]
+    ModelRequestUnverified,
+
+    /// The guard withheld the response because the served model was uncertain.
+    #[error("Served model could not be verified")]
+    ModelResponseUnverified,
+
     /// The adapter cannot run the permission mode this harness requires.
     /// The pipe is intact, and neither a retry nor a respawn can repair it.
     #[error("Required permission mode unavailable: {0}")]
     PermissionModeUnavailable(String),
+}
+
+impl AcpError {
+    pub(crate) fn is_model_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::ModelDowngrade { .. }
+                | Self::ModelRequestUnverified
+                | Self::ModelResponseUnverified
+        )
+    }
 }

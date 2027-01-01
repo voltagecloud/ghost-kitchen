@@ -22,6 +22,7 @@ pub(super) fn send_prompt_result(
     outcome: PromptOutcome,
     batch: Option<FlushBatch>,
 ) {
+    agent.prune_session_models();
     agent.acp.clear_steer_rx();
     // The turn's transcript recorder stays with its guard in the finished
     // task; traffic after this point belongs to no turn.

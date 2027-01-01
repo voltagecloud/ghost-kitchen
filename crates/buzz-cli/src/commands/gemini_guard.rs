@@ -2,7 +2,11 @@
 //!
 //! Runs an ephemeral per-process loopback `HTTPS_PROXY` scoped solely to the
 //! wrapped `agy` child process:
-//! - Zero concurrency throttling (swarming and parallel fan-outs stay unthrottled).
+//! - Independent, concurrent handlers with bounded setup and verification.
+//! - Placeholder requests cannot identify a concrete tier. They only enforce
+//!   Gemini-family membership and exclusion of Flash Lite.
+//! - The wrapper retires before its private 24-hour trust bundle expires.
+//!   A new launch gets fresh trust material. Never restart or replay a turn here.
 //! - Strictly allowlists TLS inspection to Google Gemini inference hosts; all
 //!   other `CONNECT` targets (OAuth, GitHub, tool traffic) are blindly TCP-tunneled.
 //! - On `:streamGenerateContent` / `:generateContent`, buffers only until the
@@ -47,6 +51,11 @@ pub const DEFAULT_RETRY_BUDGET: u32 = 2;
 
 /// Default sliding window for counting consecutive silent downgrades per model.
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
+
+const CERT_HOURS: i64 = 24;
+const GUARD_LIFETIME: Duration = Duration::from_secs((CERT_HOURS as u64 * 60 - 5) * 60);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+const VERDICT_TIMEOUT: Duration = Duration::from_secs(120);
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -346,7 +355,7 @@ pub async fn run_cli(args: &[String]) -> Result<(), CliError> {
         ));
     };
 
-    let guard = start_guard(GuardConfig {
+    let mut guard = start_guard(GuardConfig {
         retry_budget,
         window: Duration::from_secs(window_secs),
         ..GuardConfig::default()
@@ -360,13 +369,21 @@ pub async fn run_cli(args: &[String]) -> Result<(), CliError> {
         .env("HTTPS_PROXY", &proxy_url)
         .env("https_proxy", &proxy_url)
         .env("SSL_CERT_FILE", &guard.ca_bundle_path)
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| CliError::Other(format!("failed to spawn `{program}`: {e}")))?;
 
-    let status = wait_with_signal_forwarding(&mut child)
-        .await
-        .map_err(CliError::Other)?;
+    let status = tokio::select! {
+        status = wait_with_signal_forwarding(&mut child) => status,
+        _ = &mut guard.task => {
+            // Session trust is process-local. Never leave a CLI running against
+            // a retired listener, or automatically replay an interrupted turn.
+            child.kill().await.map_err(|e| CliError::Other(format!("failed to stop wrapped child: {e}")))?;
+            return Err(CliError::Other("Gemini guard retired. Start a new session to continue.".into()));
+        }
+    };
     guard.shutdown().await;
+    let status = status.map_err(CliError::Other)?;
 
     if status.success() {
         return Ok(());
@@ -414,6 +431,7 @@ async fn wait_with_signal_forwarding(
 pub async fn start_guard(config: GuardConfig) -> Result<RunningGuard, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    let retire_at = tokio::time::Instant::now() + GUARD_LIFETIME;
     let bundle = generate_ephemeral_ca_and_leaf(&config.inspected_hosts)?;
     let server_cfg = ServerConfig::builder()
         .with_no_client_auth()
@@ -454,20 +472,29 @@ pub async fn start_guard(config: GuardConfig) -> Result<RunningGuard, String> {
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
+        let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
+                biased;
                 _ = &mut shutdown_rx => break,
+                _ = tokio::time::sleep_until(retire_at) => break,
+                _ = clients.join_next(), if !clients.is_empty() => {},
+
                 accepted = listener.accept() => {
                     let Ok((stream, _peer)) = accepted else {
                         break;
                     };
                     let st = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        let _ = handle_client(stream, st).await;
+                    clients.spawn(async move {
+                        if handle_client(stream, st).await.is_err() {
+                            // Avoid logging arbitrary request data.
+                            eprintln!("ghost-kitchen gemini-guard: connection closed before completion");
+                        }
                     });
                 }
             }
         }
+        clients.shutdown().await;
     });
 
     Ok(RunningGuard {
@@ -529,8 +556,17 @@ fn write_combined_ca_bundle(dest: &Path, ephemeral_pem: &str) -> Result<(), Stri
     Ok(())
 }
 
+async fn setup<T, E: std::fmt::Display>(
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    tokio::time::timeout(SETUP_TIMEOUT, operation)
+        .await
+        .map_err(|_| "guard connection setup timed out".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
 async fn handle_client(mut stream: TcpStream, state: Arc<GuardState>) -> Result<(), String> {
-    let header_bytes = read_until_double_crlf(&mut stream, MAX_HEADER_BYTES).await?;
+    let header_bytes = setup(read_until_double_crlf(&mut stream, MAX_HEADER_BYTES)).await?;
     let header_str =
         std::str::from_utf8(&header_bytes).map_err(|_| "non-UTF8 proxy request header")?;
     let first_line = header_str.lines().next().unwrap_or_default();
@@ -538,11 +574,10 @@ async fn handle_client(mut stream: TcpStream, state: Arc<GuardState>) -> Result<
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     if method != "CONNECT" || target.is_empty() {
-        let _ = stream
-            .write_all(
-                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+        setup(stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ))
+        .await?;
         return Ok(());
     }
 
@@ -554,26 +589,16 @@ async fn handle_client(mut stream: TcpStream, state: Arc<GuardState>) -> Result<
         .any(|h| h.eq_ignore_ascii_case(&host));
 
     if !should_inspect {
-        let mut upstream = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("failed to connect passthrough target {host}:{port}: {e}"))?;
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        let mut upstream = setup(TcpStream::connect((host.as_str(), port))).await?;
+        setup(stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")).await?;
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream)
             .await
             .map_err(|e| e.to_string())?;
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
         return Ok(());
     }
 
-    stream
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut client_tls = state
-        .acceptor
-        .accept(stream)
-        .await
-        .map_err(|e| format!("client TLS handshake with gemini-guard failed: {e}"))?;
+    setup(stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")).await?;
+    let mut client_tls = setup(state.acceptor.accept(stream)).await?;
 
     handle_inspected_http(&mut client_tls, &host, port, &state).await
 }
@@ -614,12 +639,8 @@ where
         "HTTP/1.1 {http_status} {reason_phrase}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    client
-        .write_all(resp.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    client.flush().await.map_err(|e| e.to_string())?;
-    let _ = client.shutdown().await;
+    setup(client.write_all(resp.as_bytes())).await?;
+    setup(client.shutdown()).await?;
     Ok(())
 }
 
@@ -632,7 +653,7 @@ async fn handle_inspected_http<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(req) = read_http_request(client).await? else {
+    let Some(req) = setup(read_http_request(client)).await? else {
         return Ok(());
     };
     let is_generation = req.method.eq_ignore_ascii_case("POST")
@@ -643,7 +664,7 @@ where
             RequestedModel::Valid(model) => Some(model),
             RequestedModel::Contradictory { path, body } => {
                 let msg = format!(
-                    "Silent model downgrade rejected: requested unverified(contradictory_request_model:path={path},body={body}), upstream served unverified(blocked_before_upstream)"
+                    "Model request unverified: unverified(contradictory_request_model:path={path},body={body})"
                 );
                 eprintln!("ghost-kitchen gemini-guard: {msg}");
                 return write_guard_error_response(
@@ -656,7 +677,7 @@ where
                 .await;
             }
             RequestedModel::MissingOrMalformed => {
-                let msg = "Silent model downgrade rejected: requested unverified(missing_request_model), upstream served unverified(blocked_before_upstream)";
+                let msg = "Model request unverified: unverified(missing_request_model)";
                 eprintln!("ghost-kitchen gemini-guard: {msg}");
                 return write_guard_error_response(
                     client,
@@ -672,83 +693,53 @@ where
         None
     };
 
-    let upstream_tcp = match state.config.upstream_override {
-        Some(override_addr) => TcpStream::connect(override_addr)
-            .await
-            .map_err(|e| e.to_string())?,
-        None => TcpStream::connect((host, port))
-            .await
-            .map_err(|e| e.to_string())?,
+    // One request per connection (Connection: close). Once the full request
+    // is consumed, EOF/error means abandonment and extra bytes are pipelining.
+    // Dropping the losing future closes the upstream even during a TLS read.
+    let mut extra = [0_u8; 1];
+    let pending = prepare_response(state, host, port, &req, requested_model.as_deref());
+    let response = tokio::select! {
+        biased;
+        _ = client.read(&mut extra) => return Err("guard client disconnected or pipelined".into()),
+        result = tokio::time::timeout(VERDICT_TIMEOUT, pending) => result,
     };
-    let server_name = ServerName::try_from(host.to_owned())
-        .map_err(|_| format!("invalid upstream SNI host `{host}`"))?;
-    let mut upstream = state
-        .connector
-        .connect(server_name, upstream_tcp)
-        .await
-        .map_err(|e| format!("upstream TLS handshake failed for {host}: {e}"))?;
-
-    let forward_bytes = build_forward_request(&req, is_generation);
-    upstream
-        .write_all(&forward_bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let Some(requested_model) = requested_model else {
-        let _ = tokio::io::copy(&mut upstream, client).await;
-        let _ = client.shutdown().await;
-        return Ok(());
+    let mut response = match response {
+        Ok(Ok(response)) => response,
+        error => {
+            if !is_generation {
+                return Err("upstream connection failed".into());
+            }
+            let message = if error.is_err() {
+                "Model response unverified: unverified(verification_timeout)"
+            } else {
+                "Model response unverified: unverified(upstream_error)"
+            };
+            return write_guard_error_response(
+                client,
+                400,
+                "Bad Request",
+                "FAILED_PRECONDITION",
+                message,
+            )
+            .await;
+        }
     };
-
-    let (resp_headers_raw, initial_body, status_code, is_chunked) =
-        read_response_headers(&mut upstream).await?;
-
-    if !(200..300).contains(&status_code) {
-        client
-            .write_all(&resp_headers_raw)
-            .await
-            .map_err(|e| e.to_string())?;
-        if !initial_body.is_empty() {
-            client
-                .write_all(&initial_body)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        let _ = tokio::io::copy(&mut upstream, client).await;
-        let _ = client.shutdown().await;
-        return Ok(());
-    }
-
-    let mut body_buf = initial_body;
-    let mut verdict = inspect_served_models(&body_buf, is_chunked, &requested_model);
-    let mut chunk_buf = [0u8; 8192];
-
-    while matches!(verdict, ServedModelCheck::None) && body_buf.len() < MAX_SNIFF_BYTES {
-        let to_read = (MAX_SNIFF_BYTES - body_buf.len()).min(chunk_buf.len());
-        let n = upstream
-            .read(&mut chunk_buf[..to_read])
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        body_buf.extend_from_slice(&chunk_buf[..n]);
-        verdict = inspect_served_models(&body_buf, is_chunked, &requested_model);
-    }
-
+    let Some((requested_model, verdict)) = requested_model.zip(response.verdict.take()) else {
+        return response.forward(client).await;
+    };
+    let is_chunked = response.is_chunked;
+    let body_buf = &response.body;
     match verdict {
         ServedModelCheck::None => {
-            drop(upstream);
             let reason = if body_buf.len() >= MAX_SNIFF_BYTES {
                 "unverified(sniff_limit_exceeded)"
-            } else if response_prefix_is_malformed(&body_buf, is_chunked) {
+            } else if response_prefix_is_malformed(body_buf, is_chunked) {
                 "unverified(malformed_response)"
             } else {
                 "unverified(missing_model_version)"
             };
-            let msg = format!(
-                "Silent model downgrade rejected: requested {requested_model}, upstream served {reason}"
-            );
+            drop(response);
+            let msg = format!("Model response unverified: {reason}");
             eprintln!(
                 "ghost-kitchen gemini-guard: unverified generation rejected: requested={requested_model} reason={reason} status=400"
             );
@@ -762,9 +753,9 @@ where
             .await;
         }
         ServedModelCheck::Conflicting { first, second } => {
-            drop(upstream);
+            drop(response);
             let msg = format!(
-                "Silent model downgrade rejected: requested {requested_model}, upstream served unverified(conflicting_served_models:{first}_vs_{second})"
+                "Model response unverified: unverified(conflicting_served_models:{first}_vs_{second})"
             );
             eprintln!(
                 "ghost-kitchen gemini-guard: conflicting served models rejected: requested={requested_model} first={first} second={second} status=400"
@@ -779,7 +770,7 @@ where
             .await;
         }
         ServedModelCheck::Mismatch(served) => {
-            drop(upstream);
+            drop(response);
             let action = state.tracker.record_mismatch(
                 &requested_model,
                 state.config.retry_budget,
@@ -820,19 +811,93 @@ where
         }
     }
 
-    client
-        .write_all(&resp_headers_raw)
-        .await
-        .map_err(|e| e.to_string())?;
-    if !body_buf.is_empty() {
+    response.forward(client).await
+}
+
+struct PendingResponse {
+    upstream: tokio_rustls::client::TlsStream<TcpStream>,
+    headers: Vec<u8>,
+    body: Vec<u8>,
+    is_chunked: bool,
+    verdict: Option<ServedModelCheck>,
+}
+
+impl PendingResponse {
+    // A verified stream may legitimately run longer than the verdict deadline.
+    async fn forward<S: AsyncWrite + Unpin>(mut self, client: &mut S) -> Result<(), String> {
         client
-            .write_all(&body_buf)
+            .write_all(&self.headers)
             .await
             .map_err(|e| e.to_string())?;
+        client
+            .write_all(&self.body)
+            .await
+            .map_err(|e| e.to_string())?;
+        let copied = tokio::io::copy(&mut self.upstream, client).await;
+        client.shutdown().await.map_err(|e| e.to_string())?;
+        copied.map(|_| ()).map_err(|e| e.to_string())
     }
-    let _ = tokio::io::copy(&mut upstream, client).await;
-    let _ = client.shutdown().await;
-    Ok(())
+}
+
+async fn prepare_response(
+    state: &GuardState,
+    host: &str,
+    port: u16,
+    req: &ParsedHttpRequest,
+    requested_model: Option<&str>,
+) -> Result<PendingResponse, String> {
+    let stream = match state.config.upstream_override {
+        Some(addr) => setup(TcpStream::connect(addr)).await?,
+        None => setup(TcpStream::connect((host, port))).await?,
+    };
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid upstream host")?;
+    let mut upstream = setup(state.connector.connect(name, stream)).await?;
+    setup(upstream.write_all(&build_forward_request(req, requested_model.is_some()))).await?;
+    let Some(requested_model) = requested_model else {
+        // Preserve byte-for-byte forwarding for non-generation traffic.
+        return Ok(PendingResponse {
+            upstream,
+            headers: Vec::new(),
+            body: Vec::new(),
+            is_chunked: false,
+            verdict: None,
+        });
+    };
+    let (headers, initial_body, status_code, is_chunked) =
+        read_response_headers(&mut upstream).await?;
+    if !(200..300).contains(&status_code) {
+        return Ok(PendingResponse {
+            upstream,
+            headers,
+            body: initial_body,
+            is_chunked,
+            verdict: None,
+        });
+    }
+    let mut body_buf = initial_body;
+    let mut verdict = inspect_served_models(&body_buf, is_chunked, requested_model);
+    let mut chunk_buf = [0u8; 8192];
+
+    while matches!(verdict, ServedModelCheck::None) && body_buf.len() < MAX_SNIFF_BYTES {
+        let to_read = (MAX_SNIFF_BYTES - body_buf.len()).min(chunk_buf.len());
+        let n = upstream
+            .read(&mut chunk_buf[..to_read])
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        body_buf.extend_from_slice(&chunk_buf[..n]);
+        verdict = inspect_served_models(&body_buf, is_chunked, requested_model);
+    }
+
+    Ok(PendingResponse {
+        upstream,
+        headers,
+        body: body_buf,
+        is_chunked,
+        verdict: Some(verdict),
+    })
 }
 
 struct ParsedHttpRequest {
@@ -1313,7 +1378,7 @@ fn generate_ephemeral_ca_and_leaf(dns_names: &[String]) -> Result<EphemeralCertB
 
     let now = chrono::Utc::now();
     let not_before = format_utc_time(now - chrono::Duration::hours(1));
-    let not_after = format_utc_time(now + chrono::Duration::hours(24));
+    let not_after = format_utc_time(now + chrono::Duration::hours(CERT_HOURS));
 
     let sig_alg = der_sequence(&[der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])]);
 
@@ -1518,9 +1583,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    enum MockReply {
+        Model(&'static str),
+        Burst(Arc<tokio::sync::Barrier>),
+        Stall {
+            headers: tokio::sync::oneshot::Sender<()>,
+            closed: tokio::sync::oneshot::Sender<()>,
+        },
+    }
+
     async fn spawn_mock_upstream(
         host: &str,
-        served_models: Arc<Mutex<Vec<String>>>,
+        replies: Vec<MockReply>,
     ) -> (
         SocketAddr,
         CertificateDer<'static>,
@@ -1539,6 +1613,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        let served_models = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let acc = acceptor.clone();
@@ -1550,14 +1625,30 @@ mod tests {
                     let Ok(Some(_req)) = read_http_request(&mut tls).await else {
                         return;
                     };
-                    let model = {
-                        let mut q = queue.lock().unwrap();
-                        if q.len() > 1 {
-                            q.remove(0)
-                        } else {
-                            q.first()
-                                .cloned()
-                                .unwrap_or_else(|| "gemini-4-neon".to_owned())
+                    let reply = queue
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("unexpected request");
+                    let model = match reply {
+                        MockReply::Model(model) => model,
+                        MockReply::Burst(barrier) => {
+                            tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                                .await
+                                .unwrap();
+                            "gemini-4-neon"
+                        }
+                        MockReply::Stall { headers, closed } => {
+                            tls.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ",
+                            )
+                            .await
+                            .unwrap();
+                            tls.flush().await.unwrap();
+                            headers.send(()).unwrap();
+                            assert!(!matches!(tls.read(&mut [0; 1]).await, Ok(1..)));
+                            closed.send(()).unwrap();
+                            return;
                         }
                     };
                     let frame = format!(
@@ -1629,18 +1720,107 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn guard_retires_listener_before_trust_expires() {
+        let mut guard = start_guard(GuardConfig::default()).await.unwrap();
+        let margin = Duration::from_secs(300);
+        let lifetime = Duration::from_secs(24 * 60 * 60);
+        tokio::time::advance(lifetime - margin - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!guard.task.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), &mut guard.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(TcpStream::connect(guard.addr).await.is_err());
+        let bundle_path = guard.ca_bundle_path.clone();
+        drop(guard);
+        assert!(!bundle_path.exists());
+    }
+
+    #[tokio::test]
+    async fn guard_bounds_stalled_verification_and_cancels_abandoned_upstream() {
+        let host = "daily-cloudcode-pa.googleapis.com";
+        let (sent, headers) = tokio::sync::oneshot::channel();
+        let (closed, disconnected) = tokio::sync::oneshot::channel();
+        let (sent_again, headers_again) = tokio::sync::oneshot::channel();
+        let (closed_again, disconnected_again) = tokio::sync::oneshot::channel();
+        let replies = vec![
+            MockReply::Stall {
+                headers: sent,
+                closed,
+            },
+            MockReply::Model("gemini-4-neon"),
+            MockReply::Stall {
+                headers: sent_again,
+                closed: closed_again,
+            },
+        ];
+        let (addr, cert, server) = spawn_mock_upstream(host, replies).await;
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let guard = start_guard(GuardConfig {
+            upstream_override: Some(addr),
+            upstream_roots: Some(Arc::new(roots)),
+            ..GuardConfig::default()
+        })
+        .await
+        .unwrap();
+        let request = || {
+            send_via_proxy(
+                guard.addr,
+                decode_pem_cert(&guard.cert_pem),
+                host,
+                "gemini-4-neon-high",
+            )
+        };
+        let limit = Duration::from_secs(10);
+        let pending = tokio::spawn(request());
+        tokio::time::timeout(limit, headers).await.unwrap().unwrap();
+        let (status, _) = tokio::time::timeout(limit, request()).await.unwrap();
+        assert_eq!(status, 200);
+        assert!(!pending.is_finished());
+        tokio::time::pause();
+        tokio::time::advance(VERDICT_TIMEOUT).await;
+        tokio::time::resume();
+        let (status, body) = tokio::time::timeout(limit, pending).await.unwrap().unwrap();
+        assert_eq!(status, 400);
+        assert!(body.contains("Model response unverified: unverified(verification_timeout)"));
+        assert!(!body.contains("data: "));
+        tokio::time::timeout(limit, disconnected)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let abandoned = tokio::spawn(request());
+        tokio::time::timeout(limit, headers_again)
+            .await
+            .unwrap()
+            .unwrap();
+        abandoned.abort();
+        assert!(abandoned.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(limit, disconnected_again)
+            .await
+            .unwrap()
+            .unwrap();
+        guard.shutdown().await;
+        server.abort();
+    }
+
     #[tokio::test]
     async fn guard_rejects_silent_flash_lite_downgrade_and_preserves_parallel_swarm() {
         let host = "daily-cloudcode-pa.googleapis.com";
-        let queue = Arc::new(Mutex::new(vec![
-            "gemini-4-neon".to_owned(),
-            "3.1-flash-lite-05-2026".to_owned(),
-            "3.1-flash-lite-05-2026".to_owned(),
-            "3.1-flash-lite-05-2026".to_owned(),
-            "gemini-4-neon".to_owned(),
-        ]));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut replies = vec![
+            MockReply::Model("gemini-4-neon"),
+            MockReply::Model("3.1-flash-lite-05-2026"),
+            MockReply::Model("3.1-flash-lite-05-2026"),
+            MockReply::Model("3.1-flash-lite-05-2026"),
+        ];
+        replies.extend((0..8).map(|_| MockReply::Burst(Arc::clone(&barrier))));
         let (upstream_addr, upstream_cert, upstream_task) =
-            spawn_mock_upstream(host, Arc::clone(&queue)).await;
+            spawn_mock_upstream(host, replies).await;
         let mut upstream_roots = RootCertStore::empty();
         upstream_roots.add(upstream_cert).unwrap();
 
@@ -1935,7 +2115,11 @@ mod tests {
         )
         .await;
         assert_eq!(s, 400, "absent request model must fail closed: {b}");
-        assert!(b.contains("unverified(missing_request_model)"), "{b}");
+        assert!(
+            b.contains("Model request unverified: unverified(missing_request_model)"),
+            "{b}"
+        );
+        assert!(!b.contains("downgrade rejected"));
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
 
         // 2. Malformed generation request body -> blocked before upstream (0 upstream hits).
@@ -1954,7 +2138,11 @@ mod tests {
         let (s, b) =
             send_via_proxy(guard.addr, guard_cert.clone(), host, "gemini-4-neon-high").await;
         assert_eq!(s, 400, "absent modelVersion must fail closed: {b}");
-        assert!(b.contains("unverified(missing_model_version)"), "{b}");
+        assert!(
+            b.contains("Model response unverified: unverified(missing_model_version)"),
+            "{b}"
+        );
+        assert!(!b.contains("downgrade rejected"));
         assert!(!b.contains("SECRET_UNVERIFIED_OUTPUT"), "{b}");
 
         // 4. 200 OK response with malformed SSE JSON -> fail closed, zero unverified body released.

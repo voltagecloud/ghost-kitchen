@@ -100,13 +100,13 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
         None => error.to_string(),
     };
     let data = error.get("data").filter(|data| !data.is_null()).cloned();
-    if let Some((requested, served)) = parse_downgrade_rejection_text(&message).or_else(|| {
+    if let Some(rejection) = model_rejection(&message).or_else(|| {
         data.as_ref()
             .and_then(|d| d.get("message"))
             .and_then(|m| m.as_str())
-            .and_then(parse_downgrade_rejection_text)
+            .and_then(model_rejection)
     }) {
-        return AcpError::ModelDowngrade { requested, served };
+        return rejection;
     }
     AcpError::AgentError {
         code,
@@ -391,6 +391,39 @@ pub(crate) fn model_version_matches(requested: &str, served: &str) -> bool {
     false
 }
 
+// An echoed selection is not evidence against a conflicting served version.
+// Ignore empty and non-string fields independently, including null aliases.
+fn conflicting_model<'a>(value: &'a serde_json::Value, requested: &str) -> Option<&'a str> {
+    [
+        "/_meta/modelVersion",
+        "/_meta/model_version",
+        "/_meta/model",
+        "/modelVersion",
+        "/model_version",
+        "/model",
+    ]
+    .into_iter()
+    .filter_map(|key| value.pointer(key)?.as_str())
+    .map(str::trim)
+    .find(|served| !served.is_empty() && !model_version_matches(requested, served))
+}
+
+fn model_rejection(text: &str) -> Option<AcpError> {
+    let lower = text.to_ascii_lowercase();
+    // Also accept the earlier guard's wrapped unverified markers.
+    if lower.contains("model request unverified:")
+        || lower.contains("upstream served unverified(blocked_before_upstream)")
+    {
+        return Some(AcpError::ModelRequestUnverified);
+    }
+    if lower.contains("model response unverified:") || lower.contains("upstream served unverified(")
+    {
+        return Some(AcpError::ModelResponseUnverified);
+    }
+    let (requested, served) = parse_downgrade_rejection_text(text)?;
+    Some(AcpError::ModelDowngrade { requested, served })
+}
+
 /// Extract `(requested, served)` from a `gemini-guard` (transient attempt or
 /// terminal) or upstream downgrade rejection message.
 fn parse_downgrade_rejection_text(text: &str) -> Option<(String, String)> {
@@ -479,14 +512,13 @@ fn extract_agy_warning_text(message: &str) -> Option<&str> {
 
 fn agy_downgrade_error(message: &str) -> Option<AcpError> {
     let text = extract_agy_warning_text(message)?;
-    let (requested, served) = parse_downgrade_rejection_text(text)?;
-    Some(AcpError::ModelDowngrade { requested, served })
+    model_rejection(text)
 }
 
 fn agy_limit_error(message: &str) -> Option<AcpError> {
     let text = extract_agy_warning_text(message)?;
-    if let Some((requested, served)) = parse_downgrade_rejection_text(text) {
-        return Some(AcpError::ModelDowngrade { requested, served });
+    if let Some(error) = model_rejection(text) {
+        return Some(error);
     }
     crate::account_limit::AccountLimit::from_text(text)?;
     Some(AcpError::AgyQuotaNotice(text.to_owned()))
@@ -2588,6 +2620,26 @@ impl AcpClient {
         Ok(())
     }
 
+    pub(crate) fn retain_session_models(&mut self, live: &std::collections::HashSet<&str>) {
+        self.session_models
+            .retain(|id, _| live.contains(id.as_str()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_model(&mut self, id: &str, selection: &serde_json::Value) {
+        self.record_session_new_model_state(id, selection);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_model_count(&self) -> usize {
+        self.session_models.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_model(&self, id: &str) -> Option<&str> {
+        self.session_models.get(id)?.accepted_model.as_deref()
+    }
+
     fn record_session_new_model_state(&mut self, session_id: &str, result: &serde_json::Value) {
         let model_options = extract_model_config_options(result);
         let mut model_config_ids = Vec::new();
@@ -2791,27 +2843,11 @@ impl AcpClient {
         if self.turn_model_downgrade.is_some() {
             return;
         }
-        let observed = update
-            .pointer("/_meta/modelVersion")
-            .or_else(|| update.pointer("/_meta/model_version"))
-            .or_else(|| update.pointer("/_meta/model"))
-            .or_else(|| update.get("modelVersion"))
-            .or_else(|| update.get("model_version"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(served) = observed {
-            if !model_version_matches(requested, served) {
-                tracing::warn!(
-                    target: "acp::model",
-                    session_id = %active_session_id,
-                    %requested,
-                    %served,
-                    "session/update reported silent upstream model downgrade"
-                );
-                self.turn_model_downgrade = Some((requested.to_owned(), served.to_owned()));
-                return;
-            }
+        if let Some(served) = conflicting_model(update, requested) {
+            tracing::warn!(target: "acp::model", session_id = %active_session_id, %requested, %served,
+                "session/update reported silent upstream model downgrade");
+            self.turn_model_downgrade = Some((requested.to_owned(), served.to_owned()));
+            return;
         }
         if update_type == "config_option_update" {
             if let Some(options) = update.get("configOptions").and_then(|v| v.as_array()) {
@@ -2876,23 +2912,11 @@ impl AcpClient {
                 .get(session_id)
                 .and_then(|s| s.accepted_model.as_deref())
             {
-                let observed = result
-                    .pointer("/_meta/modelVersion")
-                    .or_else(|| result.pointer("/_meta/model_version"))
-                    .or_else(|| result.pointer("/_meta/model"))
-                    .or_else(|| result.get("modelVersion"))
-                    .or_else(|| result.get("model_version"))
-                    .or_else(|| result.get("model"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(served) = observed {
-                    if !model_version_matches(requested, served) {
-                        return Err(AcpError::ModelDowngrade {
-                            requested: requested.to_owned(),
-                            served: served.to_owned(),
-                        });
-                    }
+                if let Some(served) = conflicting_model(result, requested) {
+                    return Err(AcpError::ModelDowngrade {
+                        requested: requested.to_owned(),
+                        served: served.to_owned(),
+                    });
                 }
             }
             if let Some(message) = self.agy_last_message.as_ref() {
@@ -5748,6 +5772,27 @@ sleep 1"#,
             "gemini-4-neon",
             "gemini-4-neon-lite"
         ));
+    }
+
+    #[test]
+    fn guard_rejections_distinguish_unverified_requests_and_responses() {
+        for (message, before_upstream) in [
+            ("Model request unverified: unverified(missing_request_model)", true),
+            ("Model response unverified: unverified(missing_model_version)", false),
+            ("Silent model downgrade rejected: requested unverified(missing_request_model), upstream served unverified(blocked_before_upstream)", true),
+            ("Silent model downgrade rejected: requested neon, upstream served unverified(malformed_response)", false),
+        ] {
+            let warning = format!("⚠ FAILED_PRECONDITION: {message}");
+            for error in [
+                agent_error_from_json(&serde_json::json!({"message":message})),
+                agent_error_from_json(&serde_json::json!({"message":"failed","data":{"message":message}})),
+                agy_limit_error(&warning).unwrap(),
+                agy_downgrade_error(&warning).unwrap(),
+            ] {
+                assert!(matches!((before_upstream, error),
+                    (true, AcpError::ModelRequestUnverified) | (false, AcpError::ModelResponseUnverified)));
+            }
+        }
     }
 
     #[tokio::test]

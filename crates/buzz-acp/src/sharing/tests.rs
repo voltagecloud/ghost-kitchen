@@ -1307,6 +1307,19 @@ async fn wake_hold_carry_removes_in_flight_entry_and_attributions_are_capped() {
 #[tokio::test]
 async fn direct_cancelled_and_downgraded_turns_preserve_wake_hold_job_ack_notice_count_and_next_clean_turn(
 ) {
+    let downgrade = r#""modelVersion":"3.1-flash-lite-05-2026""#;
+    let echoed = r#""_meta":{"model":"gemini-4-neon-high"}"#;
+    let null = r#""_meta":{"modelVersion":null}"#;
+    for mode in [
+        crate::config::DedupMode::Queue,
+        crate::config::DedupMode::Drop,
+    ] {
+        assert_direct_model_failure(mode, &format!("{echoed},{downgrade}"), null).await;
+        assert_direct_model_failure(mode, echoed, &format!("{null},{downgrade}")).await;
+    }
+}
+
+async fn assert_direct_model_failure(mode: crate::config::DedupMode, update: &str, terminal: &str) {
     use axum::{routing::post, Json, Router};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1418,8 +1431,8 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Needs you: cancelled partial"}}}}\n' "$sess"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
       elif [ "$turn" -eq 2 ]; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Needs you: downgraded partial"},"_meta":{"modelVersion":"3.1-flash-lite-05-2026"}}}}\n' "$sess"
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Needs you: downgraded partial"},UPDATE_FIELDS}}}\n' "$sess"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens",TERMINAL_FIELDS}}\n' "$id"
       else
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Needs you: clean follow-up decision"},"_meta":{"modelVersion":"gemini-4-neon"}}}}\n' "$sess"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
@@ -1428,10 +1441,12 @@ while IFS= read -r line; do
   esac
 done
 "#;
-    let acp =
-        crate::acp::AcpClient::spawn("bash", &["-c".to_string(), script.to_string()], &[], false)
-            .await
-            .expect("spawn ACP script");
+    let script = script
+        .replace("UPDATE_FIELDS", update)
+        .replace("TERMINAL_FIELDS", terminal);
+    let acp = crate::acp::AcpClient::spawn("bash", &["-c".to_string(), script], &[], false)
+        .await
+        .expect("spawn ACP script");
     let mut agent = crate::pool::OwnedAgent {
         index: 0,
         acp,
@@ -1471,7 +1486,7 @@ done
         ctx.sharing = Some(Arc::new(client.clone()));
         ctx.callback_scope = Some(callback_scope.clone());
         ctx.progress = Some(progress);
-        ctx.dedup_mode = crate::config::DedupMode::Queue;
+        ctx.dedup_mode = mode;
         Arc::new(ctx)
     };
 
@@ -1621,7 +1636,7 @@ done
             in_flight_lease: None,
         },
     );
-    let mut queue = crate::queue::EventQueue::new(crate::config::DedupMode::Queue);
+    let mut queue = crate::queue::EventQueue::new(mode);
     let mut cfg = crate::error_outcome_emission_tests::test_config();
     cfg.exit_after_inactivity_secs = 900;
     let mut crash_history = vec![crate::SlotCircuit {
@@ -1671,6 +1686,15 @@ done
             sent[0]
         );
     }
+
+    assert!(
+        !directory
+            .path()
+            .join("outbox")
+            .join(format!("{}.json", completion_downgrade.id))
+            .exists(),
+        "the same wake must not also get an unknown-outcome notice"
+    );
 
     // ── Turn 3: Next clean turn on the returned healthy agent succeeds & acknowledges everything ──
     let returned_agent = pool.agents_mut()[0]
@@ -1749,6 +1773,11 @@ done
 #[tokio::test]
 async fn contradictory_switches_and_idle_rpc_error_downgrade_fail_closed_through_real_callers_with_zero_replay_and_next_clean_turn(
 ) {
+    assert_switch_and_idle_failure(crate::config::DedupMode::Queue).await;
+    assert_switch_and_idle_failure(crate::config::DedupMode::Drop).await;
+}
+
+async fn assert_switch_and_idle_failure(mode: crate::config::DedupMode) {
     use axum::{routing::post, Json, Router};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1856,7 +1885,7 @@ async fn contradictory_switches_and_idle_rpc_error_downgrade_fail_closed_through
         ctx.sharing = Some(Arc::new(client.clone()));
         ctx.callback_scope = Some(callback_scope.clone());
         ctx.progress = progress;
-        ctx.dedup_mode = crate::config::DedupMode::Queue;
+        ctx.dedup_mode = mode;
         Arc::new(ctx)
     };
 
@@ -1880,7 +1909,7 @@ async fn contradictory_switches_and_idle_rpc_error_downgrade_fail_closed_through
                     in_flight_lease: None,
                 },
             );
-            let mut queue = crate::queue::EventQueue::new(crate::config::DedupMode::Queue);
+            let mut queue = crate::queue::EventQueue::new(mode);
             let mut cfg = crate::error_outcome_emission_tests::test_config();
             cfg.exit_after_inactivity_secs = 900;
             let mut crash_history = vec![crate::SlotCircuit {
@@ -1960,6 +1989,7 @@ done"#,
     )
     .await;
     let res_cfg = rx_cfg.recv().await.unwrap();
+    assert_eq!(res_cfg.agent.acp.tracked_model_count(), 0, "setup failed");
     assert!(matches!(
         res_cfg.outcome,
         crate::pool::PromptOutcome::Error(crate::acp::AcpError::ModelDowngrade {
@@ -2181,6 +2211,10 @@ done"#;
     let comp_idle = peer_completion(&client, &root, &peer);
     let wake_idle_key = client.wake_key(&comp_idle).unwrap().0;
     let job_idle = format!("job-{}", "b".repeat(32));
+    let idle_notice = directory
+        .path()
+        .join("outbox")
+        .join(format!("{}.json", comp_idle.id));
     let mut batch_idle = wake_batch(&client, vec![comp_idle]);
     batch_idle.scope = scope.clone();
     batch_idle.events.push(make_job_event(&job_idle));
@@ -2206,6 +2240,7 @@ done"#;
         }) if requested == "gemini-4-neon-high" && served == "3.1-flash-lite-05-2026"
     ));
     assert!(!res_idle.agent.state.sessions.contains_key(&scope));
+    assert_eq!(res_idle.agent.acp.tracked_model_count(), 0);
     assert!(!callback_dir
         .path()
         .join(format!("{job_idle}.acknowledged"))
@@ -2251,6 +2286,11 @@ done"#;
         notices.lock().unwrap().len(),
         2,
         "expected exactly 1 new notice (total 2)"
+    );
+
+    assert!(
+        !idle_notice.exists(),
+        "idle drain must not also post an unknown-outcome notice"
     );
 
     // Next clean turn on returned agent succeeds and acknowledges both WakeHold & job_notifications.

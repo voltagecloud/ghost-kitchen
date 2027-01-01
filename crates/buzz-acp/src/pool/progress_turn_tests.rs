@@ -194,7 +194,18 @@ async fn non_ascii_decision_posts_needs_you() {
 
 #[tokio::test]
 async fn downgrade_on_max_tokens_and_max_turn_requests_blocks_progress_finish_and_delivery_ack() {
-    for stop_reason in ["max_tokens", "max_turn_requests"] {
+    let echoed =
+        r#","_meta":{"model":"gemini-4-neon-high"},"modelVersion":"3.1-flash-lite-05-2026""#;
+    let null_first = r#","_meta":{"modelVersion":null,"model_version":"3.1-flash-lite-05-2026"}"#;
+    let mismatch = r#","_meta":{"modelVersion":"3.1-flash-lite-05-2026"}"#;
+    for (stop_reason, update_fields, terminal_fields) in [
+        ("max_tokens", mismatch, ""),
+        ("max_turn_requests", mismatch, ""),
+        ("end_turn", echoed, ""),
+        ("end_turn", null_first, ""),
+        ("end_turn", "", echoed),
+        ("end_turn", "", null_first),
+    ] {
         let mut fixture = crate::progress::tests::Fixture::new(Ok(true));
         let event = EventBuilder::new(Kind::Custom(9), "please inspect")
             .sign_with_keys(&Keys::generate())
@@ -214,8 +225,8 @@ async fn downgrade_on_max_tokens_and_max_turn_requests_blocks_progress_finish_an
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"configId":"primary-model","category":"model","currentValue":"gemini-4-neon-high"}}]}}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"live-session","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Needs you: downgraded partial output"}},"_meta":{{"modelVersion":"3.1-flash-lite-05-2026"}}}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"{stop_reason}"}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"live-session","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Needs you: downgraded partial output"}}{update_fields}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"{stop_reason}"{terminal_fields}}}}}\n' "$id"
       ;;
   esac
 done"#

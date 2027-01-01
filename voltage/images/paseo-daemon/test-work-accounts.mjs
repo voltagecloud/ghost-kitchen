@@ -374,6 +374,29 @@ if (args[0] === "acp") process.exit(0);
 setInterval(() => {}, 1000);
 `);
   await chmod(geminiFake, 0o755);
+  const guardFake = path.join(temporary, "fake-guard.mjs");
+  await writeFile(guardFake, `#!${process.execPath}
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+writeFileSync(process.env.FAKE_REPORT + ".guard", JSON.stringify(args));
+if (args[0] !== "gemini-guard" || args[1] !== "--") process.exit(64);
+const stopped = new Promise((resolve) => process.once("SIGTERM", () => {
+  writeFileSync(process.env.FAKE_REPORT + ".guard-stop", "stopped");
+  resolve();
+}));
+const child = spawn(args[2], args.slice(3), { stdio: "inherit" });
+const code = await new Promise((resolve) => child.once("exit", resolve));
+if (args.includes("wait")) {
+  // Group termination can deliver child exit and SIGTERM in either order.
+  const deadline = setTimeout(() => process.exit(1), 1000);
+  await stopped;
+  clearTimeout(deadline);
+}
+process.exit(code ?? 1);
+`);
+  await chmod(guardFake, 0o755);
+  const wrappedBinaries = { ...binaries, gemini: geminiFake, geminiGuard: guardFake };
   await writeFile(accountsFile, file([gemini], 2));
   await rm(report, { force: true });
   const geminiEnv = {
@@ -384,10 +407,12 @@ setInterval(() => {}, 1000);
   };
   const gemRes = await run([gemini.id, "gemini"], {
     env: geminiEnv,
-    binaries: { ...binaries, gemini: geminiFake },
+    binaries: wrappedBinaries,
     geminiRoot,
   }).result;
   assert.deepEqual(gemRes, { code: 0 });
+  const guardArgs = async () => JSON.parse(await readFile(report + ".guard", "utf8"));
+  assert.deepEqual(await guardArgs(), ["gemini-guard", "--", geminiFake, "acp", "--disable-telemetry"]);
   const gemInfo = await reported();
   assert.deepEqual(gemInfo.args, ["acp", "--disable-telemetry"], "defaults to agy acp --disable-telemetry");
   assert.equal(gemInfo.homeMode, 0o700);
@@ -412,12 +437,14 @@ setInterval(() => {}, 1000);
   await rm(report, { force: true });
   const gemLive = run([gemini.id, "gemini", "wait"], {
     env: geminiEnv,
-    binaries: { ...binaries, gemini: geminiFake },
+    binaries: wrappedBinaries,
     geminiRoot,
   });
   await until(() => exists(report));
   await writeFile(accountsFile, file([], 2));
   assert.deepEqual(await gemLive.result, { code: EXIT_REVOKED });
+  assert.deepEqual(await guardArgs(), ["gemini-guard", "--", geminiFake, "wait"]);
+  assert.equal(await readFile(report + ".guard-stop", "utf8"), "stopped");
   assert.deepEqual(await readdir(geminiRoot), [], "revoked Gemini cleans up temp HOME");
 
   console.log("PASS work account launcher: Claude, Codex (token & broker grant), Gemini, refusals, signals, revocation and SIGKILL fallback");

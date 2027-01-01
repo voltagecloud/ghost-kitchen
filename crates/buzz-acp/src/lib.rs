@@ -6366,6 +6366,8 @@ fn dispatch_pending(
                 || queue.is_scope_in_flight(candidate)
         });
 
+        agent.prune_session_models();
+
         // The prompt task records how it routed replies, for the
         // native-steer guard (`EventQueue::in_flight_accepts_steer`).
         let prompt_routing = queue.in_flight_prompt_routing(&scope).unwrap_or_default();
@@ -6819,6 +6821,16 @@ fn handle_prompt_result(
                     to require. Update the agent runtime or change its permission mode."
                     .to_string();
                 spawn_failure_notice(rest_client, &batch, content);
+            } else if let PromptOutcome::Error(acp::AcpError::ModelRequestUnverified) =
+                result.outcome
+            {
+                spawn_failure_notice(rest_client, &batch,
+                    "⚠️ I couldn't verify the requested model. The request was blocked before it reached the provider. Select a specific model and re-send.".into());
+            } else if let PromptOutcome::Error(acp::AcpError::ModelResponseUnverified) =
+                result.outcome
+            {
+                spawn_failure_notice(rest_client, &batch,
+                    "⚠️ I withheld the response because I couldn't verify which model the provider used. Check the model settings before re-sending.".into());
             } else if let PromptOutcome::Error(acp::AcpError::ModelDowngrade {
                 ref requested,
                 ref served,
@@ -16330,6 +16342,19 @@ mod error_outcome_emission_tests {
 
     #[tokio::test]
     async fn model_downgrade_dead_letters_and_posts_notice_without_replay() {
+        for error in [
+            acp::AcpError::ModelDowngrade {
+                requested: "gemini-4-neon-high".into(),
+                served: "3.1-flash-lite-05-2026".into(),
+            },
+            acp::AcpError::ModelRequestUnverified,
+            acp::AcpError::ModelResponseUnverified,
+        ] {
+            assert_model_notice(error).await;
+        }
+    }
+
+    async fn assert_model_notice(error: acp::AcpError) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -16405,14 +16430,16 @@ mod error_outcome_emission_tests {
         }];
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
+        let expected = match error {
+            acp::AcpError::ModelRequestUnverified => Some("blocked before it reached the provider"),
+            acp::AcpError::ModelResponseUnverified => Some("withheld the response"),
+            _ => None,
+        };
         let result = PromptResult {
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "downgrade-turn".to_string(),
-            outcome: PromptOutcome::Error(acp::AcpError::ModelDowngrade {
-                requested: "gemini-4-neon-high".into(),
-                served: "3.1-flash-lite-05-2026".into(),
-            }),
+            outcome: PromptOutcome::Error(error),
             batch: Some(batch),
         };
         let action = handle_prompt_result(
@@ -16447,10 +16474,15 @@ mod error_outcome_emission_tests {
             .await
             .expect("notice timeout")
             .expect("notice posted");
-        assert!(
-            posted.contains("gemini-4-neon-high") && posted.contains("3.1-flash-lite-05-2026"),
-            "failure notice must identify requested and served models: {posted}"
-        );
+        if let Some(message) = expected {
+            assert!(posted.contains(message), "{posted}");
+            assert!(!posted.contains("downgraded"), "{posted}");
+        } else {
+            assert!(
+                posted.contains("gemini-4-neon-high") && posted.contains("3.1-flash-lite-05-2026"),
+                "failure notice must identify requested and served models: {posted}"
+            );
+        }
         server.abort();
     }
 

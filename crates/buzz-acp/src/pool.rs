@@ -485,6 +485,19 @@ fn session_new_system_prompt<'a>(
 }
 
 impl OwnedAgent {
+    // The pool owns session lifetimes. Discard failed setup and retired
+    // sessions without evicting a live sibling or the heartbeat selection.
+    pub(crate) fn prune_session_models(&mut self) {
+        let live = self
+            .state
+            .sessions
+            .values()
+            .chain(&self.state.heartbeat_session)
+            .map(String::as_str)
+            .collect();
+        self.acp.retain_session_models(&live);
+    }
+
     pub(crate) fn has_system_prompt_support(&self) -> bool {
         has_system_prompt_support(
             self.protocol_version,
@@ -537,7 +550,8 @@ pub struct PromptResult {
     /// Identifies the completed turn for observer terminal events.
     pub turn_id: String,
     pub outcome: PromptOutcome,
-    /// Present on failure in Queue mode, for requeue.
+    /// Retains the reply target for terminal model failures in either mode.
+    /// Other failures keep the batch only when eligible for requeue.
     pub batch: Option<FlushBatch>,
 }
 
@@ -1223,6 +1237,7 @@ impl AgentPool {
             self.session_owners.remove(&evicted_scope);
             if let Some(Some(agent)) = self.agents.get_mut(evicted_agent) {
                 agent.state.invalidate_scope(&evicted_scope);
+                agent.prune_session_models();
             }
         }
         generation
@@ -1238,6 +1253,9 @@ impl AgentPool {
         let task_map = &self.task_map;
         for slot in &mut self.agents {
             if let Some(agent) = slot.as_mut() {
+                if agent.state.sessions.len() <= MAX_SESSIONS_PER_AGENT {
+                    continue;
+                }
                 agent.state.evict_idle_scopes(|scope| {
                     held_since.contains_key(scope)
                         || task_map
@@ -1245,6 +1263,7 @@ impl AgentPool {
                             .any(|meta| meta.scope.as_ref() == Some(scope))
                         || is_protected(scope)
                 });
+                agent.prune_session_models();
             }
         }
     }
@@ -1358,6 +1377,7 @@ impl AgentPool {
             );
             agent.state.invalidate_scope(&scope);
         }
+        agent.prune_session_models();
         let live_scopes: HashSet<SessionScope> = agent.state.sessions.keys().cloned().collect();
         agent
             .state
@@ -1610,6 +1630,7 @@ impl AgentPool {
             if let Some(agent) = slot.as_mut() {
                 // Channel-wide: clears every child thread scope for the channel.
                 count += agent.state.invalidate_channel(&channel_id);
+                agent.prune_session_models();
             }
         }
         // Drop every scope-owner entry for this channel so the directory does
@@ -1637,6 +1658,7 @@ impl AgentPool {
         for slot in &mut self.agents {
             if let Some(agent) = slot.as_mut() {
                 if agent.state.invalidate_scope(scope) {
+                    agent.prune_session_models();
                     count += 1;
                 }
             }
@@ -1728,6 +1750,7 @@ impl AgentPool {
         // turn's session creation emits a late frame the Desktop can match.
         agent.desired_model_request_id = request_id;
         agent.state.invalidate_scope(&scope);
+        agent.prune_session_models();
         self.session_owners.remove(&scope);
         self.held_since.remove(&scope);
         IdleSwitchResult::Switched
@@ -1861,6 +1884,7 @@ async fn create_session_and_apply_model(
     agent_core: Option<&str>,
     channel: NewSessionChannelContext<'_>,
 ) -> Result<String, AcpError> {
+    agent.prune_session_models();
     // Build base_prompt + system_prompt + agent core / shared memory + canvas metadata into a
     // single prompt. Standard protocol-v2 agents receive it in `session/new`;
     // Goose receives it through the custom request below. Legacy agents receive
@@ -2030,7 +2054,7 @@ async fn create_session_and_apply_model(
                         });
                         None
                     }
-                    Err(e @ AcpError::ModelDowngrade { .. }) => {
+                    Err(e) if e.is_model_rejection() => {
                         // A busy-path Desktop switch already emitted `sent` and
                         // awaits one correlated terminal frame. Emit `failure`
                         // before propagating the typed downgrade so Desktop does
@@ -2301,10 +2325,10 @@ async fn apply_model_switch(
         // Silent model downgrade reported by an accepted switch response must
         // fail closed immediately — never fall through and prompt on the
         // downgraded session.
-        Ok(Err(e @ AcpError::ModelDowngrade { .. })) => {
+        Ok(Err(e)) if e.is_model_rejection() => {
             tracing::error!(
                 target: "pool::model",
-                "silent model downgrade rejected setting model {desired} via {method_label}: {e}"
+                "model verification failed setting model {desired} via {method_label}: {e}"
             );
             Err(e)
         }
@@ -2409,6 +2433,7 @@ async fn apply_startup_effort(
             );
             Err(e)
         }
+        Ok(Err(e)) if e.is_model_rejection() => Err(e),
         // Application-level rejection (e.g. Json) — agent is fine, uses default effort.
         Ok(Err(e)) => {
             tracing::warn!(
@@ -2477,6 +2502,7 @@ async fn apply_startup_fast_mode(
             );
             Err(e)
         }
+        Ok(Err(e)) if e.is_model_rejection() => Err(e),
         Ok(Err(e)) => {
             tracing::warn!(
                 target: "pool::fast",
@@ -3229,6 +3255,7 @@ pub(crate) async fn run_prompt_task_shared(
                     Err(e) => {
                         // Session creation failed; pending canvas was never committed,
                         // so the next retry will re-fetch a fresh revision.
+                        let batch = error_batch(&ctx, batch, &e);
                         send_prompt_result(
                             liveness_guard,
                             &result_tx,
@@ -3236,7 +3263,7 @@ pub(crate) async fn run_prompt_task_shared(
                             agent,
                             source,
                             PromptOutcome::Error(e),
-                            requeue_batch_arc_if_queue(&ctx, batch),
+                            batch,
                         );
                         return;
                     }
@@ -3442,6 +3469,20 @@ pub(crate) async fn run_prompt_task_shared(
                             );
                             return;
                         }
+                        Err(e) if e.is_model_rejection() => {
+                            agent.state.invalidate(&source);
+                            let batch = error_batch(&ctx, batch, &e);
+                            send_prompt_result(
+                                liveness_guard,
+                                &result_tx,
+                                &turn_id,
+                                agent,
+                                source,
+                                PromptOutcome::Error(e),
+                                batch,
+                            );
+                            return;
+                        }
                         Err(e) => {
                             tracing::error!(
                                 target: "pool::session",
@@ -3486,6 +3527,7 @@ pub(crate) async fn run_prompt_task_shared(
                         "initial_message failed for channel {cid}: {e} — invalidating session"
                     );
                     agent.state.invalidate(&source);
+                    let batch = error_batch(&ctx, batch, &e);
                     send_prompt_result(
                         liveness_guard,
                         &result_tx,
@@ -3493,7 +3535,7 @@ pub(crate) async fn run_prompt_task_shared(
                         agent,
                         source,
                         PromptOutcome::Error(e),
-                        requeue_batch_arc_if_queue(&ctx, batch),
+                        batch,
                     );
                     return;
                 }
@@ -4109,6 +4151,7 @@ pub(crate) async fn run_prompt_task_shared(
         }
     }
 
+    let mut dropped_wakes = None;
     if let (Some(sharing), Some(hold)) = (&ctx.sharing, wake_hold) {
         if prompt_result.is_ok() {
             if sharing.acknowledge_wakes(hold).await.is_err() {
@@ -4127,15 +4170,32 @@ pub(crate) async fn run_prompt_task_shared(
             }
         } else {
             drop(hold);
-            // A requeued batch is reclassified by `prepare_wakes`, which
-            // reports the unknown outcome once. Report here only when the
-            // batch is dropped.
             if let (DedupMode::Drop, Some(pending)) = (ctx.dedup_mode, &batch) {
-                for item in pending.events.iter().chain(&pending.cancelled_events) {
+                dropped_wakes = Some((sharing, pending));
+            }
+        }
+    }
+
+    // In Drop mode an idle drain can still identify a model failure. Do not
+    // also post "unknown" to the same event the terminal notice will answer.
+    // Other shared requests in the batch still need their own disposition.
+    let report_unknown = async |result: &Result<StopReason, AcpError>| {
+        if let Some((sharing, pending)) = dropped_wakes {
+            let notice_target = match result {
+                Err(error) if error.is_model_rejection() => {
+                    pending.events.last().map(|item| item.event.id)
+                }
+                _ => None,
+            };
+            for item in pending.events.iter().chain(&pending.cancelled_events) {
+                if Some(item.event.id) != notice_target {
                     sharing.report_unknown_wake(&item.event).await;
                 }
             }
         }
+    };
+    if !matches!(prompt_result, Err(AcpError::IdleTimeout(_))) {
+        report_unknown(&prompt_result).await;
     }
 
     match prompt_result {
@@ -4238,11 +4298,12 @@ pub(crate) async fn run_prompt_task_shared(
                 "idle timeout ({}s) — cancelling session {session_id}",
                 ctx.idle_timeout.as_secs()
             );
-            match agent
+            let drain = agent
                 .acp
                 .cancel_with_cleanup(&session_id, ctx.idle_timeout)
-                .await
-            {
+                .await;
+            report_unknown(&drain).await;
+            match drain {
                 Ok(stop_reason) => {
                     log_stop_reason(&source, &stop_reason);
                     let usage = agent.acp.take_turn_usage();
@@ -4294,10 +4355,10 @@ pub(crate) async fn run_prompt_task_shared(
                         requeue_batch_arc_if_queue(&ctx, batch),
                     );
                 }
-                Err(e @ AcpError::ModelDowngrade { .. }) => {
+                Err(e) if e.is_model_rejection() => {
                     tracing::error!(
                         target: "pool::prompt",
-                        "silent model downgrade detected during idle-timeout cancel drain: {e} — invalidating session"
+                        "model verification failed during idle-timeout cancel drain: {e} — invalidating session"
                     );
                     agent.state.invalidate(&source);
                     let usage = agent.acp.take_turn_usage();
@@ -4310,6 +4371,7 @@ pub(crate) async fn run_prompt_task_shared(
                         Some(buzz_core::agent_turn_metric::StopReason::Error),
                     )
                     .await;
+                    let batch = error_batch(&ctx, batch, &e);
                     send_prompt_result(
                         liveness_guard,
                         &result_tx,
@@ -4317,7 +4379,7 @@ pub(crate) async fn run_prompt_task_shared(
                         agent,
                         source,
                         PromptOutcome::Error(e),
-                        requeue_batch_arc_if_queue(&ctx, batch),
+                        batch,
                     );
                 }
                 Err(e) => {
@@ -4394,6 +4456,7 @@ pub(crate) async fn run_prompt_task_shared(
                 Some(buzz_core::agent_turn_metric::StopReason::Error),
             )
             .await;
+            let batch = error_batch(&ctx, batch, &e);
             send_prompt_result(
                 liveness_guard,
                 &result_tx,
@@ -4401,7 +4464,7 @@ pub(crate) async fn run_prompt_task_shared(
                 agent,
                 source,
                 PromptOutcome::Error(e),
-                requeue_batch_arc_if_queue(&ctx, batch),
+                batch,
             );
         }
     }
@@ -5903,6 +5966,20 @@ fn resolve_verified_batch_requester(
     candidate.filter(|pk| pk != agent_pubkey)
 }
 
+/// Model failures need the original reply target in both modes. The result
+/// handler consumes that batch for a terminal notice, never for retry.
+fn error_batch(
+    ctx: &PromptContext,
+    batch: Option<Arc<FlushBatch>>,
+    error: &AcpError,
+) -> Option<FlushBatch> {
+    if error.is_model_rejection() {
+        batch.map(Arc::unwrap_or_clone)
+    } else {
+        requeue_batch_arc_if_queue(ctx, batch)
+    }
+}
+
 /// Return the batch for requeue only in Queue mode; drop it in Drop mode.
 #[inline]
 fn requeue_batch_if_queue(ctx: &PromptContext, batch: Option<FlushBatch>) -> Option<FlushBatch> {
@@ -5978,6 +6055,13 @@ fn classify_control_cancel_failure(
     signal: ControlSignal,
     batch: Option<FlushBatch>,
 ) -> ControlCancelFailure {
+    if error.is_model_rejection() {
+        return ControlCancelFailure {
+            outcome: PromptOutcome::Error(error),
+            retry_batch: drop_job_wakes(batch),
+            invalidate_all: false,
+        };
+    }
     let (outcome, invalidate_all) = match error {
         AcpError::AgentExited => (PromptOutcome::AgentExited, true),
         AcpError::IdleTimeout(_) => (PromptOutcome::Timeout(TimeoutKind::Idle), false),
@@ -13024,6 +13108,52 @@ mod model_switch_tests {
     use super::*;
     use crate::acp::AcpClient;
     use tests::make_prompt_context_no_owner;
+
+    #[tokio::test]
+    async fn model_tracking_follows_rotation_eviction_and_live_siblings() {
+        let mut agent = crate::error_outcome_emission_tests::dummy_agent(0).await;
+        let selection = serde_json::json!({
+            "configOptions":[{"category":"model", "configId":"model", "currentValue":"gemini-4-neon-high"}]
+        });
+        let scope = || SessionScope::Conversation {
+            channel_id: Uuid::new_v4(),
+        };
+        let sibling = scope();
+        agent.state.sessions.insert(sibling.clone(), "live".into());
+        agent.acp.seed_model("live", &selection);
+        agent.state.heartbeat_session = Some("heartbeat".into());
+        agent.acp.seed_model("heartbeat", &selection);
+        let mut pool = AgentPool::from_slots(vec![Some(agent)]);
+        let rotating = scope();
+        for n in 0..10 {
+            let agent = pool.agents_mut()[0].as_mut().unwrap();
+            let id = format!("rotate-{n}");
+            agent.acp.seed_model(&id, &selection);
+            agent.state.sessions.insert(rotating.clone(), id);
+            assert_eq!(pool.invalidate_scope_session(&rotating), 1);
+            assert_eq!(
+                pool.agents_mut()[0]
+                    .as_ref()
+                    .unwrap()
+                    .acp
+                    .tracked_model_count(),
+                2
+            );
+        }
+        for n in 0..MAX_SESSIONS_PER_AGENT + 10 {
+            let agent = pool.agents_mut()[0].as_mut().unwrap();
+            let id = format!("idle-{n}");
+            agent.acp.seed_model(&id, &selection);
+            agent.state.sessions.insert(scope(), id);
+            pool.evict_idle_worker_sessions(|s| s == &sibling);
+        }
+        let mut agent = pool.agents_mut()[0].take().unwrap();
+        assert_eq!(agent.acp.tracked_model_count(), MAX_SESSIONS_PER_AGENT + 1);
+        for id in ["live", "heartbeat"] {
+            assert_eq!(agent.acp.tracked_model(id), Some("gemini-4-neon-high"));
+        }
+        agent.acp.shutdown().await;
+    }
 
     /// A protocol-v2 agent with a live `desired_model` override and no startup
     /// effort. `model_overridden` is set so the capture's `modelOverridden`
