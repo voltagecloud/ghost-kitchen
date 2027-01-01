@@ -129,26 +129,60 @@ function geminiAssistant() {
   };
 }
 
-/** The personal assistant entry for `kind` ("claude", "codex", or "gemini"). */
+function grokAssistant() {
+  // Runs pinned `grok agent --always-approve --no-leader stdio` through
+  // work-account-launch.mjs under Paseo's generic ACP adapter (`extends: "acp"`).
+  // Daemon FS/terminal capabilities stay disabled.
+  return {
+    enabled: true,
+    label: "Personal assistant (Grok)",
+    env: {
+      ...blankSecrets(),
+      ORDER_UP_SERVER_API: "",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+      CODEX_ACCESS_TOKEN: "",
+      ANTHROPIC_API_KEY: "",
+      OPENAI_API_KEY: "",
+      CODEX_API_KEY: "",
+      GEMINI_API_KEY: "",
+      GOOGLE_API_KEY: "",
+      AGY_ADC_AUTH: "",
+      ANTIGRAVITY_OAUTH_TOKEN: "",
+      XAI_API_KEY: "",
+      GROK_API_KEY: "",
+      GROK_TOKEN: "",
+      GROK_HOME: "",
+      GROK_AGENT_SECRET: "",
+    },
+    options: {
+      auto_accept: true,
+      supportsMcpServers: true,
+      clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
+    },
+    paseoTools: { enabled: true, disabledTools: [...DISABLED_PASEO_TOOLS] },
+  };
+}
+
+/** The personal assistant entry for `kind` ("claude", "codex", "gemini", or "grok"). */
 export function assistantProvider(kind, policy) {
   if (kind === "claude") return claudeAssistant(policy);
   if (kind === "codex") return codexAssistant(policy);
   if (kind === "gemini") return geminiAssistant(policy);
+  if (kind === "grok") return grokAssistant(policy);
   throw new Error(`unknown assistant provider ${kind}`);
 }
 
 /**
  * The provider entry for one validated work account: its base assistant's
- * entry, derived from the built-in provider (or `"acp"` for Gemini work
- * accounts while base `"antigravity"` stays disabled), launched through the
- * account launcher. The launcher sets the account's credential; the
- * environment overlay blanks all profile tokens, so a failed launch can never
- * use them.
+ * entry, derived from the built-in provider (or `"acp"` for Gemini and Grok
+ * work accounts), launched through the account launcher. The launcher sets the
+ * account's credential; the environment overlay blanks all profile tokens, so a
+ * failed launch can never use them.
  */
 export function workAccountProvider(account, policy) {
   const base = assistantProvider(account.provider, policy);
   return {
-    extends: account.provider === "gemini" ? "acp" : account.provider,
+    extends: account.provider === "gemini" || account.provider === "grok" ? "acp" : account.provider,
     ...base,
     label: workAccountLabel(account),
     command: [NODE, LAUNCHER, account.id, account.provider],

@@ -251,7 +251,7 @@ test("a stored profile accepts a Git name or email alone, as the CLI and manager
   assert.equal(form.action("Run setup").props.disabled, false);
   assert.doesNotMatch(form.text(), /Enter both Git name and email/);
   assert.ok(form.row("Git email · replace"));
-  assert.ok(form.row("14 fields unchanged"));
+  assert.ok(form.row("15 fields unchanged"));
   await form.press("Run setup");
   assert.deepEqual(form.requests[0].credentials, { git_email: "ada-new@example.test" });
 });
@@ -375,7 +375,7 @@ test("stored-profile preview covers separate and paired changes, preserves state
   await form.type("OpenAI Platform API key", "sk_fixture");
   await form.press("Clear", "Paseo via");
   for (const label of [
-    "Agent GitHub token · replace", "Paseo GitHub read token · set", "8 fields unchanged",
+    "Agent GitHub token · replace", "Paseo GitHub read token · set", "9 fields unchanged",
     "OpenAI Platform API key · set",
     "Codex workspace access token · remove", "ChatGPT device sign-in · remove",
     "Paseo read-only via TOML configuration · remove", "Paseo read-only vault token · remove",
@@ -383,7 +383,7 @@ test("stored-profile preview covers separate and paired changes, preserves state
   ]) assert.ok(form.row(label), label);
   assert.ok(form.row("Agent credential changes take effect in new Sandbox sessions. Ask the operator to restart the daemon after changes to its GitHub read token, Claude subscription token, or Codex workspace access token. Mounted daemon via credentials refresh automatically."));
   await form.press("Keep", "Paseo via");
-  assert.ok(form.row("10 fields unchanged"));
+  assert.ok(form.row("11 fields unchanged"));
   assert.equal(form.row("Paseo read-only vault token · remove"), undefined);
 });
 

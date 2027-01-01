@@ -22,6 +22,11 @@ export const agentRuntimes = [
     modelHint: "A model the Antigravity CLI lists with `agy models`. Leave blank for its default.",
   },
   {
+    id: "grok",
+    label: "Grok (Grok Build CLI)",
+    modelHint: "A Grok model ID such as grok-4.6 or grok-4.5. Leave blank for its default.",
+  },
+  {
     id: "buzz-agent",
     label: "Ghost Kitchen agent",
     modelHint: "Required. With an OpenRouter key, an OpenRouter model ID such as qwen/qwen3-coder.",
@@ -76,6 +81,7 @@ export const protectedEnvironmentNames = [
   "PATH",
   "HOME",
   "CODEX_HOME",
+  "GROK_HOME",
   "ENV",
   "BASH_ENV",
   "NODE_OPTIONS",

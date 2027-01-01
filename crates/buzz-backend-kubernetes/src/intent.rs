@@ -99,6 +99,9 @@ pub struct IntentTemplate {
     /// Bind a restart to its selected account without including token material.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_account: Option<String>,
+    /// Bind a restart to its selected Grok account without including token material.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grok_account: Option<String>,
     /// Include the manager's immutable claim identity only for journal mounts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_journal: Option<String>,
@@ -168,6 +171,7 @@ impl IntentTemplate {
             claude_account_shared: false,
             gemini_account: None,
             codex_account: None,
+            grok_account: None,
             job_journal: None,
         }
     }

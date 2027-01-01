@@ -239,6 +239,38 @@ test("Gemini signs in inline via Google authorize link and 1 code field (no term
   } finally { opened.length = 0; mock.timers.reset(); }
 });
 
+test("Grok signs in inline via xAI device link and copyable user_code with Grok-specific hint", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  opened.length = 0;
+  try {
+    const fixture = rpc();
+    const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
+    await fixture.answer("list", store([]));
+    await act(() => view.field("Provider").props.onValueChange("grok"));
+    await act(() => view.action("Add account").props.onPress());
+    const added = account("x", { provider: "grok", alias: "Grok" });
+    await fixture.answer("connect", store([added], { revision: "5" }));
+    assert.deepEqual(fixture.last("setup.provider.connect").input, { targetRevision: "r", account: id("x"), provider: "grok" });
+    await fixture.answer("setup.provider.connect", { account: id("x"), attempt: "pod-grok-1", state: "starting", needs_code: false });
+    await tick();
+    const grokUrl = "https://accounts.x.ai/oauth2/device?user_code=WQZ8-GWWQ";
+    await fixture.answer("setup.provider.connect-status", {
+      account: id("x"), attempt: "pod-grok-1", state: "waiting_for_browser", url: grokUrl, user_code: "WQZ8-GWWQ", needs_code: false,
+    });
+    assert.match(view.text(), /Device code: WQZ8-GWWQ/);
+    assert.match(view.text(), /Open the Grok sign-in page below and enter this code/);
+    assert.doesNotMatch(view.text(), /Open the ChatGPT sign-in page below/);
+    await act(() => view.action("Open Grok sign-in").props.onPress());
+    assert.deepEqual(opened, [grokUrl]);
+    await tick();
+    await fixture.answer("setup.provider.connect-status", { account: id("x"), attempt: "pod-grok-1", state: "ready", needs_code: false });
+    await fixture.answer("list", store([{ ...added, alias: "dev@voltage.cloud", status: "ready" }], { revision: "6" }));
+    assert.match(view.text(), /Grok · dev@voltage\.cloud \(Ready\)/);
+    assert.ok(view.action("Reconnect dev@voltage.cloud"));
+    await view.unmount();
+  } finally { opened.length = 0; mock.timers.reset(); }
+});
+
 test("Claude shows token_expires_at and Renew (also for legacy volume accounts), live statuses, Rename, and Discard", async () => {
   const fixture = rpc();
   const futureReset = Math.floor(Date.now() / 1000) + 3600;
@@ -1181,6 +1213,7 @@ test("ModelPolicyEditor offers listed models and their efforts, keeps unlisted s
     ],
     claude: [{ id: "claude-opus-5-5", description: "Most capable.", efforts: ["low", "high"] }],
     gemini: null,
+    grok: null,
   });
 
   const codex = view.field("Standard · Codex model");

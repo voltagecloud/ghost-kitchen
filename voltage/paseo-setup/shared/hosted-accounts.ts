@@ -7,8 +7,8 @@ import { githubOwner, accountProfile, gatewayPermission, publicKey } from "./con
  * Sandbox manager reports them (`docs/work-account-routing.md`). An account's
  * ID is its only reference, and its alias is a display name.
  */
-export const hostedProviders = [["codex", "Codex"], ["claude", "Claude Code"], ["gemini", "Gemini"]] as const;
-export const hostedProvider = z.enum(["codex", "claude", "gemini"]);
+export const hostedProviders = [["codex", "Codex"], ["claude", "Claude Code"], ["gemini", "Gemini"], ["grok", "Grok"]] as const;
+export const hostedProvider = z.enum(["codex", "claude", "gemini", "grok"]);
 export type HostedProvider = z.infer<typeof hostedProvider>;
 export const providerLabel = (provider: string) => hostedProviders.find(([id]) => id === provider)?.[1] ?? provider;
 export const maxRoutes = 8;
@@ -39,6 +39,7 @@ export const levelSpec = z.object({
   claude: providerTarget.optional(),
   codex: providerTarget.optional(),
   gemini: providerTarget.optional(),
+  grok: providerTarget.optional(),
 }).strict();
 export type LevelSpec = z.infer<typeof levelSpec>;
 
@@ -68,6 +69,7 @@ export const providerModels = z.object({
   codex: z.array(providerModel).max(64).nullable(),
   claude: z.array(providerModel).max(64).nullable(),
   gemini: z.array(providerModel).max(64).nullable(),
+  grok: z.array(providerModel).max(64).nullable(),
 }).strict();
 export type ProviderModels = z.infer<typeof providerModels>;
 
@@ -79,11 +81,13 @@ export const defaultModelPolicy: ModelPolicy = {
       claude: { model: "claude-sonnet-4-6", effort: "medium" },
       codex: { model: "gpt-5.4", effort: "medium" },
       gemini: { model: "gemini-2.5-pro", effort: "medium" },
+      grok: { model: "grok-4.6", effort: "medium" },
     },
     deep: {
       claude: { model: "claude-opus-4-6", effort: "high" },
       codex: { model: "gpt-5.4", effort: "high" },
       gemini: { model: "gemini-2.5-pro", effort: "high" },
+      grok: { model: "grok-4.6", effort: "high" },
     },
   },
 };

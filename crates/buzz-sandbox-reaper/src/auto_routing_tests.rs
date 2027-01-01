@@ -36,6 +36,7 @@ fn account(c: char, provider: &str, status: Status) -> Stored {
         status,
         created_at: 1,
         gemini_login: None,
+        grok_login: None,
         codex_worker: (provider == "codex" && status == Status::Ready).then(|| {
             crate::work_accounts::CodexWorker::Active(
                 serde_json::from_value(json!("at-fixture")).unwrap(),

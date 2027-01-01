@@ -625,7 +625,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
           {(enrolled || enrollmentUnknown) && <SettingsCard>
             <SettingsAction
               label={day2Ready ? "Rotate GitHub, 1Password, daemon read-only, or Developer profile API keys" : "Enrollment, renewal, and write-only credentials"}
-              hint={day2Ready ? "Multi-account Claude, Codex, and Gemini subscriptions live in the Accounts section on this page." : undefined}
+              hint={day2Ready ? "Multi-account Claude, Codex, Gemini, and Grok subscriptions live in the Accounts section on this page." : undefined}
               actionLabel={credentialsOpen ? "Hide enrollment and credentials" : "Edit enrollment and credentials"}
               disabled={disabled || current.loginRunning || current.loginReady}
               onPress={() => setCredentialsOpen(value => !value)} />
@@ -679,7 +679,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
                 : "Connect a subscription or API key now or add one later."}
               actionLabel={day2Ready ? "Edit API keys & model credentials" : "Add model credentials"} disabled={disabled} onPress={() => setModelOptions(true)} /> : <>
             <Text accessibilityRole="header" style={textStyle}>Optional model credentials</Text>
-            {enrolled && <SettingsRow label="Developer profile fallback: agents only use these API keys or tokens when Automatic routing is set to Developer profile. Use the Accounts section on this page for multi-account Claude, Codex, or Gemini subscriptions." />}
+            {enrolled && <SettingsRow label="Developer profile fallback: agents only use these API keys or tokens when Automatic routing is set to Developer profile. Use the Accounts section on this page for multi-account Claude, Codex, Gemini, or Grok subscriptions." />}
             <SettingsRow label="You can finish setup without model credentials and add them later. Choose a Claude subscription token or an Anthropic API key. For OpenAI, choose a Codex workspace access token, an OpenAI Platform API key, or ChatGPT device sign-in. Switching replaces the previous credential for that provider." />
             <SettingsRow label="Get a Claude subscription token through Claude Code’s setup-token action on a trusted host. For browser-only setup, use an Anthropic API key." />
             {[
@@ -687,6 +687,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
               ["Create an Anthropic API key", "https://console.anthropic.com/settings/keys"],
               ["Create an OpenAI Platform API key", "https://platform.openai.com/api-keys"],
               ["Create an OpenRouter API key", "https://openrouter.ai/keys"],
+              ["Create an xAI API key", "https://console.x.ai"],
             ].map(([label, url]) => <SettingsAction key={label} label={label} actionLabel="Copy provider page link" disabled={disabled} onPress={() => copy(url, "Provider page link copied. Open it in your browser.")} />)}
             {profileFields.filter(([key]) => isModelField(key)).map(renderCredential)}
             <SettingsAction label="ChatGPT device sign-in for your remote agents and hosted personal assistant" actionLabel="Sign in with ChatGPT" disabled={disabled || !current.loginAvailable} onPress={() => perform(async () => { setConfirmedLoginId(null); await startJob({ targetRevision: current.targetRevision, operation: "login" }); }, "Cannot start dedicated ChatGPT sign-in. Check the approved staging connection and matching private bundle.")} />

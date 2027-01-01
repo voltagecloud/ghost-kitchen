@@ -323,6 +323,7 @@ pub(super) fn confirmed_runtime(
             "codex-acp" => Some("codex"),
             "claude-agent-acp" => Some("claude"),
             "agy" => Some("gemini"),
+            "grok" => Some("grok"),
             "buzz-agent" => Some("buzz-agent"),
             _ => None,
         })
@@ -370,6 +371,7 @@ fn environment_key(key: &str) -> bool {
             "PATH",
             "HOME",
             "CODEX_HOME",
+            "GROK_HOME",
             "ENV",
             "BASH_ENV",
             "NODE_OPTIONS",
@@ -465,6 +467,7 @@ fn saved_settings(member: &Entry) -> Option<LocalSettings> {
         "codex-acp" => "codex",
         "claude-agent-acp" => "claude",
         "agy" => "gemini",
+        "grok" => "grok",
         "buzz-agent" => "buzz-agent",
         _ => return None,
     };
@@ -926,6 +929,18 @@ mod legacy_view_tests {
         let saved = saved_settings(&member).unwrap();
         assert_eq!(saved.core.runtime, "gemini");
         assert_eq!(saved.core.model.as_deref(), Some("gemini-4-neon"));
+        saved.validate().unwrap();
+    }
+
+    #[test]
+    fn a_grok_launch_reads_back_as_the_grok_runtime() {
+        let mut member: Entry = serde_json::from_value(json!({"name":"fixture", "pubkey":"a".repeat(64), "nsec":"SYNTHETIC_ONLY", "auth_tag":"SYNTHETIC_ONLY"})).unwrap();
+        member.settings.last_launch = Some(
+            json!({"command":"grok", "args":[], "env":{}, "policy_env":{"BUZZ_ACP_MODEL":"grok-4.6"},"owner_pubkey":"a".repeat(64)}),
+        );
+        let saved = saved_settings(&member).unwrap();
+        assert_eq!(saved.core.runtime, "grok");
+        assert_eq!(saved.core.model.as_deref(), Some("grok-4.6"));
         saved.validate().unwrap();
     }
 }

@@ -75,9 +75,11 @@ MAX_EMAIL_BYTES = 254
 MAX_TOKEN_BYTES = 8192
 MAX_AUTH_FILE_BYTES = 16384
 MAX_GEMINI_TOKEN_BYTES = 6144
-PROVIDERS = ('claude', 'codex', 'gemini')
+MAX_GROK_AUTH_BYTES = 6144
+PROVIDERS = ('claude', 'codex', 'gemini', 'grok')
 # Only Anthropic's own authorize pages are relayed for Claude.
 AUTHORIZE_HOSTS = ('claude.com', 'claude.ai', 'platform.claude.com', 'console.anthropic.com')
+GROK_DEVICE_HOSTS = ('accounts.x.ai', 'auth.x.ai')
 ESCAPES = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]')
 # A URL counts only once something ends it, so output split mid-URL is
 # never read as a shorter URL.
@@ -85,6 +87,8 @@ AUTHORIZE_URL = re.compile(
     r'https://[A-Za-z0-9.-]+/[^\s"\'<>\x07\x1b]*oauth/authorize\?[^\s"\'<>\x07\x1b]+(?=[\s"\'<>\x07\x1b])')
 GEMINI_AUTHORIZE_URL = re.compile(
     r'https://accounts\.google\.com/o/oauth2/[^\s"\'<>\x07\x1b]+(?=[\s"\'<>\x07\x1b])')
+GROK_DEVICE_URL_RE = re.compile(
+    r'https://(?:accounts|auth)\.x\.ai/oauth2/device(?:/[^\s"\'<>\x07\x1b]*)?(?:\?[^\s"\'<>\x07\x1b]+)?(?=[\s"\'<>\x07\x1b])')
 CODEX_DEVICE_URL = 'https://auth.openai.com/codex/device'
 CODEX_DEVICE_URL_RE = re.compile(
     r'https://auth\.openai\.com/codex/device(?=[/\s"\'<>\x07\x1b]|$)')
@@ -406,6 +410,17 @@ def authorize_url_for(provider, text):
         if CODEX_DEVICE_URL_RE.search(plain):
             return CODEX_DEVICE_URL
         return None
+    if provider == 'grok':
+        for match in GROK_DEVICE_URL_RE.finditer(plain):
+            url = match.group(0)
+            parsed = urllib.parse.urlsplit(url)
+            if (len(url) <= MAX_URL_BYTES and parsed.scheme == 'https'
+                    and parsed.hostname in GROK_DEVICE_HOSTS
+                    and (parsed.path == '/oauth2/device' or parsed.path.startswith('/oauth2/device/'))
+                    and not parsed.port and not parsed.username
+                    and not parsed.password and not parsed.fragment):
+                return url
+        return None
     return None
 
 
@@ -477,6 +492,8 @@ def provider_env(provider, scratch):
         # agy 1.6.5's unified login prompts for a plan and writes a different
         # token file. Hosted accounts use the single-code Google OAuth flow.
         env['AGY_UNIFIED_LOGIN'] = 'false'
+    elif provider == 'grok':
+        env['GROK_HOME'] = os.path.join(scratch, '.grok')
     return env
 
 
@@ -820,6 +837,40 @@ def extract_gemini_result(scratch, agy='agy'):
     return {'provider': 'gemini', 'login': encoded, 'email': email if valid_email(email) else None}, None
 
 
+def extract_grok_result(scratch):
+    """Verify `$GROK_HOME/auth.json` from `grok login --device-auth` in memory only."""
+    auth_path = os.path.join(scratch, '.grok', 'auth.json')
+    raw = bounded_read_file(auth_path, MAX_GROK_AUTH_BYTES)
+    if raw is None:
+        return None, 'invalid_auth'
+    try:
+        saved = json.loads(raw)
+    except ValueError:
+        return None, 'invalid_auth'
+    if not isinstance(saved, dict):
+        return None, 'invalid_auth'
+    token = None
+    email = None
+    top = saved.get('access_token')
+    if isinstance(top, str) and top.strip():
+        token = top
+    for value in saved.values():
+        if not isinstance(value, dict):
+            continue
+        key = value.get('key')
+        if token is None and isinstance(key, str) and key.strip():
+            token = key
+        candidate = value.get('email')
+        if email is None and valid_email(candidate):
+            email = candidate
+    if not token:
+        return None, 'invalid_auth'
+    encoded = base64.b64encode(raw).decode('ascii')
+    if len(encoded) > MAX_TOKEN_BYTES:
+        return None, 'invalid_auth'
+    return {'provider': 'grok', 'login': encoded, 'email': email}, None
+
+
 class ResultVault:
     """In-memory one-shot credential handoff for `POST /result`, synchronized
     with `Commit` so a cancel and a claim never race."""
@@ -1006,6 +1057,9 @@ class UnifiedLogin:
         if provider == 'codex':
             cmd = binary or 'codex'
             return [cmd, '-c', 'cli_auth_credentials_store="file"', 'login', '--device-auth']
+        if provider == 'grok':
+            cmd = binary or 'grok'
+            return [cmd, 'login', '--device-auth']
         cmd = binary or 'agy'
         return [cmd, 'login', '--no-browser']
 
@@ -1037,7 +1091,7 @@ class UnifiedLogin:
                 return {'state': 'ready_to_claim', 'url': None, 'needs_code': False}
             if self.code_written:
                 return {'state': 'verifying', 'url': None, 'needs_code': False}
-            if self.provider == 'codex':
+            if self.provider in ('codex', 'grok'):
                 if self.url is None or self.user_code is None:
                     return {'state': 'starting', 'url': None, 'needs_code': False}
                 return {'state': 'waiting_for_browser', 'url': self.url,
@@ -1064,7 +1118,7 @@ class UnifiedLogin:
             self.output = (self.output + text)[-MAX_OUTPUT_BYTES:]
             if self.url is None:
                 self.url = authorize_url_for(self.provider, self.output)
-            if self.provider == 'codex':
+            if self.provider in ('codex', 'grok'):
                 if self.user_code is None:
                     self.user_code = codex_user_code(self.output)
             else:
@@ -1073,7 +1127,7 @@ class UnifiedLogin:
     def write_code(self, code):
         """Write one code to the login's terminal. Single use."""
         with self.lock:
-            if self.provider == 'codex' or self.code_written or not self.prompted:
+            if self.provider in ('codex', 'grok') or self.code_written or not self.prompted:
                 return False
             self.code_written = True
             self.code_at = time.monotonic()
@@ -1289,6 +1343,8 @@ def unified_serve(port, digest, provider, binary=None, staging_root=None,
                 payload, reason = extract_codex_result(scratch_dir.name)
             elif provider == 'gemini':
                 payload, reason = extract_gemini_result(scratch_dir.name, agy=binary or 'agy')
+            elif provider == 'grok':
+                payload, reason = extract_grok_result(scratch_dir.name)
             if payload is not None and not cancelled.is_set():
                 if vault.store(payload):
                     payload = None

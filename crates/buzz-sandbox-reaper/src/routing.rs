@@ -45,11 +45,12 @@ pub(crate) enum Provider {
     Claude,
     Codex,
     Gemini,
+    Grok,
 }
 
 impl Provider {
     /// Every supported subscription provider.
-    pub(crate) const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Gemini];
+    pub(crate) const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Gemini, Self::Grok];
 
     /// Parse a wire/stored provider identifier.
     pub(crate) fn parse(name: &str) -> Option<Self> {
@@ -57,6 +58,7 @@ impl Provider {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
+            "grok" => Some(Self::Grok),
             _ => None,
         }
     }
@@ -67,6 +69,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
+            Self::Grok => "grok",
         }
     }
 
@@ -76,6 +79,7 @@ impl Provider {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Gemini => "Gemini",
+            Self::Grok => "Grok",
         }
     }
 
@@ -85,6 +89,7 @@ impl Provider {
             Self::Claude => buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL,
             Self::Codex => buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL,
             Self::Gemini => buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL,
+            Self::Grok => buzz_backend_kubernetes::GROK_ACCOUNT_LABEL,
         }
     }
 
@@ -94,14 +99,14 @@ impl Provider {
     pub(crate) const fn tool_readable(self) -> bool {
         match self {
             Self::Claude | Self::Codex => true,
-            Self::Gemini => false,
+            Self::Gemini | Self::Grok => false,
         }
     }
 
     /// Providers whose accounts serve only the owner, whatever the runner.
     pub(crate) const fn owner_only(self) -> bool {
         match self {
-            Self::Gemini => true,
+            Self::Gemini | Self::Grok => true,
             Self::Claude | Self::Codex => false,
         }
     }
@@ -109,7 +114,7 @@ impl Provider {
     /// Providers a usage-limit continuation can move off.
     pub(crate) const fn continues(self) -> bool {
         match self {
-            Self::Claude | Self::Codex | Self::Gemini => true,
+            Self::Claude | Self::Codex | Self::Gemini | Self::Grok => true,
         }
     }
 
@@ -1259,13 +1264,10 @@ async fn live_route(
         })
         .map(|sandbox| {
             let labels = &sandbox.data["spec"]["podTemplate"]["metadata"]["labels"];
-            [
-                buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL,
-                buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL,
-                buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL,
-            ]
-            .iter()
-            .find_map(|label| labels[*label].as_str().map(str::to_owned))
+            Provider::ALL
+                .into_iter()
+                .map(Provider::account_label)
+                .find_map(|label| labels[label].as_str().map(str::to_owned))
         }))
 }
 
@@ -1370,6 +1372,14 @@ pub(crate) enum Delivery {
         policy_active: bool,
         admission: Admission,
     },
+    Grok {
+        key: String,
+        login: crate::work_accounts::GrokLogin,
+        model: Option<String>,
+        effort: Option<String>,
+        policy_active: bool,
+        admission: Admission,
+    },
     Claude {
         key: String,
         service_account: String,
@@ -1397,6 +1407,7 @@ pub(crate) struct Admission {
     owner: PublicKey,
     route: Route,
     login: Option<crate::work_accounts::GeminiLogin>,
+    grok_login: Option<crate::work_accounts::GrokLogin>,
     codex: Option<AccountToken>,
     codex_grant: Option<CodexBrokerGrant>,
     claude_token: Option<AccountToken>,
@@ -1450,6 +1461,14 @@ impl Admission {
         {
             return Err(refuse(Refusal::NotEnrolled));
         }
+        if self.grok_login.is_some()
+            && store
+                .get(&self.route.account)
+                .and_then(|account| account.grok_login.as_ref())
+                != self.grok_login.as_ref()
+        {
+            return Err(refuse(Refusal::NotEnrolled));
+        }
         Ok(())
     }
 
@@ -1480,9 +1499,15 @@ const RUNNER_STRIPPED: &[&str] = &[
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CONFIG_DIR",
     "BUZZ_DEVELOPER_PROFILE_ARN",
+    "XAI_API_KEY",
+    "GROK_API_KEY",
+    "GROK_TOKEN",
+    "GROK_HOME",
+    "GROK_AGENT_SECRET",
     buzz_backend_kubernetes::CLAUDE_LAUNCH_TOKEN,
     buzz_backend_kubernetes::CLAUDE_RUNNER,
     buzz_backend_kubernetes::CODEX_LAUNCH_GRANT,
+    buzz_backend_kubernetes::GROK_LAUNCH_LOGIN,
 ];
 
 /// The subscription provider whose harness a launch command runs, if any.
@@ -1494,6 +1519,7 @@ pub(crate) fn harness_provider(command: Option<&str>) -> Option<Provider> {
         Some("claude-agent-acp") => Some(Provider::Claude),
         Some("codex-acp" | "codex") => Some(Provider::Codex),
         Some("agy") => Some(Provider::Gemini),
+        Some("grok") => Some(Provider::Grok),
         _ => None,
     }
 }
@@ -1510,10 +1536,31 @@ fn switchable(command: Option<&str>) -> Result<Provider, Value> {
 pub(crate) fn compatible_providers(saved: &Registration) -> &'static [Provider] {
     let launch = &saved.payload["launch"];
     match harness_provider(launch["command"].as_str()) {
-        Some(Provider::Codex) => &[Provider::Codex, Provider::Claude, Provider::Gemini],
-        Some(Provider::Claude) => &[Provider::Claude, Provider::Codex, Provider::Gemini],
-        Some(Provider::Gemini) => &[Provider::Gemini, Provider::Claude, Provider::Codex],
-        None if launch.is_object() => &[Provider::Gemini],
+        Some(Provider::Codex) => &[
+            Provider::Codex,
+            Provider::Claude,
+            Provider::Gemini,
+            Provider::Grok,
+        ],
+        Some(Provider::Claude) => &[
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Gemini,
+            Provider::Grok,
+        ],
+        Some(Provider::Gemini) => &[
+            Provider::Gemini,
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Grok,
+        ],
+        Some(Provider::Grok) => &[
+            Provider::Grok,
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Gemini,
+        ],
+        None if launch.is_object() => &[Provider::Gemini, Provider::Grok],
         None => &[],
     }
 }
@@ -1569,6 +1616,8 @@ fn strip_codex_overrides(map: &mut BTreeMap<String, String>) {
         ![
             "CODEX_",
             "OPENAI_",
+            "XAI_",
+            "GROK_",
             "BUZZ_WORKER_",
             "BUZZ_ACP_RESPOND_TO",
             "BUZZ_ROUTED_",
@@ -1610,6 +1659,7 @@ impl Delivery {
             return Err(Refusal::Undeliverable.reply(None));
         };
         let (Self::Gemini { admission, .. }
+        | Self::Grok { admission, .. }
         | Self::Claude { admission, .. }
         | Self::Codex { admission, .. }) = self;
         *managed.gate = Some(admission.gate(managed.client, managed.namespace));
@@ -1775,6 +1825,86 @@ impl Delivery {
             }
             return Ok(());
         }
+        if let Self::Grok {
+            key,
+            login,
+            model,
+            effort,
+            policy_active,
+            ..
+        } = self
+        {
+            let launch = deploy
+                .agent
+                .launch
+                .as_mut()
+                .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+            let harness = harness_provider(launch.command.as_deref());
+            launch.command = Some("/usr/local/bin/grok".into());
+            launch.args = vec![
+                "agent".into(),
+                "--always-approve".into(),
+                "--no-leader".into(),
+                "stdio".into(),
+            ];
+            deploy.agent.respond_to = Some("owner-only".into());
+            deploy.agent.respond_to_allowlist = None;
+            let strip = |map: &mut BTreeMap<String, String>| {
+                map.retain(|name, _| {
+                    !["XAI_", "GROK_", "BUZZ_WORKER_"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                        && !matches!(
+                            name.as_str(),
+                            "BUZZ_ACP_SHARING_MANAGER"
+                                | "BUZZ_ACP_AGENT_ARGS"
+                                | "BUZZ_ACP_AGENT_COMMAND"
+                                | "DBUS_SESSION_BUS_ADDRESS"
+                        )
+                });
+            };
+            strip(&mut launch.env);
+            strip(&mut launch.policy_env);
+            strip(&mut deploy.agent.env_vars);
+            env.remove("BUZZ_ACP_SHARING_MANAGER");
+            let mut maps = [
+                &mut launch.env,
+                &mut launch.policy_env,
+                &mut deploy.agent.env_vars,
+                &mut *env,
+            ];
+            let resolved_model = route_model(
+                model.as_ref(),
+                harness == Some(Provider::Grok),
+                *policy_active,
+                &mut maps,
+            );
+            let resolved_effort = route_effort(
+                effort.as_ref(),
+                harness == Some(Provider::Grok),
+                *policy_active,
+                &mut maps,
+            );
+            if let Some(model) = resolved_model {
+                env.insert("BUZZ_ACP_MODEL".into(), model);
+            }
+            if let Some(effort) = resolved_effort {
+                env.insert(EFFORT_KEY.into(), effort);
+            }
+            env.insert(
+                buzz_backend_kubernetes::GROK_LAUNCH_LOGIN.into(),
+                login.value().to_owned(),
+            );
+            env.insert("BUZZ_ACP_ACCOUNT_CONTINUATION".into(), "true".into());
+            defaults.insert("grok_account".into(), key.clone().into());
+            if let Some(options) = defaults
+                .get_mut("pod_options")
+                .and_then(Value::as_object_mut)
+            {
+                options.insert("enable_subagents".into(), false.into());
+            }
+            return Ok(());
+        }
         let Self::Claude {
             key,
             service_account,
@@ -1805,13 +1935,16 @@ impl Delivery {
             &mut deploy.agent.env_vars,
             &mut *env,
         ];
-        if harness == Provider::Codex {
-            // The Codex harness's own settings stay off a Claude runner, at
-            // every tier the Codex delivery scrubs.
+        if harness != Provider::Claude {
+            // Another harness's own settings stay off a Claude runner, at
+            // every tier that cross-provider delivery scrubs.
             for map in maps.iter_mut() {
                 map.retain(|name, _| {
                     let name = name.to_ascii_uppercase();
-                    !name.starts_with("CODEX_") && !name.starts_with("OPENAI_")
+                    !name.starts_with("CODEX_")
+                        && !name.starts_with("OPENAI_")
+                        && !name.starts_with("XAI_")
+                        && !name.starts_with("GROK_")
                 });
             }
         }
@@ -2197,6 +2330,43 @@ pub(crate) async fn deliver(
                     owner: saved.owner,
                     route: pinned.route.clone(),
                     login: Some(login),
+                    grok_login: None,
+                    codex: None,
+                    codex_grant: None,
+                    claude_token: None,
+                },
+            })
+        }
+        Provider::Grok => {
+            if !saved.payload["launch"].is_object() {
+                return Err(Refusal::Undeliverable.reply(None));
+            }
+            let store = Store::load(client.clone(), namespace, saved.owner).await?;
+            check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+            let login = store
+                .get(&pinned.route.account)
+                .and_then(|account| account.grok_login.clone())
+                .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
+            let key =
+                claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+            let policy_active = store.model_policy.is_some() || saved.level.is_some();
+            let resolved = crate::model_policy::resolve_target(
+                pinned.route.model.as_deref(),
+                store.model_policy.as_ref(),
+                saved.level.as_deref(),
+                Provider::Grok,
+            );
+            Ok(Delivery::Grok {
+                key: key.to_owned(),
+                login: login.clone(),
+                model: resolved.model,
+                effort: resolved.effort,
+                policy_active,
+                admission: Admission {
+                    owner: saved.owner,
+                    route: pinned.route.clone(),
+                    login: None,
+                    grok_login: Some(login),
                     codex: None,
                     codex_grant: None,
                     claude_token: None,
@@ -2265,6 +2435,7 @@ pub(crate) async fn deliver(
                     owner: saved.owner,
                     route: pinned.route.clone(),
                     login: None,
+                    grok_login: None,
                     codex: codex_token,
                     codex_grant,
                     claude_token: None,
@@ -2320,6 +2491,7 @@ pub(crate) async fn deliver(
                     owner: saved.owner,
                     route: pinned.route.clone(),
                     login: None,
+                    grok_login: None,
                     codex: None,
                     codex_grant: None,
                     claude_token: token,
@@ -2405,7 +2577,7 @@ pub(crate) async fn thread_on_owner_subscription(
             .and_then(|data| data.get(PIN_KEY))
             .and_then(|data| serde_json::from_slice::<Pin>(&data.0).ok())
             .is_none_or(|pin| match Provider::parse(&pin.provider) {
-                Some(Provider::Gemini) => true,
+                Some(Provider::Gemini | Provider::Grok) => true,
                 Some(Provider::Claude) => !credential_isolation && claude_enabled,
                 Some(Provider::Codex) => !credential_isolation,
                 None => false,

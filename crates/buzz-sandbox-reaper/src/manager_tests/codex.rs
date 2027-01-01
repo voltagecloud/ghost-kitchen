@@ -67,7 +67,7 @@ async fn a_list_entry_of_another_provider_switches_the_harness() {
                 worker().await,
                 "codex",
                 "claude",
-                json!(["codex", "claude", "gemini"]),
+                json!(["codex", "claude", "gemini", "grok"]),
             )
         } else {
             let f = fixture(json!([])).await;
@@ -80,7 +80,12 @@ async fn a_list_entry_of_another_provider_switches_the_harness() {
                 .save(f.manager.client.clone(), NAMESPACE)
                 .await
                 .unwrap();
-            (f, "claude", "codex", json!(["claude", "codex", "gemini"]))
+            (
+                f,
+                "claude",
+                "codex",
+                json!(["claude", "codex", "gemini", "grok"]),
+            )
         };
         let show = accounts(
             &f,

@@ -733,6 +733,7 @@ mod tests {
             claude_account_volume: true,
             gemini_account: None,
             codex_account: None,
+            grok_account: None,
         }
     }
 

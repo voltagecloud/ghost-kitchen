@@ -66,6 +66,14 @@ const GEMINI: Harness = Harness {
     model_env: "BUZZ_ACP_MODEL",
     default_env: &[],
 };
+/// Grok through Grok Build CLI's ACP server (`grok agent --always-approve --no-leader stdio`,
+/// the default arguments buzz-acp supplies for `grok`).
+const GROK: Harness = Harness {
+    id: "grok",
+    command: "grok",
+    model_env: "BUZZ_ACP_MODEL",
+    default_env: &[],
+};
 const BUZZ_AGENT: Harness = Harness {
     id: "buzz-agent",
     command: "buzz-agent",
@@ -83,6 +91,8 @@ pub(super) fn harness(runtime: &str) -> Harness {
         BUZZ_AGENT
     } else if runtime.contains("gemini") {
         GEMINI
+    } else if runtime.contains("grok") {
+        GROK
     } else {
         CLAUDE
     }

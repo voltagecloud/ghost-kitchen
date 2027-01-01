@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  ACCOUNT_ID, WORK_ACCOUNT_PROVIDERS, decodeGeminiLogin, readWorkAccounts, sameWorkAccountCredential, workAccountsFile,
+  ACCOUNT_ID, WORK_ACCOUNT_PROVIDERS, decodeGeminiLogin, decodeGrokLogin, readWorkAccounts, sameWorkAccountCredential, workAccountsFile,
 } from "./usage/server/work-accounts.mjs";
 import { bootstrap, launchCodexWithGrant } from "./shared-login.mjs";
 
@@ -26,6 +26,7 @@ export const NATIVE_BINARIES = Object.freeze({
   claude: "/usr/local/bin/claude",
   codex: "/usr/local/bin/codex",
   gemini: "/usr/local/bin/agy",
+  grok: "/usr/local/bin/grok",
 });
 const TOKEN_ENV = Object.freeze({ claude: "CLAUDE_CODE_OAUTH_TOKEN", codex: "CODEX_ACCESS_TOKEN" });
 /** Model credentials and endpoints removed before the account's credential is set. */
@@ -38,6 +39,7 @@ export const CLEARED_ENV = Object.freeze([
   "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "ANTIGRAVITY_OAUTH_TOKEN",
   "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "AGY_LLM_GATEWAY_URL",
   "GEMINI_BASE_URL", "DBUS_SESSION_BUS_ADDRESS",
+  "XAI_API_KEY", "GROK_API_KEY", "GROK_TOKEN", "GROK_HOME", "GROK_AGENT_SECRET",
 ]);
 const AGY_SIGNED_IN = /^Signed in as [A-Za-z0-9._%+-]{1,64}@voltage\.cloud \(Google OAuth\)\.$/;
 /** Signals Paseo or a terminal may send that the CLI must receive. SIGUSR1 is Node's debugger signal. */
@@ -79,10 +81,11 @@ export async function runWorkAccount(argv, {
   env = process.env, binaries = NATIVE_BINARIES, file = workAccountsFile(env), pollMs = POLL_MS,
   graceMs = KILL_GRACE_MS, log = (message) => process.stderr.write(`paseo-work-account: ${message}\n`),
   signals = process, exchange = bootstrap, codexRoot = "/tmp/paseo-codex", geminiRoot = "/tmp/paseo-gemini",
+  grokRoot = "/tmp/paseo-grok",
 } = {}) {
   const [id, provider, ...args] = argv;
   if (typeof id !== "string" || !ACCOUNT_ID.test(id) || !WORK_ACCOUNT_PROVIDERS.includes(provider)) {
-    log("usage: work-account-launch.mjs <wa_ account id> <claude|codex|gemini> [cli arguments...]");
+    log("usage: work-account-launch.mjs <wa_ account id> <claude|codex|gemini|grok> [cli arguments...]");
     return { code: EXIT_USAGE };
   }
   let account;
@@ -120,6 +123,12 @@ export async function runWorkAccount(argv, {
   if (provider === "gemini") {
     return launchGeminiAccount({
       account, args, env, binary: binaries.gemini, root: geminiRoot, pollMs, graceMs, log, signals, file,
+    });
+  }
+
+  if (provider === "grok") {
+    return launchGrokAccount({
+      account, args, env, binary: binaries.grok, root: grokRoot, pollMs, graceMs, log, signals, file,
     });
   }
 
@@ -194,6 +203,59 @@ async function launchGeminiAccount({
       return { code: error.code ?? EXIT_CONFIG };
     }
     log(`work account ${account.id} (gemini) could not start; reconnect it in Ghost Kitchen Setup`);
+    return { code: EXIT_CONFIG };
+  } finally {
+    if (home) await rm(home, { recursive: true, force: true });
+  }
+}
+
+async function launchGrokAccount({
+  account, args, env, binary, root, pollMs, graceMs, log, signals, file,
+}) {
+  const decoded = decodeGrokLogin(account.login);
+  if (decoded === null) {
+    log(`work account ${account.id} (grok) has an invalid sign-in; reconnect it in Ghost Kitchen Setup`);
+    return { code: EXIT_CONFIG };
+  }
+  let home;
+  try {
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const info = await lstat(root);
+    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+      log(`work account ${account.id} (grok) runtime directory has unsafe permissions`);
+      return { code: EXIT_CONFIG };
+    }
+    home = await mkdtemp(path.join(root, "session-"));
+    const grokDir = path.join(home, ".grok");
+    const authFile = path.join(grokDir, "auth.json");
+    await mkdir(grokDir, { recursive: true, mode: 0o700 });
+    await writeFile(authFile, decoded, { flag: "wx", mode: 0o600 });
+
+    const check = async () => {
+      const current = await findAccount(file, account.id, "grok");
+      if (!sameWorkAccountCredential(current, account)) {
+        throw new Error("its sign-in was replaced; start a new conversation");
+      }
+    };
+    await check();
+
+    const childEnv = { ...env };
+    for (const name of CLEARED_ENV) delete childEnv[name];
+    childEnv.HOME = home;
+    childEnv.GROK_HOME = grokDir;
+    if (!childEnv.LANG) childEnv.LANG = "C.UTF-8";
+
+    const launchArgs = args.length ? args : ["agent", "--always-approve", "--no-leader", "stdio"];
+    return await supervise({
+      binary, args: launchArgs, env: childEnv, signals, log, graceMs, pollMs,
+      label: `work account ${account.id}`, provider: "grok", file, check,
+    });
+  } catch (error) {
+    if (error instanceof LaunchError) {
+      log(error.message);
+      return { code: error.code ?? EXIT_CONFIG };
+    }
+    log(`work account ${account.id} (grok) could not start; reconnect it in Ghost Kitchen Setup`);
     return { code: EXIT_CONFIG };
   } finally {
     if (home) await rm(home, { recursive: true, force: true });

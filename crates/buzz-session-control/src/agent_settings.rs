@@ -46,11 +46,12 @@ pub fn is_revision(revision: &str) -> bool {
 
 /// Runtime, model and effort values the editor can show and save.
 pub fn fields_valid(runtime: &str, model: Option<&str>, effort: Option<&str>) -> bool {
-    matches!(runtime, "codex" | "claude" | "gemini" | "buzz-agent")
-        && model.is_none_or(|s| {
-            !s.is_empty() && s.trim() == s && s.len() <= 256 && !s.chars().any(char::is_control)
-        })
-        && effort.is_none_or(|s| matches!(s, "low" | "medium" | "high" | "xhigh" | "max"))
+    matches!(
+        runtime,
+        "codex" | "claude" | "gemini" | "grok" | "buzz-agent"
+    ) && model.is_none_or(|s| {
+        !s.is_empty() && s.trim() == s && s.len() <= 256 && !s.chars().any(char::is_control)
+    }) && effort.is_none_or(|s| matches!(s, "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
 /// The [`Recovery`] code: stored instructions that cannot travel.

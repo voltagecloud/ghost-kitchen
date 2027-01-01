@@ -52,10 +52,11 @@ const SHM_PATH: &str = "/dev/shm";
 const TOOLS_CONTAINER_NAME: &str = "tools";
 const TOOLS_SOCKET_VOLUME: &str = "tools-socket";
 /// Provider-only mounts that shadow the shared workspace's login directories.
-const PROVIDER_PRIVATE_MOUNTS: [(&str, &str); 3] = [
+const PROVIDER_PRIVATE_MOUNTS: [(&str, &str); 4] = [
     ("provider-codex", "/home/agent/.codex"),
     ("provider-claude", "/home/agent/.claude"),
     ("provider-gemini", "/home/agent/.gemini"),
+    ("provider-grok", "/home/agent/.grok"),
 ];
 
 /// Provider-only HOME under tool isolation. It is a separate emptyDir the tools
@@ -501,6 +502,9 @@ pub fn build_pod(
     if let Some(key) = &cfg.gemini_account {
         labels.insert(crate::GEMINI_ACCOUNT_LABEL.into(), key.clone());
     }
+    if let Some(key) = &cfg.grok_account {
+        labels.insert(crate::GROK_ACCOUNT_LABEL.into(), key.clone());
+    }
     if let Some(key) = &cfg.claude_account {
         labels.insert(CLAUDE_ACCOUNT_LABEL.into(), key.clone());
     }
@@ -676,6 +680,7 @@ pub fn intent_template(
     template.claude_account_shared = cfg.claude_account.is_some() && !cfg.claude_account_volume;
     template.gemini_account = cfg.gemini_account.clone();
     template.codex_account = cfg.codex_account.clone();
+    template.grok_account = cfg.grok_account.clone();
     template
 }
 
@@ -1567,7 +1572,12 @@ mod tests {
             intent_template(&base, Vec::<String>::new()).fingerprint(),
             intent_template(&on, Vec::<String>::new()).fingerprint()
         );
-        for account_field in ["claude_account", "codex_account", "gemini_account"] {
+        for account_field in [
+            "claude_account",
+            "codex_account",
+            "gemini_account",
+            "grok_account",
+        ] {
             let parsed = config::parse(&serde_json::json!({
                 "namespace": "buzz-agents-test",
                 "image": format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64)),

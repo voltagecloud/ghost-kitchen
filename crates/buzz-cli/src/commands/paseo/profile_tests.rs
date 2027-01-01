@@ -47,11 +47,12 @@ fn keygen(login: &str) -> Result<SigningKey, CliError> {
     })
 }
 
-const MODEL_SKIPS: [(&str, Option<&str>); 4] = [
+const MODEL_SKIPS: [(&str, Option<&str>); 5] = [
     ("Anthropic API key", None),
     ("Codex access token", None),
     ("OpenAI API key", None),
     ("OpenRouter API key", None),
+    ("xAI API key", None),
 ];
 
 #[tokio::test]
@@ -123,6 +124,7 @@ async fn new_profile_prefills_identity_explains_each_credential_and_checks_githu
         ("Codex access token", None),
         ("OpenAI API key", None),
         ("OpenRouter API key", None),
+        ("xAI API key", None),
     ]);
     let error = new_profile(&mut both, base(), &local(), &api, keygen)
         .await
@@ -141,6 +143,7 @@ async fn update_sends_only_the_credentials_typed() {
     ];
     steps.extend(MODEL_SKIPS[..3].iter().copied());
     steps.push(("OpenRouter API key", Some("sk-or-fixture")));
+    steps.push(("xAI API key", None));
     let mut script = Script::new(&steps.clone());
     let collected = updated_profile(&mut script, base(), &api, &local(), None)
         .await

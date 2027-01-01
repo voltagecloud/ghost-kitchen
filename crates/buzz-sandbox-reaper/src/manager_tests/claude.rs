@@ -165,6 +165,7 @@ async fn fixture(routes: Value) -> Fixture {
         status: Status::Ready,
         created_at: 1,
         gemini_login: None,
+        grok_login: None,
         codex_worker: (provider == "codex").then(|| {
             crate::work_accounts::CodexWorker::Active(
                 serde_json::from_value(json!("at-synthetic-worker")).unwrap(),

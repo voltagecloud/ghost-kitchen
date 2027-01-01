@@ -26,6 +26,7 @@ function cloneLevelSpec(spec?: LevelSpec): LevelSpec {
   if (spec?.claude !== undefined) copy.claude = cloneTarget(spec.claude);
   if (spec?.codex !== undefined) copy.codex = cloneTarget(spec.codex);
   if (spec?.gemini !== undefined) copy.gemini = cloneTarget(spec.gemini);
+  if (spec?.grok !== undefined) copy.grok = cloneTarget(spec.grok);
   return copy;
 }
 
