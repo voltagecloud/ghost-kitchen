@@ -1,4 +1,5 @@
 """Exercise packaged checkpoint save/restore without accounts or network access."""
+from pathlib import Path
 import subprocess
 import sys
 
@@ -634,10 +635,30 @@ with tempfile.TemporaryDirectory() as temp:
     print('PASS: untrusted .git/config and .git/commondir directives never execute, and linked branch worktrees checkpoint cleanly')
 '''
 
-result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',
-                         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-                         '--entrypoint', 'python3', sys.argv[1], '-'],
-                        input=SCRIPT, text=True, capture_output=True, timeout=180)
-print(result.stdout, end='')
-print(result.stderr, end='', file=sys.stderr)
-sys.exit(result.returncode)
+def run_in_image(image, script, *, extra_env=(), timeout=180):
+    command = ['docker', 'run', '--rm', '-i', '--network', 'none',
+               '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges']
+    for item in extra_env:
+        command += ['-e', item]
+    command += ['--entrypoint', 'python3', image, '-']
+    result = subprocess.run(command, input=script, text=True, capture_output=True, timeout=timeout)
+    print(result.stdout, end='')
+    print(result.stderr, end='', file=sys.stderr)
+    return result.returncode
+
+
+if __name__ == '__main__':
+    image = sys.argv[1]
+    code = run_in_image(image, SCRIPT, timeout=180)
+    if code != 0:
+        sys.exit(code)
+    intermediate = Path(__file__).resolve().with_name('test-checkpoint-intermediate.py').read_text()
+    sys.exit(run_in_image(
+        image,
+        intermediate,
+        extra_env=(
+            'BUZZ_CHECKPOINT_BIN=/usr/local/bin/buzz-agent-checkpoint',
+            'BUZZ_CHECKPOINT_GITLEAKS_CONFIG=/opt/agent-tools/checkpoint-gitleaks.toml',
+        ),
+        timeout=180,
+    ))

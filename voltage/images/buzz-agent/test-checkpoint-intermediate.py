@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -14,8 +15,35 @@ import tarfile
 import tempfile
 
 
-CHECKPOINT_PATH = Path(__file__).resolve().parent / 'checkpoint.py'
-GITLEAKS_CONFIG = Path(__file__).resolve().parent / 'checkpoint-gitleaks.toml'
+SCRIPT_FILE = globals().get('__file__')
+SCRIPT_DIR = Path(SCRIPT_FILE).resolve().parent if SCRIPT_FILE and SCRIPT_FILE != '<stdin>' else None
+
+
+def resolve_checkpoint_path():
+    configured = os.environ.get('BUZZ_CHECKPOINT_BIN')
+    if configured:
+        return Path(configured)
+    if SCRIPT_DIR is not None:
+        local = SCRIPT_DIR / 'checkpoint.py'
+        if local.is_file():
+            return local
+    return Path('/usr/local/bin/buzz-agent-checkpoint')
+
+
+def resolve_gitleaks_config():
+    configured = os.environ.get('BUZZ_CHECKPOINT_GITLEAKS_CONFIG')
+    if configured:
+        return Path(configured)
+    packaged = Path('/opt/agent-tools/checkpoint-gitleaks.toml')
+    if packaged.is_file():
+        return packaged
+    if SCRIPT_DIR is not None:
+        return SCRIPT_DIR / 'checkpoint-gitleaks.toml'
+    return packaged
+
+
+CHECKPOINT_PATH = resolve_checkpoint_path()
+GITLEAKS_CONFIG = resolve_gitleaks_config()
 
 
 def load_checkpoint():
@@ -97,8 +125,9 @@ def init_repo(repo, origin='ssh://git@ssh.github.com:443/example/order-up-fixtur
 
 
 def run_cli(env, *args):
+    command = [str(CHECKPOINT_PATH), *args] if os.access(CHECKPOINT_PATH, os.X_OK) else [sys.executable, str(CHECKPOINT_PATH), *args]
     return subprocess.run(
-        [sys.executable, str(CHECKPOINT_PATH), *args],
+        command,
         env=env,
         capture_output=True,
         text=True,
@@ -107,7 +136,9 @@ def run_cli(env, *args):
 
 
 def main():
+    assert CHECKPOINT_PATH.is_file(), f'missing {CHECKPOINT_PATH}'
     assert GITLEAKS_CONFIG.is_file(), f'missing {GITLEAKS_CONFIG}'
+    assert shutil.which('gitleaks'), 'missing gitleaks binary'
     checkpoint = load_checkpoint()
     with tempfile.TemporaryDirectory(prefix='test-intermediate-') as temp:
         root = Path(temp)
@@ -145,10 +176,14 @@ def main():
         assert body['skipped'] is True and body['reason'] == 'unchanged', body
         assert not list(s3_dir.rglob('*.tar.gz'))
 
-        # 3. Synthetic tracked edit + new untracked file + build artifact: saves verified archive,
-        #    excludes target/, does NOT write .config/buzz-agent/checkpoint.json.
+        # 3. Synthetic tracked edit + new untracked file + build artifact + excluded credential files:
+        #    saves verified archive, excludes target/, .env, and .config/, and does NOT write
+        #    .config/buzz-agent/checkpoint.json.
         (repo / 'tracked.rs').write_text('pub fn answer() -> u32 { 42 }\n')
         (repo / 'new_file.rs').write_text('pub const RECOVERED: &str = "in-flight";\n')
+        (repo / '.env').write_text('DO-NOT-CHECKPOINT-ACCOUNT-CREDENTIAL\n')
+        (workspace / '.config/buzz-agent').mkdir(parents=True, exist_ok=True)
+        (workspace / '.config/buzz-agent/github-token').write_text('DO-NOT-CHECKPOINT-ACCOUNT-CREDENTIAL\n')
         (repo / 'target' / 'debug').mkdir(parents=True)
         (repo / 'target' / 'debug' / 'build.o').write_bytes(b'\x00' * 4096)
 
@@ -163,7 +198,8 @@ def main():
         uploaded = list(s3_dir.rglob('*.tar.gz'))
         assert len(uploaded) == 1
         with tarfile.open(uploaded[0]) as archive:
-            assert not any('/target/' in n for n in archive.getnames())
+            names = archive.getnames()
+            assert not any('/target/' in n or n.endswith('/.env') or '/.config/' in n for n in names)
 
         # 4. Unchanged workspace (even while compilation churns target/) skips with zero extra uploads.
         (repo / 'target' / 'debug' / 'more.o').write_bytes(b'\x01' * 8192)
@@ -187,6 +223,13 @@ def main():
         assert (fresh_ws / 'ghost-kitchen/tracked.rs').read_text() == 'pub fn answer() -> u32 { 42 }\n'
         assert (fresh_ws / 'ghost-kitchen/new_file.rs').read_text() == 'pub const RECOVERED: &str = "in-flight";\n'
         assert not (fresh_ws / 'ghost-kitchen/target').exists()
+        assert not (fresh_ws / 'ghost-kitchen/.env').exists()
+        assert not (fresh_ws / '.config/buzz-agent/github-token').exists()
+        res = run_cli(
+            fresh_env, 'restore-once', '--key', receipt['key'], '--workspace', str(fresh_ws),
+        )
+        assert res.returncode == 0, res.stderr
+        assert json.loads(res.stdout).get('skipped') is True
 
         # 6. Foreign developer prefix is refused on restore.
         foreign_ws = root / 'foreign-session'
@@ -198,15 +241,20 @@ def main():
         assert res.returncode == 14, res.returncode
         assert not (foreign_ws / 'ghost-kitchen').exists()
 
-        # 7. Failed save: secret in new file is refused (exit 11), no upload, no quarantine.
-        (repo / 'leak.txt').write_text('github_token = "ghp_' + 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0iL3oR6' + '"\n')
-        res = run_cli(
-            env, 'save', '--intermediate', '--workspace', str(workspace),
-            '--if-changed-from', receipt['fingerprint'],
-        )
-        assert res.returncode == 11, res.returncode
-        assert len(list(s3_dir.rglob('*.tar.gz'))) == 1
-        assert not list(s3_dir.rglob('*quarantine*'))
+        # 7. Failed save: secrets (default gitleaks rule + packaged custom rule) are refused (exit 11),
+        #    with no upload and no quarantine.
+        for synthetic_secret in (
+            'github_token = "ghp_' + 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0iL3oR6' + '"\n',
+            'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-' + 'SyntheticFixture' * 6 + '\n',
+        ):
+            (repo / 'leak.txt').write_text(synthetic_secret)
+            res = run_cli(
+                env, 'save', '--intermediate', '--workspace', str(workspace),
+                '--if-changed-from', receipt['fingerprint'],
+            )
+            assert res.returncode == 11, res.returncode
+            assert len(list(s3_dir.rglob('*.tar.gz'))) == 1
+            assert not list(s3_dir.rglob('*quarantine*'))
         (repo / 'leak.txt').unlink()
 
         # 8. Failed save: S3 upload outage fails (exit 13) without quarantining.
@@ -218,6 +266,7 @@ def main():
         )
         assert res.returncode == 13, res.returncode
         assert len(list(s3_dir.rglob('*.tar.gz'))) == 1
+        assert not list(s3_dir.rglob('*quarantine*'))
 
         # 9. Unsafe workspaces fail closed (exit 12) with zero uploads.
         # 9a. External symlink inside repository.
