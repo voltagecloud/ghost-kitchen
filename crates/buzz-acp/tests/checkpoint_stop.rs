@@ -505,6 +505,29 @@ elif op == 'get-object':
 "#,
     );
 
+    // Local fake `gitleaks` CLI so unit tests stay hermetic on CI runners that
+    // do not install the buzz-agent container image's `/usr/local/bin/gitleaks`
+    // or `/opt/agent-tools/checkpoint-gitleaks.toml`. Real gitleaks scanning is
+    // exercised in `voltage/images/buzz-agent/test-checkpoint-intermediate.py`.
+    let gitleaks_log = dir.join("gitleaks-runs");
+    write_script(
+        &bin.join("gitleaks"),
+        &format!(
+            r#"#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args and args[0] in ('dir', 'git'), f'unexpected gitleaks mode: {{args}}'
+assert '--config' in args and args[args.index('--config') + 1] == '/opt/agent-tools/checkpoint-gitleaks.toml', args
+assert '--gitleaks-ignore-path' in args and args[args.index('--gitleaks-ignore-path') + 1] == '/dev/null', args
+assert '--ignore-gitleaks-allow' in args, args
+with Path('{}').open('a') as f:
+    f.write(args[0] + '\n')
+"#,
+            gitleaks_log.display()
+        ),
+    );
+
     let checkpoint_py = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../voltage/images/buzz-agent/checkpoint.py")
         .canonicalize()
@@ -520,11 +543,14 @@ elif op == 'get-object':
 
     // Adapter that accepts initialize + session/new, then on session/prompt
     // edits tracked.rs, creates new_feature.rs, writes a build artifact, and
-    // blocks forever (simulating a long compilation in Turn 1).
+    // blocks on stdin EOF (simulating a long compilation in Turn 1 without
+    // outliving a SIGKILLed harness).
+    let adapter_pid_file = dir.join("adapter.pid");
     let long_adapter = format!(
         r#"#!/usr/bin/env python3
-import json, sys, time
+import json, os, sys
 from pathlib import Path
+Path('{}').write_text(str(os.getpid()))
 repo = Path('{}')
 for line in sys.stdin:
     msg = json.loads(line)
@@ -539,13 +565,14 @@ for line in sys.stdin:
         (repo / 'target' / 'debug').mkdir(parents=True, exist_ok=True)
         (repo / 'target' / 'debug' / 'build.o').write_bytes(b'build-artifact')
         (repo.parent / 'edits-written').write_text('done')
-        while True:
-            time.sleep(60)
+        sys.stdin.read()
+        break
     else:
         res = {{}}
     if 'id' in msg:
         print(json.dumps({{'jsonrpc': '2.0', 'id': msg['id'], 'result': res}}), flush=True)
 "#,
+        adapter_pid_file.display(),
         repo.display()
     );
     write_script(&dir.join("long-adapter"), &long_adapter);
@@ -592,7 +619,54 @@ for line in sys.stdin:
     search_path.push(std::env::var_os("PATH").unwrap_or_default());
     let log = std::fs::File::create(dir.join("harness.log")).unwrap();
     let generation = "1".repeat(32);
-    let mut child = tokio::process::Command::new(binaries::acp())
+    struct ProcessCleanupGuard {
+        harness_pgid: Option<i32>,
+        adapter_pid_file: Option<PathBuf>,
+    }
+
+    impl ProcessCleanupGuard {
+        fn read_adapter_pid(&self) -> Option<i32> {
+            self.adapter_pid_file
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .filter(|&pid| pid > 0)
+        }
+
+        fn kill_all(&mut self) {
+            if let Some(pgid) = self.harness_pgid.take() {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            if let Some(pid) = self.read_adapter_pid() {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            self.adapter_pid_file = None;
+        }
+
+        fn disarm(&mut self) {
+            self.harness_pgid = None;
+            self.adapter_pid_file = None;
+        }
+    }
+
+    impl Drop for ProcessCleanupGuard {
+        fn drop(&mut self) {
+            self.kill_all();
+        }
+    }
+
+    let mut child_cmd = tokio::process::Command::new(binaries::acp());
+    child_cmd
         .env_clear()
         .env("PATH", &search_path)
         .env("HOME", dir)
@@ -620,16 +694,24 @@ for line in sys.stdin:
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = child_cmd.spawn().unwrap();
+    let harness_pgid = child.id().unwrap() as i32;
+    let mut cleanup = ProcessCleanupGuard {
+        harness_pgid: Some(harness_pgid),
+        adapter_pid_file: Some(adapter_pid_file.clone()),
+    };
 
     // Wait for Turn 1 edits to land, an intermediate checkpoint to save, AND a
     // subsequent unchanged tick to skip without uploading a second object.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let content = logs(dir);
-            if content.contains("checkpoint_saved") && content.contains("checkpoint_skipped") {
+            if content
+                .split_once("checkpoint_saved")
+                .is_some_and(|(_, after)| after.contains("checkpoint_skipped"))
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -644,14 +726,37 @@ for line in sys.stdin:
     });
 
     // Abruptly kill the harness (SIGKILL) during Turn 1 without a graceful stop.
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+    let adapter_pid = cleanup
+        .read_adapter_pid()
+        .expect("long-adapter must record its PID before Turn 1 checkpoint");
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(harness_pgid),
         nix::sys::signal::Signal::SIGKILL,
     )
     .unwrap();
     let _ = child.wait().await;
+    // Ensure the adapter child does not survive the SIGKILLed harness.
+    let adapter_pid = nix::unistd::Pid::from_raw(adapter_pid);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while nix::sys::signal::kill(adapter_pid, None).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        cleanup.kill_all();
+        panic!("long-adapter subprocess survived harness SIGKILL");
+    });
+    cleanup.disarm();
     relay.abort();
     let _ = relay.await;
+
+    // Secret scanning must have been invoked during the intermediate save.
+    let scans = std::fs::read_to_string(&gitleaks_log).unwrap_or_default();
+    assert!(
+        !scans.trim().is_empty(),
+        "expected gitleaks secret scan during intermediate save"
+    );
 
     // Intermediate saves must never write the final receipt file.
     assert!(!workspace
