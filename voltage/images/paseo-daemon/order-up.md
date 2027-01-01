@@ -24,12 +24,26 @@ Pass the original run UUID and full SHA as the two positional arguments to
 | `merge_pr` | Submits the reviewed commit to the Land Queue. Explicit owner-directed `merge_pr` bypasses `exclude_paths` (such as migrations), while unattended auto-merge stays blocked on excluded paths. On person-only approval targets when explicitly requested by the owner, never impersonates approval and instead directs the owner to **The Pass > Approve head**. Report the result after checking the queue and PR. |
 | `update_branch` | Updates a behind same-repo PR branch with GitHub's server-side merge commit ("Update branch -> Update with merge commit") from the enrolled default base. Requires the original conversation binding, preserves draft state, and invalidates prior approvals so fresh CI and review run on the new head. |
 
-Review-mode forge targets accept all four actions. Person-only approval forge
+Review-mode forge targets accept the four actions above. Person-only approval forge
 targets also accept `publish_pr` and `merge_pr` when explicitly requested by
 the owner (`auto_open_pr = true` with an enrolled approver). Hosted controllers
 also require GitHub writes and required CI checks. The read-only example
 below rejects all four actions, including recovery and branch updates. To
 submit a live merge, the controller must have `land_dry_run = false`.
+
+For an explicit owner request to close a PR, check `run_pr` first. Resolve any
+ambiguity with the owner. Use `order_up_write` with `close_pr`, the original
+run UUID and full lowercase head SHA, without text. Never send a coding task.
+`cancel_run` stops execution and does not close the PR.
+
+This requires separate controller support for the conversation-bound RPC.
+The controller must resolve the owned run, verify repository, PR, branch,
+live head and unmerged state, exclude active landing, preserve the branch,
+avoid comments, publication and merge, confirm closure on GitHub and reconcile
+the run. Paseo requires HTTP 200 with matching action, run_id and head,
+`ok: true`, `confirmed: true`, `merged: false`, and either `status: "closed"`
+with `changed: true` or `status: "already_closed"` with `changed: false`.
+On uncertainty, report it and recheck `run_pr` without repeating the write.
 
 If an older controller rejects an action, report the blocker in chat and
 keep the original run. Coding workers have no merge credentials.
