@@ -6366,6 +6366,8 @@ fn dispatch_pending(
                 || queue.is_scope_in_flight(candidate)
         });
 
+        agent.prune_session_models();
+
         // The prompt task records how it routed replies, for the
         // native-steer guard (`EventQueue::in_flight_accepts_steer`).
         let prompt_routing = queue.in_flight_prompt_routing(&scope).unwrap_or_default();
@@ -6818,6 +6820,33 @@ fn handle_prompt_result(
                     does not support the agent-full-access permission mode it is configured \
                     to require. Update the agent runtime or change its permission mode."
                     .to_string();
+                spawn_failure_notice(rest_client, &batch, content);
+            } else if let PromptOutcome::Error(acp::AcpError::ModelRequestUnverified) =
+                result.outcome
+            {
+                spawn_failure_notice(rest_client, &batch,
+                    "⚠️ I couldn't verify the requested model. The request was blocked before it reached the provider. Select a specific model and re-send.".into());
+            } else if let PromptOutcome::Error(acp::AcpError::ModelResponseUnverified) =
+                result.outcome
+            {
+                spawn_failure_notice(rest_client, &batch,
+                    "⚠️ I withheld the response because I couldn't verify which model the provider used. Check the model settings before re-sending.".into());
+            } else if let PromptOutcome::Error(acp::AcpError::ModelDowngrade {
+                ref requested,
+                ref served,
+            }) = result.outcome
+            {
+                tracing::warn!(
+                    channel_id = %batch.channel_id,
+                    %requested,
+                    %served,
+                    "dead-lettering batch immediately — silent upstream model downgrade rejected"
+                );
+                let content = format!(
+                    "⚠️ I rejected the last response because the upstream provider silently \
+                     downgraded the model (requested `{requested}`, served `{served}`). \
+                     Please re-send the request or switch models/accounts."
+                );
                 spawn_failure_notice(rest_client, &batch, content);
             } else if let Some(limit) = account_limit::AccountLimit::of(&result.outcome) {
                 // No retry succeeds until someone adds credits, the usage
@@ -16227,7 +16256,22 @@ mod error_outcome_emission_tests {
         assert_eq!(started.elapsed(), ACCOUNT_LIMIT_NOTICE_GRACE);
     }
 
+    #[tokio::test]
+    async fn unrelated_agent_exit_and_setup_transport_error_still_requeue() {
+        assert_retryable_outcome_is_requeued(PromptOutcome::AgentExited).await;
+        assert_application_error_is_requeued(acp::AcpError::AgentError {
+            code: -32000,
+            message: "TLS handshake timed out".into(),
+            data: None,
+        })
+        .await;
+    }
+
     async fn assert_application_error_is_requeued(error: acp::AcpError) {
+        assert_retryable_outcome_is_requeued(PromptOutcome::Error(error)).await;
+    }
+
+    async fn assert_retryable_outcome_is_requeued(outcome: PromptOutcome) {
         let keys = nostr::Keys::generate();
         let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "test")
             .sign_with_keys(&keys)
@@ -16280,7 +16324,7 @@ mod error_outcome_emission_tests {
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
-            outcome: PromptOutcome::Error(error),
+            outcome,
             batch: Some(batch),
         };
         handle_prompt_result(
@@ -16298,17 +16342,163 @@ mod error_outcome_emission_tests {
             &mut tokio::time::Instant::now(),
         );
 
-        // Non-auth application error: batch IS requeued (first attempt, retry budget > 0).
+        // Retryable outcome: batch IS requeued (first attempt, retry budget > 0).
         assert_eq!(
             queue.pending_channels(),
             1,
-            "non-auth application error must requeue the batch for retry"
+            "retryable outcome must requeue the batch for retry"
         );
         assert_eq!(
             queue.queued_event_count(channel_id),
             1,
-            "non-auth application error must preserve the event for retry"
+            "retryable outcome must preserve the event for retry"
         );
+    }
+
+    #[tokio::test]
+    async fn model_downgrade_dead_letters_and_posts_notice_without_replay() {
+        for error in [
+            acp::AcpError::ModelDowngrade {
+                requested: "gemini-4-neon-high".into(),
+                served: "3.1-flash-lite-05-2026".into(),
+            },
+            acp::AcpError::ModelRequestUnverified,
+            acp::AcpError::ModelResponseUnverified,
+        ] {
+            assert_model_notice(error).await;
+        }
+    }
+
+    async fn assert_model_notice(error: acp::AcpError) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (notice_tx, mut notice_rx) = mpsc::channel::<String>(4);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let tx = notice_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = tx.send(req).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+
+        let keys = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "run neon")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let channel_id = uuid::Uuid::new_v4();
+        let batch = FlushBatch {
+            channel_id,
+            scope: scope::SessionScope::Conversation { channel_id },
+            events: vec![BatchEvent {
+                edit: None,
+                event,
+                prompt_tag: "test".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+
+        let agent = dummy_agent(0).await;
+        let mut pool = AgentPool::from_slots(vec![None]);
+        let task_id = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_id,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 0,
+                channel_id: None,
+                scope: None,
+                turn_id: "downgrade-turn".to_string(),
+                recoverable_batch: None,
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: None,
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
+            },
+        );
+        let mut queue = EventQueue::new(config::DedupMode::Queue);
+        let mut config = test_config();
+        config.exit_after_inactivity_secs = 900;
+        let rest = relay::RestClient {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{addr}"),
+            keys,
+            auth_tag_json: None,
+        };
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![SlotCircuit {
+            crash_times: Vec::new(),
+            open_until: None,
+            respawn_in_flight: false,
+        }];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+        let expected = match error {
+            acp::AcpError::ModelRequestUnverified => Some("blocked before it reached the provider"),
+            acp::AcpError::ModelResponseUnverified => Some("withheld the response"),
+            _ => None,
+        };
+        let result = PromptResult {
+            agent,
+            source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
+            turn_id: "downgrade-turn".to_string(),
+            outcome: PromptOutcome::Error(error),
+            batch: Some(batch),
+        };
+        let action = handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            result,
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            Some(&rest),
+            &mut tokio::time::Instant::now(),
+        );
+        assert!(
+            matches!(action, LoopAction::Continue),
+            "model downgrade dead-letters without tearing down hosted sandbox"
+        );
+        assert_eq!(
+            queue.pending_channels(),
+            0,
+            "model downgrade must NOT requeue/replay the batch"
+        );
+        assert_eq!(
+            queue.queued_event_count(channel_id),
+            0,
+            "model downgrade must drop the batch after notice"
+        );
+        let posted = tokio::time::timeout(std::time::Duration::from_secs(5), notice_rx.recv())
+            .await
+            .expect("notice timeout")
+            .expect("notice posted");
+        if let Some(message) = expected {
+            assert!(posted.contains(message), "{posted}");
+            assert!(!posted.contains("downgraded"), "{posted}");
+        } else {
+            assert!(
+                posted.contains("gemini-4-neon-high") && posted.contains("3.1-flash-lite-05-2026"),
+                "failure notice must identify requested and served models: {posted}"
+            );
+        }
+        server.abort();
     }
 
     fn queued_test_event(

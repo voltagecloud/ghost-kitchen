@@ -47,26 +47,41 @@ print(json.dumps({'arn':value['ARN'], 'version':value['VersionId']}))
 '''
 
 PINNED_AGY = r'''#!/usr/bin/python3
-import json, os, sys
+import json, os, socket, sys, urllib.parse
 from pathlib import Path
 
 assert os.environ["HOME"] == "/home/agent"
 assert os.environ["PATH"] == "/usr/local/bin:/usr/bin:/bin"
 assert all(not key.startswith(("AGY_", "GOOGLE_", "GEMINI_", "ANTIGRAVITY_", "DBUS_"))
            for key in os.environ)
-assert "HTTPS_PROXY" not in os.environ
 assert "BUZZ_ROUTED_GEMINI_LOGIN" not in os.environ
 assert "ANTHROPIC_API_KEY" not in os.environ
+assert "HTTP_PROXY" not in os.environ and "ALL_PROXY" not in os.environ
 with Path("/tmp/agy.calls").open("a") as log:
     print(sys.argv[1], file=log)
 saved = json.loads(Path("/home/agent/.gemini/antigravity-cli/antigravity-oauth-token").read_text())
 if sys.argv[1:] == ["login", "--status"]:
+    assert "HTTPS_PROXY" not in os.environ
+    assert "https_proxy" not in os.environ
+    assert "SSL_CERT_FILE" not in os.environ
     if saved["id_token_email"] == "unverified@voltage.cloud":
         sys.exit(1)
     method = "Application Default Credentials" if saved["id_token_email"] == "adc@voltage.cloud" else "Google OAuth"
     print("Signed in as " + saved["id_token_email"] + " (" + method + ").")
 else:
     assert sys.argv[1:] == ["acp", "--disable-telemetry"]
+    proxy = os.environ["HTTPS_PROXY"]
+    assert proxy == os.environ["https_proxy"]
+    parsed = urllib.parse.urlparse(proxy)
+    assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port and parsed.port != 9
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=2) as conn:
+        conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert conn.recv(64).startswith(b"HTTP/1.1 405 ")
+    cert_file = Path(os.environ["SSL_CERT_FILE"])
+    assert cert_file.is_file() and cert_file.name == "ca-bundle.pem"
+    assert cert_file.parent.name.startswith("ghost-kitchen-gemini-guard-")
+    assert cert_file.stat().st_mode & 0o777 == 0o600
+    assert cert_file.parent.stat().st_mode & 0o777 == 0o700
     for line in sys.stdin:
         request = json.loads(line)
         if request.get("method") == "initialize":
@@ -219,6 +234,7 @@ if mode == 'gemini-overrides':
     env.update(GOOGLE_GENAI_USE_VERTEXAI='true', GOOGLE_CLOUD_PROJECT='fake',
                AGY_LLM_GATEWAY_URL='https://invalid.example', GEMINI_BASE_URL='https://invalid.example',
                DBUS_SESSION_BUS_ADDRESS='unix:path=/does-not-exist', HTTPS_PROXY='http://localhost:9',
+               BUZZ_GEMINI_GUARD_DISABLE='1',
                BUZZ_ACP_LAUNCH_PREFIX=json.dumps([str(tools/'agy')]))
 result = subprocess.run(['sprig-entrypoint', 'auth-methods', *agent_args, '--json'],
                         env=env, capture_output=True, text=True, timeout=45)

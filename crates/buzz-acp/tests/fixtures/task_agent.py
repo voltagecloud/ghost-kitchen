@@ -46,6 +46,16 @@ for line in sys.stdin:
             time.sleep(120)
         result = {"sessionId": "fresh-" + str(os.getpid()), "configOptions": options, "modes": {"availableModes": [{"id": "bypassPermissions"}]}}
     elif method == "session/set_config_option":
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        option = next((item for item in options if item["id"] == params.get("configId")), None)
+        value = params.get("value")
+        if option is None or not any(choice["value"] == value for choice in option["options"]):
+            print(json.dumps({"jsonrpc": "2.0", "id": msg.get("id"),
+                              "error": {"code": -32602, "message": "Invalid config option or value"}}), flush=True)
+            continue
+        option["currentValue"] = value
         result = {"configOptions": options}
     elif method == "session/prompt":
         prompt_id = msg["id"]

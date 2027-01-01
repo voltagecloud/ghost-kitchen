@@ -7,6 +7,7 @@ pub mod emoji;
 pub(crate) mod event_output;
 pub mod feed;
 pub mod gateway;
+pub mod gemini_guard;
 pub mod gifs;
 pub(crate) mod github_snapshot;
 pub(crate) mod grant_v2;

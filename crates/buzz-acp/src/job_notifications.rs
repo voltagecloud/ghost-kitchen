@@ -186,6 +186,15 @@ pub(crate) struct CallbackScope {
 }
 
 impl CallbackScope {
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf, channel: Uuid, root: EventId) -> Self {
+        Self {
+            path,
+            channel,
+            root,
+        }
+    }
+
     pub(crate) fn from_config(bound: Option<&BoundSession>) -> Option<Self> {
         let BoundSession::Thread {
             channel_id,

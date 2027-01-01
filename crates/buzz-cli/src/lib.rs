@@ -273,6 +273,13 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run a Gemini / Antigravity CLI process behind a loopback modelVersion guard proxy
+    #[command(hide = true)]
+    GeminiGuard {
+        /// Guard options and wrapped command (use `-- <cmd> [args...]`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Pair with your Paseo daemon and share your channels with its gateway
     #[command(subcommand)]
     Paseo(commands::paseo::PaseoCmd),
@@ -2576,6 +2583,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     }
     let relay_url = client::normalize_relay_url(&cli.relay);
 
+    if let Cmd::GeminiGuard { ref args } = cli.command {
+        return commands::gemini_guard::run_cli(args).await;
+    }
+
     // The capability provider owns its credential and operation boundary.
     // No SilverBullet bearer token is read by the CLI or passed to the model.
     if let Cmd::Knowledge { ref args } = cli.command {
@@ -2694,7 +2705,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             .await
         }
         Cmd::PrSnapshot(args) => commands::github_snapshot::run(&args, Some(&client)).await,
-        Cmd::BridgeCapacity | Cmd::Pack(_) | Cmd::Knowledge { .. } => unreachable!("handled above"),
+        Cmd::BridgeCapacity | Cmd::Pack(_) | Cmd::Knowledge { .. } | Cmd::GeminiGuard { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -2872,6 +2885,7 @@ mod tests {
             "emoji",
             "feed",
             "gateway",
+            "gemini-guard",
             "gifs",
             "issues",
             "knowledge",
@@ -2914,6 +2928,101 @@ mod tests {
         assert_eq!(
             actual, expected_groups,
             "Command group inventory drift detected"
+        );
+        let gemini_guard = cmd
+            .find_subcommand("gemini-guard")
+            .expect("gemini-guard subcommand must remain registered");
+        assert!(
+            gemini_guard.is_hide_set(),
+            "gemini-guard must remain hidden from root help output"
+        );
+    }
+
+    #[test]
+    fn gemini_guard_parses_wrapped_agy_acp_invocation() {
+        let cli = parse_args([
+            "ghost-kitchen",
+            "gemini-guard",
+            "--",
+            "/usr/local/bin/agy",
+            "acp",
+            "--disable-telemetry",
+        ])
+        .expect("gemini-guard -- agy acp --disable-telemetry must parse");
+        match cli.command {
+            Cmd::GeminiGuard { args } => {
+                assert_eq!(
+                    args,
+                    vec!["/usr/local/bin/agy", "acp", "--disable-telemetry"]
+                );
+            }
+            _ => panic!("expected Cmd::GeminiGuard"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gemini_guard_cli_launches_wrapped_child_with_loopback_proxy_and_private_ca() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub = dir.path().join("stub-agy");
+        let report = dir.path().join("report.txt");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 [ \"$1\" = \"acp\" ] && [ \"$2\" = \"--disable-telemetry\" ]\n\
+                 [ -n \"$HTTPS_PROXY\" ] && [ \"$HTTPS_PROXY\" = \"$https_proxy\" ]\n\
+                 [ -f \"$SSL_CERT_FILE\" ]\n\
+                 printf '%s\\n%s\\n' \"$HTTPS_PROXY\" \"$SSL_CERT_FILE\" > \"{}\"\n",
+                report.display()
+            ),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+
+        let exit_code = run_from_args([
+            "ghost-kitchen",
+            "gemini-guard",
+            "--",
+            stub.to_str().expect("utf8 stub path"),
+            "acp",
+            "--disable-telemetry",
+        ])
+        .await;
+        assert_eq!(
+            exit_code, 0,
+            "gemini-guard must exit 0 when wrapped child succeeds"
+        );
+
+        let recorded = std::fs::read_to_string(&report).expect("read report");
+        let mut lines = recorded.lines();
+        let proxy = lines.next().expect("proxy line");
+        let cert_file = lines.next().expect("cert_file line");
+        assert!(
+            proxy.starts_with("http://127.0.0.1:"),
+            "unexpected proxy URL: {proxy}"
+        );
+        let cert_path = std::path::PathBuf::from(cert_file);
+        assert_eq!(
+            cert_path.file_name().and_then(|n| n.to_str()),
+            Some("ca-bundle.pem")
+        );
+        assert!(
+            cert_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("ghost-kitchen-gemini-guard-")),
+            "unexpected cert dir: {}",
+            cert_path.display()
+        );
+        assert!(
+            !cert_path.exists(),
+            "ephemeral CA bundle must be cleaned up after wrapped child exits"
         );
     }
 

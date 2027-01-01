@@ -11,7 +11,8 @@
 // its token changes, or the file stops validating, it stops the CLI and its
 // process group (SIGTERM, then SIGKILL after 5 seconds) and exits non-zero. Never prints a token.
 import { spawn, spawnSync } from "node:child_process";
-import { lstat, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import { watchInputs } from "./input-watch.mjs";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +27,7 @@ export const NATIVE_BINARIES = Object.freeze({
   claude: "/usr/local/bin/claude",
   codex: "/usr/local/bin/codex",
   gemini: "/usr/local/bin/agy",
+  geminiGuard: "/usr/local/bin/ghost-kitchen",
 });
 const TOKEN_ENV = Object.freeze({ claude: "CLAUDE_CODE_OAUTH_TOKEN", codex: "CODEX_ACCESS_TOKEN" });
 /** Model credentials and endpoints removed before the account's credential is set. */
@@ -119,7 +121,8 @@ export async function runWorkAccount(argv, {
 
   if (provider === "gemini") {
     return launchGeminiAccount({
-      account, args, env, binary: binaries.gemini, root: geminiRoot, pollMs, graceMs, log, signals, file,
+      account, args, env, binary: binaries.gemini, guardBinary: binaries.geminiGuard,
+      root: geminiRoot, pollMs, graceMs, log, signals, file,
     });
   }
 
@@ -134,7 +137,7 @@ export async function runWorkAccount(argv, {
 }
 
 async function launchGeminiAccount({
-  account, args, env, binary, root, pollMs, graceMs, log, signals, file,
+  account, args, env, binary, guardBinary, root, pollMs, graceMs, log, signals, file,
 }) {
   const decoded = decodeGeminiLogin(account.login);
   if (decoded === null) {
@@ -184,8 +187,19 @@ async function launchGeminiAccount({
     if (!childEnv.LANG) childEnv.LANG = "C.UTF-8";
 
     const launchArgs = args.length ? args : ["acp", "--disable-telemetry"];
+    let execBinary = binary;
+    let execArgs = launchArgs;
+    if (guardBinary && env.BUZZ_GEMINI_GUARD_DISABLE !== "1") {
+      try {
+        await access(guardBinary, fsConstants.X_OK);
+        execBinary = guardBinary;
+        execArgs = ["gemini-guard", "--", binary, ...launchArgs];
+      } catch {
+        // Guard binary absent (e.g. unit test fixtures); run agy directly.
+      }
+    }
     return await supervise({
-      binary, args: launchArgs, env: childEnv, signals, log, graceMs, pollMs,
+      binary: execBinary, args: execArgs, env: childEnv, signals, log, graceMs, pollMs,
       label: `work account ${account.id}`, provider: "gemini", file, check,
     });
   } catch (error) {
