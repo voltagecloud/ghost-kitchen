@@ -798,7 +798,14 @@ fn check_writes(
                         CHECKPOINT_SOURCE,
                         ANNOTATION_UPTIME_SECONDS,
                         ANNOTATION_CHECKPOINT_BYTES,
+                        FAILURE_DIAGNOSTICS,
                     ])
+                );
+                prop_assert!(
+                    annotations[FAILURE_DIAGNOSTICS].is_null()
+                        || annotations[FAILURE_DIAGNOSTICS]
+                            .as_str()
+                            .is_some_and(|s| s.len() <= buzz_backend_kubernetes::lifecycle::MAX_FAILURE_DIAGNOSTICS_BYTES)
                 );
                 // Only a key carries a source; `missing` clears it.
                 prop_assert_eq!(
@@ -1478,4 +1485,334 @@ async fn empty_namespace_reports_zero_active_uptime_gauges() {
     assert_eq!(summary.active_uptime_seconds_total, 0);
     assert_eq!(summary.active_oldest_uptime_seconds, 0);
     assert_eq!(summary.checkpoint_objects_observed, 0);
+}
+
+fn test_signing_identity() -> crate::mentions::Identity {
+    let keys = nostr::Keys::generate();
+    let owner_keys = nostr::Keys::generate();
+    crate::mentions::Identity {
+        name: "test-agent".into(),
+        namespace: NS.into(),
+        revision: "1".into(),
+        registered_at: 0,
+        owner: owner_keys.public_key(),
+        keys,
+        auth: nostr::Tag::parse(["auth", &owner_keys.public_key().to_hex()]).unwrap(),
+        relay: "wss://relay.example.test".into(),
+    }
+}
+
+fn failed_tag_detail(event: &nostr::Event) -> Option<String> {
+    event.tags.iter().find_map(|tag| {
+        let slice = tag.as_slice();
+        (slice.first().map(String::as_str) == Some(crate::pod_failure_watch::SANDBOX_FAILED_TAG))
+            .then(|| slice.get(2).cloned())
+            .flatten()
+    })
+}
+
+/// Regression: OOMKilled (exit 137) vs Error (exit 137) stay distinct through
+/// reconcile tombstone -> Pod cleanup -> post-cleanup Buzz failure notice.
+#[tokio::test]
+async fn failure_cleanup_notice_distinguishes_oomkilled_from_error_137_without_pod() {
+    let state = fake::Shared::default();
+    let now = {
+        let mut s = state.lock().unwrap();
+        let sb_oom = sandbox(
+            &s,
+            "sb-oom",
+            120,
+            "Running",
+            json!({ (INITIAL_POD): "pod-oom" }),
+        );
+        s.sandboxes.insert("sb-oom".into(), sb_oom);
+        let sb_err137 = sandbox(
+            &s,
+            "sb-err137",
+            120,
+            "Running",
+            json!({ (INITIAL_POD): "pod-err137" }),
+        );
+        s.sandboxes.insert("sb-err137".into(), sb_err137);
+        let mut oom_pod = pod(
+            &s,
+            "sb-oom",
+            "pod-oom",
+            120,
+            json!({
+                "terminated": {
+                    "exitCode": 137,
+                    "signal": 9,
+                    "reason": "OOMKilled",
+                    "finishedAt": "2027-01-15T08:00:00Z",
+                    "message": "SECRET_TOKEN=do-not-persist customer-data"
+                }
+            }),
+        );
+        oom_pod["spec"] = json!({
+            "containers": [{
+                "name": "agent",
+                "resources": { "limits": { "memory": "4Gi", "cpu": "2" } }
+            }]
+        });
+        oom_pod["status"]["phase"] = json!("Failed");
+        oom_pod["status"]["message"] = json!("raw pod message secret");
+        s.pods.insert("sb-oom".into(), oom_pod);
+
+        let mut err137_pod = pod(
+            &s,
+            "sb-err137",
+            "pod-err137",
+            120,
+            json!({
+                "terminated": {
+                    "exitCode": 137,
+                    "reason": "Error",
+                    "finishedAt": "2027-01-15T08:00:00Z",
+                    "message": "raw error termination message"
+                }
+            }),
+        );
+        err137_pod["status"]["phase"] = json!("Failed");
+        s.pods.insert("sb-err137".into(), err137_pod);
+        s.now
+    };
+
+    let r = reconciler(&state, FakeStore::default());
+    let mut memory = Memory::default();
+    let summary = pass(&r, &mut memory).await.unwrap();
+    assert_eq!(summary.tombstoned, 2);
+
+    // Simulate Sandbox controller deleting Pods after `operatingMode: Suspended`.
+    {
+        let mut s = state.lock().unwrap();
+        s.pods.clear();
+    }
+
+    let identity = test_signing_identity();
+    let thread_root = "b".repeat(64);
+
+    // 1. OOMKilled tombstone observed with pod = None
+    let oom_sb: DynamicObject = serde_json::from_value(stored(&state, "sb-oom")).unwrap();
+    assert_eq!(annotation(&oom_sb, ENDED_REASON), Some("failed"));
+    let oom_raw = annotation(&oom_sb, FAILURE_DIAGNOSTICS).expect("persisted OOM diagnostics");
+    assert!(!oom_raw.contains("SECRET_TOKEN"));
+    assert!(!oom_raw.contains("customer-data"));
+    assert!(!oom_raw.contains("raw pod message"));
+    let oom_parsed = FailureDiagnostics::parse_for_sandbox(&oom_sb).unwrap();
+    assert!(oom_parsed.resources.as_ref().unwrap().usage.is_none());
+    assert_eq!(oom_parsed.resources.as_ref().unwrap().limits.len(), 1);
+
+    let oom_detail =
+        crate::pod_failure_watch::failure_detail(&oom_sb, None, &owner(), now).unwrap();
+    assert_eq!(
+        oom_detail,
+        "OOMKilled (exit 137, signal 9); pod phase Failed; limit agent mem 4Gi/cpu 2"
+    );
+    let oom_event = crate::pod_failure_watch::build_failure_notice(
+        &identity,
+        "chan-1",
+        &thread_root,
+        "sb-oom",
+        &oom_detail,
+    )
+    .unwrap();
+    assert!(oom_event.verify().is_ok());
+    assert!(oom_event.content.contains(&oom_detail));
+    assert_eq!(
+        failed_tag_detail(&oom_event).as_deref(),
+        Some(oom_detail.as_str())
+    );
+
+    // 2. Error (exit 137) tombstone observed with pod = None — must NOT infer OOMKilled
+    let err_sb: DynamicObject = serde_json::from_value(stored(&state, "sb-err137")).unwrap();
+    assert_eq!(annotation(&err_sb, ENDED_REASON), Some("failed"));
+    let err_detail =
+        crate::pod_failure_watch::failure_detail(&err_sb, None, &owner(), now).unwrap();
+    assert_eq!(err_detail, "Error (exit 137); pod phase Failed");
+    assert!(!err_detail.contains("OOM"));
+    let err_event = crate::pod_failure_watch::build_failure_notice(
+        &identity,
+        "chan-1",
+        &thread_root,
+        "sb-err137",
+        &err_detail,
+    )
+    .unwrap();
+    assert!(err_event.verify().is_ok());
+    assert_eq!(
+        failed_tag_detail(&err_event).as_deref(),
+        Some(err_detail.as_str())
+    );
+}
+
+/// Regression: Pod eviction without containerStatuses captured by Pod watch
+/// survives Pod disappearance -> Lost tombstone -> Buzz failure notice.
+#[tokio::test]
+async fn eviction_without_container_state_survives_pod_disappearance_and_cleanup() {
+    let state = fake::Shared::default();
+    let evicted_pod: Pod = serde_json::from_value(json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": "sb-evict",
+            "namespace": NS,
+            "uid": "pod-evict",
+            "labels": {(LABEL_MANAGED_BY): MANAGED_BY, (LABEL_BINDING_VERSION): "2"},
+            "ownerReferences": [{
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "name": "sb-evict",
+                "uid": "sb-sb-evict",
+                "controller": true
+            }]
+        },
+        "status": {
+            "phase": "Failed",
+            "reason": "Evicted",
+            "message": "The node was low on resource: ephemeral-storage. SECRET=nope"
+        }
+    }))
+    .unwrap();
+
+    {
+        let mut s = state.lock().unwrap();
+        let sb_evict = sandbox(
+            &s,
+            "sb-evict",
+            300,
+            "Running",
+            json!({ (INITIAL_POD): "pod-evict" }),
+        );
+        s.sandboxes.insert("sb-evict".into(), sb_evict);
+    }
+
+    let r = reconciler(&state, FakeStore::default());
+    let mut memory = Memory::default();
+    // Pod watch observes the evicted Pod right before Kubernetes deletes it.
+    memory.observe_pod(&evicted_pod);
+
+    // First pass sees Pod absent -> starts LOST_GRACE_SECS timer.
+    let first = pass(&r, &mut memory).await.unwrap();
+    assert_eq!(first.tombstoned, 0);
+
+    // Advance past LOST_GRACE_SECS; Pod is still absent -> tombstones as `lost`
+    // while persisting the cached eviction diagnostics.
+    let now = {
+        let mut s = state.lock().unwrap();
+        s.now += chrono::Duration::seconds(buzz_backend_kubernetes::lifecycle::LOST_GRACE_SECS);
+        s.now
+    };
+    let second = pass(&r, &mut memory).await.unwrap();
+    assert_eq!(second.tombstoned, 1);
+
+    let sb: DynamicObject = serde_json::from_value(stored(&state, "sb-evict")).unwrap();
+    assert_eq!(annotation(&sb, ENDED_REASON), Some("lost"));
+    let raw = annotation(&sb, FAILURE_DIAGNOSTICS).expect("eviction diagnostics persisted");
+    assert!(!raw.contains("SECRET=nope"));
+    assert!(!raw.contains("The node was low"));
+
+    let detail = crate::pod_failure_watch::failure_detail(&sb, None, &owner(), now).unwrap();
+    assert_eq!(detail, "pod Evicted (phase Failed)");
+}
+
+/// Regression: native `tools` sidecar OOMKilled is preserved alongside `agent`
+/// failure after Pod cleanup.
+#[tokio::test]
+async fn sidecar_tools_oomkilled_is_preserved_after_cleanup() {
+    let state = fake::Shared::default();
+    let now = {
+        let mut s = state.lock().unwrap();
+        let sb_tools = sandbox(
+            &s,
+            "sb-tools",
+            120,
+            "Running",
+            json!({ (INITIAL_POD): "pod-tools" }),
+        );
+        s.sandboxes.insert("sb-tools".into(), sb_tools);
+        let mut tools_pod = pod(
+            &s,
+            "sb-tools",
+            "pod-tools",
+            120,
+            json!({ "terminated": { "exitCode": 1, "reason": "Error" } }),
+        );
+        tools_pod["spec"] = json!({
+            "initContainers": [{
+                "name": "tools",
+                "resources": { "limits": { "memory": "8Gi" } }
+            }],
+            "containers": [{
+                "name": "agent",
+                "resources": { "limits": { "memory": "2Gi" } }
+            }]
+        });
+        tools_pod["status"]["phase"] = json!("Failed");
+        tools_pod["status"]["initContainerStatuses"] = json!([{
+            "name": "tools",
+            "image": "i",
+            "imageID": "",
+            "ready": false,
+            "restartCount": 0,
+            "state": { "terminated": { "exitCode": 137, "signal": 9, "reason": "OOMKilled" } }
+        }]);
+        s.pods.insert("sb-tools".into(), tools_pod);
+        s.now
+    };
+
+    let r = reconciler(&state, FakeStore::default());
+    let summary = pass(&r, &mut Memory::default()).await.unwrap();
+    assert_eq!(summary.tombstoned, 1);
+
+    let sb: DynamicObject = serde_json::from_value(stored(&state, "sb-tools")).unwrap();
+    let detail = crate::pod_failure_watch::failure_detail(&sb, None, &owner(), now).unwrap();
+    assert_eq!(
+        detail,
+        "Error (exit 1); tools: OOMKilled (exit 137, signal 9); pod phase Failed; limit agent mem 2Gi, tools mem 8Gi"
+    );
+}
+
+/// Regression: clean completion leaves no failure diagnostics, clears any stale
+/// annotation, and produces no failure notice.
+#[tokio::test]
+async fn clean_completion_writes_no_failure_diagnostics_and_clears_stale_annotation() {
+    let state = fake::Shared::default();
+    let ckpt = key();
+    let now = {
+        let mut s = state.lock().unwrap();
+        let sb_clean = sandbox(
+            &s,
+            "sb-clean",
+            120,
+            "Running",
+            json!({
+                (INITIAL_POD): "pod-clean",
+                (FAILURE_DIAGNOSTICS): "{\"stale\":true}"
+            }),
+        );
+        s.sandboxes.insert("sb-clean".into(), sb_clean);
+        let mut clean_pod = pod(
+            &s,
+            "sb-clean",
+            "pod-clean",
+            120,
+            terminated(Some(&receipt(&ckpt))),
+        );
+        clean_pod["status"]["phase"] = json!("Succeeded");
+        s.pods.insert("sb-clean".into(), clean_pod);
+        s.now
+    };
+
+    let r = reconciler(&state, store_with(&[ckpt]));
+    let summary = pass(&r, &mut Memory::default()).await.unwrap();
+    assert_eq!(summary.tombstoned, 1);
+
+    let sb: DynamicObject = serde_json::from_value(stored(&state, "sb-clean")).unwrap();
+    assert_eq!(annotation(&sb, ENDED_REASON), Some("completed"));
+    assert_eq!(annotation(&sb, FAILURE_DIAGNOSTICS), None);
+    assert_eq!(
+        crate::pod_failure_watch::failure_detail(&sb, None, &owner(), now),
+        None
+    );
 }

@@ -18,9 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_backend_kubernetes::lifecycle::{
-    annotation, classify, is_checkpoint_key, sandbox_resource, Container, Observation,
-    PodObservation, State, AGENT_CONTAINER, ANNOTATION_CHECKPOINT_BYTES, ANNOTATION_UPTIME_SECONDS,
-    CHECKPOINT, CHECKPOINTING, CHECKPOINTING_DISABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON,
+    annotation, classify, is_checkpoint_key, sandbox_resource, Container, EndedReason,
+    FailureDiagnostics, Observation, PodDiagnosticSnapshot, PodObservation, State, AGENT_CONTAINER,
+    ANNOTATION_CHECKPOINT_BYTES, ANNOTATION_UPTIME_SECONDS, CHECKPOINT, CHECKPOINTING,
+    CHECKPOINTING_DISABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON, FAILURE_DIAGNOSTICS,
     GENERATION, INITIAL_POD, LABEL_BINDING_VERSION, LABEL_MANAGED_BY, LIFECYCLE, LIFECYCLE_ENDED,
     MANAGED_BY, RECOVERED_FROM, RESTORE_CHECKPOINT, SANDBOX_BINDING_VERSION,
 };
@@ -57,6 +58,10 @@ const _: () = assert!(PASS_DEADLINE.as_secs() * 2 <= crate::server::MIN_WINDOW.a
 /// dropped (their sessions fall back to an S3 listing of their own prefix,
 /// as after a restart).
 const MAX_RECEIPTS: usize = 256;
+
+/// Sanitized Pod failure snapshots retained per namespace so crash/eviction
+/// diagnostics survive if a Pod disappears between reconcile passes.
+const MAX_DIAGNOSTICS: usize = 256;
 
 mod inventory;
 
@@ -98,18 +103,32 @@ pub struct Memory {
     /// Pod uid → the agent container's raw termination message. Untrusted
     /// until [`evidence::from_receipt`] binds it to the session prefix and S3.
     receipts: HashMap<String, String>,
+    /// Pod uid → bounded, sanitized failure diagnostics captured from a
+    /// failing/evicted Pod before deletion.
+    diagnostics: HashMap<String, PodDiagnosticSnapshot>,
     /// (Sandbox uid, Event reason) already reported.
     reported: HashSet<(String, &'static str)>,
 }
 
 impl Memory {
-    /// Record a terminated agent container's termination message. Fed by
-    /// the Pod watch and by every pass, so a Pod deleted between passes
-    /// (a stop, a replacement) still leaves its receipt behind.
+    /// Record a terminated agent container's termination message and any
+    /// sanitized failure diagnostics. Fed by the Pod watch and by every pass,
+    /// so a Pod deleted between passes (a stop, an eviction, a replacement)
+    /// still leaves its receipt or failure evidence behind.
     pub fn observe_pod(&mut self, pod: &Pod) {
-        let Some(uid) = pod.metadata.uid.as_deref() else {
+        let Some(uid) = pod.metadata.uid.as_deref().filter(|u| !u.is_empty()) else {
             return;
         };
+        if let Some(snapshot) = PodDiagnosticSnapshot::from_pod(pod) {
+            if self.diagnostics.len() >= MAX_DIAGNOSTICS && !self.diagnostics.contains_key(uid) {
+                tracing::warn!(
+                    pod_uid = uid,
+                    "diagnostics memory full; dropping failure snapshot"
+                );
+            } else {
+                self.diagnostics.insert(uid.to_string(), snapshot);
+            }
+        }
         let message = pod
             .status
             .as_ref()
@@ -129,12 +148,13 @@ impl Memory {
         self.receipts.insert(uid.to_string(), message.to_string());
     }
 
-    /// Forget everything about Sandboxes that no longer exist, and receipts
-    /// of Pods no live Sandbox is bound to.
+    /// Forget everything about Sandboxes that no longer exist, and receipts or
+    /// failure snapshots of Pods no live Sandbox is bound to.
     fn retain(&mut self, live: &HashSet<String>, bound_pods: &HashSet<String>) {
         self.pod_missing_since.retain(|uid, _| live.contains(uid));
         self.completed_since.retain(|uid, _| live.contains(uid));
         self.receipts.retain(|uid, _| bound_pods.contains(uid));
+        self.diagnostics.retain(|uid, _| bound_pods.contains(uid));
         self.reported.retain(|(uid, _)| live.contains(uid));
     }
 }
@@ -494,8 +514,28 @@ impl<S: CheckpointStore> Reconciler<S> {
                 _ => now,
             };
             let action = plan(&state, &evidence, now, hold_since);
+            let failure_diagnostics = match &action {
+                Action::Tombstone { reason, .. } => failure_diagnostics_for_tombstone(
+                    *reason,
+                    &sandbox,
+                    pod.as_ref(),
+                    &observation,
+                    memory,
+                    now,
+                ),
+                _ => None,
+            };
             match self
-                .apply(namespace, &sandbox, &state, &action, now, memory, summary)
+                .apply(
+                    namespace,
+                    &sandbox,
+                    &state,
+                    &action,
+                    failure_diagnostics.as_ref(),
+                    now,
+                    memory,
+                    summary,
+                )
                 .await
             {
                 Ok(()) => {
@@ -665,6 +705,7 @@ impl<S: CheckpointStore> Reconciler<S> {
         sandbox: &DynamicObject,
         state: &State,
         action: &Action,
+        failure_diagnostics: Option<&FailureDiagnostics>,
         now: DateTime<Utc>,
         memory: &mut Memory,
         summary: &mut Summary,
@@ -731,6 +772,9 @@ impl<S: CheckpointStore> Reconciler<S> {
                 if self.dry_run {
                     return Ok(());
                 }
+                let encoded_diagnostics = failure_diagnostics.and_then(FailureDiagnostics::encode);
+                let diagnostics_summary =
+                    failure_diagnostics.and_then(FailureDiagnostics::summary_detail);
                 let patch = tombstone_patch(
                     sandbox,
                     reason.as_str(),
@@ -738,6 +782,7 @@ impl<S: CheckpointStore> Reconciler<S> {
                     *source,
                     uptime_secs,
                     *checkpoint_bytes,
+                    encoded_diagnostics.as_deref(),
                     now,
                 );
                 match self
@@ -782,10 +827,14 @@ impl<S: CheckpointStore> Reconciler<S> {
                     "SessionEnded",
                     "Normal",
                     &format!(
-                        "session ended ({}); checkpoint: {checkpoint}{}",
+                        "session ended ({}); checkpoint: {checkpoint}{}{}",
                         reason.as_str(),
                         source
                             .map(|s| format!(" (source: {s})"))
+                            .unwrap_or_default(),
+                        diagnostics_summary
+                            .as_deref()
+                            .map(|d| format!("; diagnostics: {d}"))
                             .unwrap_or_default()
                     ),
                     now,
@@ -885,9 +934,48 @@ impl<S: CheckpointStore> Reconciler<S> {
     }
 }
 
+/// Capture generation-bound failure diagnostics for a failed tombstone before
+/// Pod cleanup. Never returns diagnostics for non-failure endings (`Completed`,
+/// `Stopped`, `Replaced`, `BindAbandoned`) and never reads from an unowned or
+/// replacement Pod.
+fn failure_diagnostics_for_tombstone(
+    reason: EndedReason,
+    sandbox: &DynamicObject,
+    pod: Option<&Pod>,
+    observation: &Observation<'_>,
+    memory: &Memory,
+    now: DateTime<Utc>,
+) -> Option<FailureDiagnostics> {
+    if !matches!(
+        reason,
+        EndedReason::Failed | EndedReason::BindingFailed | EndedReason::Lost
+    ) {
+        return None;
+    }
+    let generation = annotation(sandbox, GENERATION)?;
+    let initial_uid = observation.initial_pod?;
+    let live_snapshot = pod
+        .filter(|_| {
+            observation
+                .pod
+                .as_ref()
+                .is_some_and(|observed| observed.owned && observed.uid == initial_uid)
+        })
+        .and_then(PodDiagnosticSnapshot::from_pod);
+    let snapshot = live_snapshot
+        .as_ref()
+        .or_else(|| memory.diagnostics.get(initial_uid))?;
+    FailureDiagnostics::from_snapshot(snapshot, generation, Some(initial_uid), now)
+}
+
 /// The one write that ends a session: a JSON merge patch guarded by the
 /// observed resourceVersion. It only ever sets `Suspended`. A `None` source,
-/// uptime, or checkpoint byte size removes any stale value (merge patch `null`).
+/// uptime, checkpoint byte size, or failure diagnostics removes any stale
+/// value (merge patch `null`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single tombstone merge-patch builder; each field maps one-to-one to a Sandbox annotation"
+)]
 pub fn tombstone_patch(
     sandbox: &DynamicObject,
     reason: &str,
@@ -895,6 +983,7 @@ pub fn tombstone_patch(
     source: Option<&str>,
     uptime_secs: Option<u64>,
     checkpoint_bytes: Option<u64>,
+    failure_diagnostics: Option<&str>,
     now: DateTime<Utc>,
 ) -> serde_json::Value {
     let uptime = uptime_secs.map(|secs| secs.to_string());
@@ -910,6 +999,7 @@ pub fn tombstone_patch(
                 (CHECKPOINT_SOURCE): source,
                 (ANNOTATION_UPTIME_SECONDS): uptime,
                 (ANNOTATION_CHECKPOINT_BYTES): bytes,
+                (FAILURE_DIAGNOSTICS): failure_diagnostics,
             },
         },
         "spec": {"operatingMode": "Suspended"},
