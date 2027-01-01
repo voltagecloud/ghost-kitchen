@@ -56,6 +56,7 @@ IMAGES = {
             # It installs and tests the agent image's pinned Antigravity and Grok CLIs.
             "voltage/images/buzz-agent/install-agy.sh",
             "voltage/images/buzz-agent/install-grok.sh",
+            "voltage/images/buzz-agent/grok-requirements.toml",
             "voltage/images/buzz-agent/test-agy-acp.py",
         ],
         "packages": ["buzz-cli"],

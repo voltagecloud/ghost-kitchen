@@ -1074,6 +1074,27 @@ docker exec "$NAME" node -e '
   if (codex.env.CLAUDE_CODE_OAUTH_TOKEN !== "" || config.agents.providers.claude.env.CODEX_ACCESS_TOKEN !== "") process.exit(1);
   const claudeDefaults = JSON.parse(fs.readFileSync("/etc/claude-code/managed-settings.json"));
   if (claudeDefaults.effortLevel !== "medium") process.exit(1);
+  const grokReq = fs.readFileSync("/etc/grok/requirements.toml", "utf8");
+  for (const line of ["telemetry = false", "trace_upload = false", "error_reporting = false", "enabled = false"]) {
+    if (!grokReq.includes(line)) process.exit(1);
+  }
+  const { execFileSync } = require("node:child_process");
+  const inspectOut = execFileSync("/usr/local/bin/grok", ["inspect", "--json"], {
+    env: { HOME: "/tmp", GROK_HOME: "/tmp/.grok-inspect-test", PATH: "/usr/local/bin:/usr/bin:/bin" },
+    encoding: "utf8",
+  });
+  for (const [k, v] of Object.entries({
+    DISABLE_TELEMETRY: "1",
+    DISABLE_ERROR_REPORTING: "1",
+    GROK_TELEMETRY_ENABLED: "false",
+    GROK_TELEMETRY_TRACE_UPLOAD: "false",
+    GROK_TELEMETRY_MIXPANEL_ENABLED: "false",
+    GROK_DISABLE_EXPERIMENTS: "1",
+  })) {
+    if (process.env[k] !== v) process.exit(1);
+  }
+  const layers = JSON.parse(inspectOut)?.configSources?.layers || [];
+  if (!layers.some((l) => l.role === "system-requirements" && l.path === "/etc/grok/requirements.toml")) process.exit(1);
   const allow = config.agents.providers.claude.options.settings.permissions.allow;
   for (const tool of ["WebFetch", "WebSearch", "mcp__buzz__buzz_read", "mcp__buzz__buzz_write"]) if (!allow.includes(tool)) process.exit(1);
   if (allow.includes("Bash(buzz:*)") || allow.some((rule) => /workflows (create|update|trigger)/.test(rule))) process.exit(1);

@@ -1,0 +1,11 @@
+[features]
+telemetry = false
+
+[telemetry]
+trace_upload = false
+
+[diagnostics]
+error_reporting = false
+
+[experiments]
+enabled = false

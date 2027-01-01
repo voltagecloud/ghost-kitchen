@@ -118,6 +118,7 @@ voltage/
 !voltage/images/buzz-agent/silverbullet.py
 !voltage/images/buzz-agent/install-agy.sh
 !voltage/images/buzz-agent/install-grok.sh
+!voltage/images/buzz-agent/grok-requirements.toml
 
 
 !crates/buzz-cli/src/bin/

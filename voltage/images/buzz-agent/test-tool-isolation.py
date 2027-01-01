@@ -696,7 +696,10 @@ class CodexSettings(unittest.TestCase):
     def test_codex_config_disables_builtin_tools_only_when_isolated(self):
         profile = load('agent_profile', 'profile.py')
         plain = profile.codex_config({})
-        self.assertEqual(plain, 'cli_auth_credentials_store = "file"\n')
+        self.assertEqual(
+            plain,
+            'cli_auth_credentials_store = "file"\n\n[analytics]\nenabled = false\n\n[feedback]\nenabled = false\n',
+        )
         isolated = profile.codex_config({'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'})
         for key in ('shell_tool = false', 'unified_exec = false', 'apply_patch_freeform = false',
                     'inherit = "none"', 'cli_auth_credentials_store = "file"'):
@@ -782,11 +785,17 @@ class CodexSettings(unittest.TestCase):
         self.assertEqual(iso_env['HOME'], '/home/agent-provider')
         self.assertEqual(iso_env['GROK_HOME'], '/home/agent-provider/.grok')
         self.assertEqual(iso_env['XAI_API_KEY'], 'xai-synthetic')
+        self.assertEqual(iso_env['DISABLE_TELEMETRY'], '1')
+        self.assertEqual(iso_env['DISABLE_ERROR_REPORTING'], '1')
+        self.assertEqual(iso_env['GROK_TELEMETRY_ENABLED'], 'false')
+        self.assertEqual(iso_env['GROK_TELEMETRY_TRACE_UPLOAD'], 'false')
+        self.assertEqual(iso_env['GROK_TELEMETRY_MIXPANEL_ENABLED'], 'false')
+        self.assertEqual(iso_env['GROK_DISABLE_EXPERIMENTS'], '1')
         for forbidden in ('OPENAI_API_KEY', 'HTTPS_PROXY', 'LD_PRELOAD'):
             self.assertNotIn(forbidden, iso_env)
         self.assertNotIn('XAI_API_KEY', buzz_grok.runtime_env({}))
 
-        # grok_sign_in enforces 6144-byte raw / 8192-byte canonical base64 and non-whitespace tokens.
+        # grok_sign_in enforces 6144-byte raw / 8192-byte canonical base64, UTF-8, and non-whitespace tokens.
         valid_json = json.dumps({'https://auth.x.ai::u': {'key': 'xai-tok', 'email': 'dev@voltage.cloud'}})
         encoded = base64.b64encode(valid_json.encode()).decode('ascii')
         self.assertEqual(profile.grok_sign_in(encoded), valid_json)
@@ -795,6 +804,7 @@ class CodexSettings(unittest.TestCase):
             'not-base64!!!',
             base64.b64encode(b'{}').decode('ascii'),
             base64.b64encode(b'{"access_token": "   "}').decode('ascii'),
+            base64.b64encode(valid_json.encode('utf-16')).decode('ascii'),
             base64.b64encode(json.dumps({'access_token': 'x' * 6200}).encode()).decode('ascii'),
             encoded + '\n',
         ):
@@ -849,10 +859,37 @@ class CodexSettings(unittest.TestCase):
             self.assertEqual(auth_file.stat().st_mode & 0o777, 0o600)
             self.assertEqual(auth_file.read_text(), valid_json)
 
-        # Unrouted configure_models exports xai_api_key as XAI_API_KEY.
-        model_env = {}
-        profile.configure_models({'models': {'xai_api_key': 'xai-dev-key'}}, model_env, None, sign=False)
-        self.assertEqual(model_env['XAI_API_KEY'], 'xai-dev-key')
+        # Unrouted configure_models exports xai_api_key as XAI_API_KEY and clears any stale auth.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = Path(tmp)
+            stale_auth = provider / '.grok/auth.json'
+            stale_auth.parent.mkdir(parents=True, exist_ok=True)
+            stale_auth.write_text(valid_json)
+            model_env = {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}
+            with patch.object(profile.buzz_env, 'PROVIDER_HOME', provider):
+                profile.configure_models({'models': {'xai_api_key': 'xai-dev-key'}}, model_env, None, sign=False)
+            self.assertEqual(model_env['XAI_API_KEY'], 'xai-dev-key')
+            self.assertFalse(stale_auth.exists())
+
+        # Symlinked .grok directory is never traversed when clearing stale auth.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / 'outside'
+            outside.mkdir()
+            victim = outside / 'auth.json'
+            victim.write_text('keep-me')
+            provider = root / 'provider'
+            provider.mkdir()
+            (provider / '.grok').symlink_to(outside)
+            model_env = {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}
+            with patch.object(profile.buzz_env, 'PROVIDER_HOME', provider):
+                profile.configure_models({'models': {'xai_api_key': 'xai-dev-key'}}, model_env, None, sign=False)
+            self.assertTrue(victim.exists())
+
+        # codex_config disables analytics and feedback telemetry in both plain and isolated modes.
+        for cfg_text in (profile.codex_config({}), profile.codex_config({'BUZZ_TOOLS_SOCKET': '/run/sock'})):
+            self.assertIn('[analytics]\nenabled = false', cfg_text)
+            self.assertIn('[feedback]\nenabled = false', cfg_text)
 
         # work action refuses BUZZ_ROUTED_GROK_LOGIN.
         with patch.dict(os.environ, {'BUZZ_ROUTED_GROK_LOGIN': encoded}, clear=False), \

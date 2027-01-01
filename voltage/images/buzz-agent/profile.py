@@ -215,7 +215,8 @@ def grok_sign_in(value):
         raw = base64.b64decode(value, validate=True)
         require(0 < len(raw) <= 6144 and base64.b64encode(raw).decode('ascii') == value,
                 'Invalid Grok sign-in')
-        saved = json.loads(raw)
+        text = raw.decode('utf-8')
+        saved = json.loads(text)
     except ValueError:
         raise Refused('Invalid Grok sign-in') from None
     has_token = isinstance(saved, dict) and (
@@ -224,7 +225,7 @@ def grok_sign_in(value):
                for v in saved.values())
     )
     require(has_token, 'Invalid Grok sign-in')
-    return raw.decode()
+    return text
 
 
 def configure_grok(value):
@@ -341,7 +342,11 @@ def codex_config(env):
     # With tools in a separate container, Codex's own shell and patch tools would
     # run beside the login. Turn them off so work goes through the MCP server,
     # and give any remaining shell an empty environment.
-    text = 'cli_auth_credentials_store = "file"\n'
+    text = (
+        'cli_auth_credentials_store = "file"\n'
+        '\n[analytics]\nenabled = false\n'
+        '\n[feedback]\nenabled = false\n'
+    )
     if env.get('BUZZ_TOOLS_SOCKET'):
         text += ('\n[features]\nshell_tool = false\nunified_exec = false\napply_patch_freeform = false\n'
                  '\n[shell_environment_policy]\ninherit = "none"\n')
@@ -856,6 +861,15 @@ def configure_models(profile, env, gemini_login, sign=True, *, codex_grant=None,
         env['CLAUDE_CODE_OAUTH_TOKEN'] = profile['models']['claude_oauth_token']
     if 'xai_api_key' in profile['models']:
         env['XAI_API_KEY'] = profile['models']['xai_api_key']
+        if grok_login is None:
+            # Grok Build prefers ~/.grok/auth.json over XAI_API_KEY; clear any stale
+            # cached login so API-key launches cannot silently use a personal session.
+            # Refuse to traverse a symlinked .grok directory.
+            stale_grok_dir = buzz_env.provider_home(env) / '.grok'
+            stale_grok_auth = stale_grok_dir / 'auth.json'
+            if (not stale_grok_dir.is_symlink() and stale_grok_dir.is_dir()
+                    and (stale_grok_auth.exists() or stale_grok_auth.is_symlink())):
+                stale_grok_auth.unlink()
     if gemini_login is not None:
         configure_gemini(gemini_login)
     if grok_login is not None:
