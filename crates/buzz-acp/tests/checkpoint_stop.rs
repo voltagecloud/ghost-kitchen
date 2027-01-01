@@ -10,6 +10,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use nostr::EventBuilder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -425,5 +426,391 @@ async fn hold_offline(events: &Path) {
     .is_ok()
     {
         std::fs::write(events.with_file_name("early-save"), "").unwrap();
+    }
+}
+
+/// Exercise a long active first turn in the real `buzz-acp` binary: the
+/// adapter edits a tracked file and adds a new file, writes build artifacts,
+/// and stays busy (compiling). The harness triggers an intermediate save
+/// before any idle point, skips the subsequent unchanged tick, and is then
+/// killed abruptly with SIGKILL without a graceful stop. A fresh session
+/// restores the verified intermediate archive and recovers both files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_first_turn_sigkill_recovers_in_flight_edits_in_fresh_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin = dir.join("bin");
+    let workspace = dir.join("workspace");
+    let repo = workspace.join("order-up-repo");
+    let s3_dir = dir.join("s3");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&s3_dir).unwrap();
+
+    // Initialize a synthetic git repository with a tracked file and origin.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed", args);
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Order Up Fixture"]);
+    run_git(&["config", "user.email", "fixture@example.invalid"]);
+    run_git(&[
+        "remote",
+        "add",
+        "origin",
+        "ssh://git@ssh.github.com:443/example/order-up-repo.git",
+    ]);
+    std::fs::write(repo.join("tracked.rs"), "pub fn version() -> u32 { 1 }\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: base commit"]);
+    let head = run_git(&["rev-parse", "HEAD"]);
+    run_git(&["update-ref", "refs/remotes/origin/main", &head]);
+
+    // Local fake `aws` CLI storing S3 objects under `s3_dir`.
+    write_script(
+        &bin.join("aws"),
+        r#"#!/usr/bin/env python3
+import base64, hashlib, json, os, shutil, sys
+from pathlib import Path
+store = Path(os.environ['FAKE_S3_DIR'])
+args = sys.argv[1:]
+op = args[1]
+def arg(flag):
+    return args[args.index(flag) + 1]
+bucket, key = arg('--bucket'), arg('--key')
+target = store / bucket / key
+meta = store / bucket / (key + '.meta.json')
+if op == 'put-object':
+    body = Path(arg('--body'))
+    checksum = arg('--checksum-sha256')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(body, target)
+    actual = base64.b64encode(hashlib.sha256(target.read_bytes()).digest()).decode()
+    assert actual == checksum
+    meta.write_text(json.dumps({'ChecksumSHA256': actual, 'ContentLength': target.stat().st_size}))
+    print(json.dumps({'ETag': '"fake"'}))
+elif op == 'head-object':
+    print(meta.read_text())
+elif op == 'get-object':
+    shutil.copyfile(target, Path(args[-1]))
+    print(meta.read_text())
+"#,
+    );
+
+    let checkpoint_py = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../voltage/images/buzz-agent/checkpoint.py")
+        .canonicalize()
+        .unwrap();
+    write_script(
+        &bin.join("buzz-agent-checkpoint"),
+        &format!(
+            "#!/bin/sh\nexec python3 '{}' \"$@\" --workspace '{}'\n",
+            checkpoint_py.display(),
+            workspace.display()
+        ),
+    );
+
+    // Adapter that accepts initialize + session/new, then on session/prompt
+    // edits tracked.rs, creates new_feature.rs, writes a build artifact, and
+    // blocks forever (simulating a long compilation in Turn 1).
+    let long_adapter = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+repo = Path('{}')
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize':
+        res = {{'protocolVersion': 2, 'agentCapabilities': {{}}, 'authMethods': []}}
+    elif method == 'session/new':
+        res = {{'sessionId': 'long-turn-session'}}
+    elif method == 'session/prompt':
+        (repo / 'tracked.rs').write_text('pub fn version() -> u32 {{ 2 }}\n')
+        (repo / 'new_feature.rs').write_text('pub const FEATURE: &str = "saved-mid-turn";\n')
+        (repo / 'target' / 'debug').mkdir(parents=True, exist_ok=True)
+        (repo / 'target' / 'debug' / 'build.o').write_bytes(b'build-artifact')
+        (repo.parent / 'edits-written').write_text('done')
+        while True:
+            time.sleep(60)
+    else:
+        res = {{}}
+    if 'id' in msg:
+        print(json.dumps({{'jsonrpc': '2.0', 'id': msg['id'], 'result': res}}), flush=True)
+"#,
+        repo.display()
+    );
+    write_script(&dir.join("long-adapter"), &long_adapter);
+
+    let agent_keys = nostr::Keys::generate();
+    let owner_keys = nostr::Keys::generate();
+    let channel_id = uuid::Uuid::new_v4().to_string();
+    let mention = EventBuilder::new(
+        nostr::Kind::Custom(9),
+        "Implement feature and run cargo build",
+    )
+    .tags([
+        nostr::Tag::parse(["h", &channel_id]).unwrap(),
+        nostr::Tag::parse(["p", &agent_keys.public_key().to_hex()]).unwrap(),
+    ])
+    .sign_with_keys(&owner_keys)
+    .unwrap();
+    let channel_meta = EventBuilder::new(nostr::Kind::Custom(39000), "")
+        .tags([
+            nostr::Tag::parse(["d", &channel_id]).unwrap(),
+            nostr::Tag::parse(["name", "order-up-test"]).unwrap(),
+        ])
+        .sign_with_keys(&owner_keys)
+        .unwrap();
+    let membership = EventBuilder::new(nostr::Kind::Custom(39002), "")
+        .tags([
+            nostr::Tag::parse(["d", &channel_id]).unwrap(),
+            nostr::Tag::parse(["p", &agent_keys.public_key().to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&owner_keys)
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let relay = tokio::spawn(serve_mention_relay(
+        listener,
+        mention,
+        channel_meta,
+        membership,
+    ));
+
+    let mut search_path = std::ffi::OsString::from(&bin);
+    search_path.push(":");
+    search_path.push(std::env::var_os("PATH").unwrap_or_default());
+    let log = std::fs::File::create(dir.join("harness.log")).unwrap();
+    let generation = "1".repeat(32);
+    let mut child = tokio::process::Command::new(binaries::acp())
+        .env_clear()
+        .env("PATH", &search_path)
+        .env("HOME", dir)
+        .env("FAKE_S3_DIR", &s3_dir)
+        .env("BUZZ_CHECKPOINT_BUCKET", "agent-checkpoints-test")
+        .env("BUZZ_CHECKPOINT_PREFIX", "dev01/")
+        .env("BUZZ_MANAGED_AGENT_START_NONCE", &generation)
+        .args([
+            "--private-key",
+            &agent_keys.secret_key().to_secret_hex(),
+            "--agent-owner",
+            &owner_keys.public_key().to_hex(),
+            "--relay-url",
+            &relay_url,
+            "--agent-command",
+            dir.join("long-adapter").to_str().unwrap(),
+            "--agent-args",
+            "",
+            "--checkpoint-on-stop",
+            "--checkpoint-in-turn-secs",
+            "1",
+            "--activity-log",
+            "--no-memory",
+        ])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    // Wait for Turn 1 edits to land, an intermediate checkpoint to save, AND a
+    // subsequent unchanged tick to skip without uploading a second object.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let content = logs(dir);
+            if content.contains("checkpoint_saved") && content.contains("checkpoint_skipped") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "intermediate checkpoint did not save and skip unchanged: {}",
+            logs(dir)
+        )
+    });
+
+    // Abruptly kill the harness (SIGKILL) during Turn 1 without a graceful stop.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let _ = child.wait().await;
+    relay.abort();
+    let _ = relay.await;
+
+    // Intermediate saves must never write the final receipt file.
+    assert!(!workspace
+        .join(".config/buzz-agent/checkpoint.json")
+        .exists());
+
+    // Exactly one verified archive exists under the session prefix (unchanged tick did not re-upload).
+    let session_dir = s3_dir
+        .join("agent-checkpoints-test")
+        .join("dev01")
+        .join(&generation);
+    let archives: Vec<_> = std::fs::read_dir(&session_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().to_string_lossy().ends_with(".tar.gz"))
+        .collect();
+    assert_eq!(archives.len(), 1, "expected exactly 1 intermediate archive");
+    let key = format!(
+        "dev01/{generation}/{}",
+        archives[0].file_name().to_string_lossy()
+    );
+
+    // Recover into a fresh session workspace and verify tracked + new files survived.
+    let fresh_ws = dir.join("fresh-session");
+    std::fs::create_dir_all(&fresh_ws).unwrap();
+    let restore = std::process::Command::new("python3")
+        .arg(&checkpoint_py)
+        .args([
+            "restore-once",
+            "--key",
+            &key,
+            "--workspace",
+            fresh_ws.to_str().unwrap(),
+        ])
+        .env("PATH", &search_path)
+        .env("FAKE_S3_DIR", &s3_dir)
+        .env("BUZZ_CHECKPOINT_BUCKET", "agent-checkpoints-test")
+        .env("BUZZ_CHECKPOINT_PREFIX", "dev01/")
+        .env("BUZZ_MANAGED_AGENT_START_NONCE", "2".repeat(32))
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "restore-once failed: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh_ws.join("order-up-repo/tracked.rs")).unwrap(),
+        "pub fn version() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh_ws.join("order-up-repo/new_feature.rs")).unwrap(),
+        "pub const FEATURE: &str = \"saved-mid-turn\";\n"
+    );
+    assert!(!fresh_ws.join("order-up-repo/target").exists());
+}
+
+async fn serve_mention_relay(
+    listener: TcpListener,
+    mention: nostr::Event,
+    channel_meta: nostr::Event,
+    membership: nostr::Event,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    let mention_json = serde_json::to_value(&mention).unwrap();
+    let meta_json = serde_json::to_value(&channel_meta).unwrap();
+    let member_json = serde_json::to_value(&membership).unwrap();
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mention_json = mention_json.clone();
+        let meta_json = meta_json.clone();
+        let member_json = member_json.clone();
+        connections.spawn(async move {
+            let mut head = [0; 4096];
+            let peeked = loop {
+                let n = stream.peek(&mut head).await.unwrap_or(0);
+                if n == 0 || n == head.len() || head[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break n;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let head_str = String::from_utf8_lossy(&head[..peeked]).to_ascii_lowercase();
+            if !head_str.contains("upgrade: websocket") {
+                let mut stream = stream;
+                let length: usize = head_str
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                while request
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .is_none_or(|end| request.len() < end + 4 + length)
+                {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&request);
+                let payload = if body_str.contains("39002") {
+                    serde_json::to_string(&vec![&member_json]).unwrap()
+                } else if body_str.contains("39000") {
+                    serde_json::to_string(&vec![&meta_json]).unwrap()
+                } else {
+                    "[]".to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                return;
+            }
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let _ = ws
+                .send(Message::Text(r#"["AUTH","challenge"]"#.into()))
+                .await;
+            let mut delivered = false;
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(frame) =
+                    serde_json::from_str::<serde_json::Value>(message.to_text().unwrap_or(""))
+                else {
+                    continue;
+                };
+                match frame[0].as_str() {
+                    Some("AUTH" | "EVENT") => {
+                        let reply = serde_json::json!(["OK", frame[1]["id"], true, ""]);
+                        if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("REQ") => {
+                        let sub_id = frame[1].as_str().unwrap_or("");
+                        let wants_kind_9 = frame[2]["kinds"]
+                            .as_array()
+                            .is_some_and(|ks| ks.iter().any(|k| k.as_u64() == Some(9)));
+                        if wants_kind_9 && !delivered {
+                            delivered = true;
+                            let ev = serde_json::json!(["EVENT", sub_id, &mention_json]);
+                            if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        let eose = serde_json::json!(["EOSE", sub_id]);
+                        if ws.send(Message::Text(eose.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
 }

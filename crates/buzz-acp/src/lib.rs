@@ -3970,6 +3970,11 @@ async fn run_harness(
         } else {
             Duration::ZERO
         },
+        if config.checkpoint_on_stop {
+            Duration::from_secs(config.checkpoint_in_turn_secs)
+        } else {
+            Duration::ZERO
+        },
         observer.clone(),
     );
 
@@ -4229,6 +4234,15 @@ async fn run_harness(
             });
         }
 
+        // During a long active turn, periodically trigger a bounded
+        // intermediate checkpoint so an abrupt Sandbox loss preserves
+        // in-flight edits before any idle point is reached.
+        turn_checkpoints.during_turn(checkpoint::Busy {
+            turn_in_flight: queue.has_in_flight(),
+            prompt_tasks: !pool.join_set.is_empty(),
+            work_queued: queue.has_undispatched_work(),
+        });
+
         // Reap completed respawn handles from the JoinSet. Payloads are
         // delivered out-of-band through `respawn_rx` (selected below), so the
         // JoinSet is never joined by the normal flow — Tokio retains finished
@@ -4247,8 +4261,14 @@ async fn run_harness(
         } else {
             None
         };
-        let maintenance_at = (pool_ready || turn_checkpoints.is_pending())
-            .then_some(last_maintenance + maintenance_interval);
+        let maintenance_at = [
+            (pool_ready || turn_checkpoints.is_pending())
+                .then_some(last_maintenance + maintenance_interval),
+            turn_checkpoints.next_in_turn_deadline(queue.has_in_flight()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         // Borrow result_rx and join_set simultaneously via split-borrow helper.
         pool.retain_held_scopes(|scope| queue.has_pending_scope(scope));
@@ -12384,6 +12404,7 @@ mod build_mcp_servers_tests {
             deny_only: false,
             checkpoint_on_stop: false,
             checkpoint_after_turn_secs: 0,
+            checkpoint_in_turn_secs: 0,
             exit_after_inactivity_secs: 0,
             lazy_pool: false,
             idle_pool_sleep_secs: 0,
@@ -13825,6 +13846,7 @@ mod error_outcome_emission_tests {
             deny_only: false,
             checkpoint_on_stop: false,
             checkpoint_after_turn_secs: 0,
+            checkpoint_in_turn_secs: 0,
             exit_after_inactivity_secs: 0,
             lazy_pool: false,
             idle_pool_sleep_secs: 0,

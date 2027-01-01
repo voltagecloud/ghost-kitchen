@@ -57,6 +57,10 @@ impl ActivityRecorder {
         let mut details = json!({});
         let kind = match event.kind.as_str() {
             "checkpoint_started" | "checkpoint_receipt_failed" => event.kind.as_str(),
+            "checkpoint_skipped" => {
+                details["reason"] = event.payload["reason"].as_str().into();
+                event.kind.as_str()
+            }
             "checkpoint_failed" | "checkpoint_quarantine_failed" => {
                 details["reason"] = event.payload["reason"].as_str().into();
                 details["exit_code"] = event.payload["exit_code"].as_i64().into();

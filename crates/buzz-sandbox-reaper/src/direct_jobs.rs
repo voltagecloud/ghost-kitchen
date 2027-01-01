@@ -161,6 +161,28 @@ pub struct DirectJobStartRequest {
     pub job_events: DirectJobEvents,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub recovery: Option<DirectJobRecovery>,
+}
+
+/// Recovery mode for resuming an ended job Sandbox on the same thread.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectJobRecoveryMode {
+    Checkpoint,
+    Fresh,
+}
+
+/// Explicit recovery directive for resuming an ended job Sandbox on the same
+/// `(channel_id, thread_root)`.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectJobRecovery {
+    pub mode: DirectJobRecoveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_before: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unless_stopped: bool,
 }
 
 /// Job telemetry configuration for `POST /v1/jobs/start`.
@@ -306,6 +328,11 @@ impl ApiError {
             "session_ended"
             | "session_ending"
             | "session_deleting"
+            | "session_active"
+            | "no_checkpoint"
+            | "no_ended_session"
+            | "recovery_interrupted"
+            | "recovery_mode_conflict"
             | "config_differs"
             | "job_binding_conflict"
             | "work_accounts_conflict"
@@ -791,11 +818,21 @@ async fn handle_start(
     )
     .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
 
+    let recovery_value = req
+        .recovery
+        .map(|recovery| {
+            serde_json::to_value(recovery).map_err(|_| {
+                ApiError::bad_request("invalid_recovery", "could not encode recovery directive")
+            })
+        })
+        .transpose()?;
+
     let mut launch = start
-        .request(
+        .request_with_recovery(
             state.manager.client().clone(),
             &developer.namespace,
             state.manager.routing(),
+            recovery_value,
         )
         .await
         .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
@@ -2642,5 +2679,130 @@ mod tests {
             data.get("BUZZ_JOB_EVENT_USAGE_ROLE").is_none(),
             "read-only review job must not be tagged as implement usage"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_job_start_supports_checkpoint_opt_out_and_explicit_recovery() {
+        let f = TestFixture::new().await;
+        let channel_id = Uuid::new_v4();
+        let thread_root = "c".repeat(64);
+        let base_body = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": "run-rec-1",
+                    "session": "session-rec-1",
+                    "attempt": "attempt-1",
+                    "project": "ghost-kitchen"
+                },
+                "repository": "voltagecloud/ghost-kitchen",
+                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                "ingest_token": "scoped-http-ingest-token"
+            }
+        });
+
+        // 1. Default direct job starts with checkpointing enabled.
+        let (status, reply) = f
+            .post("/v1/jobs/start", Some(&f.token), base_body.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap().to_string();
+        let listed_key = {
+            let mut state = f.state.lock().unwrap();
+            let sb = state.sandboxes.get_mut(&sandbox_name).unwrap();
+            sb["spec"]["operatingMode"] = json!("Suspended");
+            let annotations = sb["metadata"]["annotations"].as_object_mut().unwrap();
+            assert_eq!(
+                annotations["sandbox.voltage.cloud/checkpointing"],
+                "enabled"
+            );
+            let gen = annotations["sandbox.voltage.cloud/generation"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let key = format!("dev/{gen}/11111111-2222-3333-4444-555555555555.tar.gz");
+            // Simulate an abrupt Sandbox loss tombstoned by the reaper with a
+            // listed intermediate checkpoint (not a final termination receipt).
+            annotations.insert("sandbox.voltage.cloud/lifecycle".into(), json!("ended"));
+            annotations.insert("sandbox.voltage.cloud/ended-reason".into(), json!("lost"));
+            annotations.insert(
+                "sandbox.voltage.cloud/ended-at".into(),
+                json!("2027-01-01T19:00:00Z"),
+            );
+            annotations.insert("sandbox.voltage.cloud/checkpoint".into(), json!(key));
+            annotations.insert(
+                "sandbox.voltage.cloud/checkpoint-source".into(),
+                json!("listed"),
+            );
+            state.pods.remove(&sandbox_name);
+            key
+        };
+
+        // 2. Ordinary start on the ended thread is refused with 409 session_ended.
+        let (status, reply) = f
+            .post("/v1/jobs/start", Some(&f.token), base_body.clone())
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "reply={reply}");
+        assert_eq!(reply["code"], "session_ended");
+
+        // 3. Explicit checkpoint recovery succeeds and restores the listed checkpoint.
+        let mut recover_body = base_body.clone();
+        recover_body["recovery"] = json!({"mode": "checkpoint"});
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), recover_body).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        {
+            let state = f.state.lock().unwrap();
+            let sb = state.sandboxes.get(&sandbox_name).unwrap();
+            let annotations = sb["metadata"]["annotations"].as_object().unwrap();
+            assert_eq!(
+                annotations["sandbox.voltage.cloud/restore-checkpoint"],
+                listed_key
+            );
+            assert_eq!(
+                annotations["sandbox.voltage.cloud/restore-checkpoint-source"],
+                "listed"
+            );
+            let launch_secret_name = sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"]
+                [0]["secretRef"]["name"]
+                .as_str()
+                .unwrap();
+            let data = &state.secrets.get(launch_secret_name).unwrap()["data"];
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_CHECKPOINT_RESTORE_KEY"]),
+                listed_key
+            );
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_CHECKPOINT_RESTORE_SOURCE"]),
+                "listed"
+            );
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_ACP_CHECKPOINT_ON_STOP"]),
+                "true"
+            );
+        }
+
+        // 4. Explicit BUZZ_SANDBOX_CHECKPOINT=disabled opts out on a separate thread.
+        let mut opt_out_body = base_body;
+        opt_out_body["thread_root"] = json!("d".repeat(64));
+        opt_out_body["env"] = json!({"BUZZ_SANDBOX_CHECKPOINT": "disabled"});
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), opt_out_body).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        let opt_out_name = reply["sandbox_name"].as_str().unwrap();
+        let state = f.state.lock().unwrap();
+        let sb = state.sandboxes.get(opt_out_name).unwrap();
+        assert_eq!(
+            sb["metadata"]["annotations"]["sandbox.voltage.cloud/checkpointing"],
+            "disabled"
+        );
+        let launch_secret_name = sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"][0]
+            ["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let data = &state.secrets.get(launch_secret_name).unwrap()["data"];
+        assert!(data.get("BUZZ_ACP_CHECKPOINT_ON_STOP").is_none());
     }
 }
