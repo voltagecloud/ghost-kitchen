@@ -1,0 +1,270 @@
+diff --git a/.github/workflows/images.yml b/.github/workflows/images.yml
+index d708f17..214dd9a 100644
+--- a/.github/workflows/images.yml
++++ b/.github/workflows/images.yml
+@@ -62,6 +62,14 @@ on:
+         description: "Append -skills-<sha> to buzz-agent tag to publish updated skills for the same commit"
+         type: boolean
+         default: false
++      request_id:
++        description: "Optional canonical lowercase UUID from OrderUp for guarded staging buzz-agent builds"
++        type: string
++        default: ""
++      expected_sha:
++        description: "Optional full lowercase 40-hex commit SHA required when request_id is set"
++        type: string
++        default: ""
+ 
+ concurrency:
+   group: ghost-kitchen-images-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+@@ -96,6 +104,71 @@ jobs:
+         with:
+           fetch-depth: 0
+           persist-credentials: false
++      - name: Guard OrderUp staging buzz-agent dispatch
++        env:
++          EVENT_NAME: ${{ github.event_name }}
++          REPOSITORY: ${{ github.repository }}
++          REF: ${{ github.ref }}
++          SHA: ${{ github.sha }}
++          STAGING_PUBLISH: ${{ vars.GHOST_KITCHEN_STAGING_PUBLISH }}
++          REQUEST_ID: ${{ inputs.request_id }}
++          EXPECTED_SHA: ${{ inputs.expected_sha }}
++          IN_PUBLISH: ${{ inputs.publish }}
++          IN_PASEO_OU: ${{ inputs.paseo_daemon_order_up }}
++          IN_AGENT: ${{ inputs.buzz_agent }}
++          IN_PASEO: ${{ inputs.paseo_daemon }}
++          IN_REAPER: ${{ inputs.buzz_sandbox_reaper }}
++          IN_FLEET: ${{ inputs.order_up_fleet }}
++          IN_CI_RUST: ${{ inputs.ci_rust }}
++          IN_CI_TEST_RUNNER: ${{ inputs.ci_test_runner }}
++          IN_CI_ORDER_UP: ${{ inputs.ci_order_up }}
++          IN_REPUBLISH_SKILLS: ${{ inputs.republish_skills }}
++        run: |
++          set -euo pipefail
++          if [ -z "$REQUEST_ID" ] && [ -z "$EXPECTED_SHA" ]; then
++            exit 0
++          fi
++          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
++            echo "::error::Guarded staging image builds require workflow_dispatch"
++            exit 1
++          fi
++          if [ "$REPOSITORY" != "voltagecloud/ghost-kitchen" ]; then
++            echo "::error::Unexpected repository $REPOSITORY"
++            exit 1
++          fi
++          if [ "$REF" != "refs/heads/main" ]; then
++            echo "::error::Guarded buzz_agent builds require refs/heads/main (got $REF)"
++            exit 1
++          fi
++          if ! [[ "$REQUEST_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || [ "$REQUEST_ID" = "00000000-0000-0000-0000-000000000000" ]; then
++            echo "::error::Invalid canonical lowercase request_id UUID"
++            exit 1
++          fi
++          if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
++            echo "::error::Invalid lowercase 40-hex expected_sha"
++            exit 1
++          fi
++          head_sha=$(git rev-parse HEAD)
++          if [ "$SHA" != "$EXPECTED_SHA" ] || [ "$head_sha" != "$EXPECTED_SHA" ]; then
++            echo "::error::Commit SHA drift: expected $EXPECTED_SHA, github.sha=$SHA, HEAD=$head_sha"
++            exit 1
++          fi
++          if [ "$IN_PUBLISH" != "true" ] || [ "$STAGING_PUBLISH" != "true" ]; then
++            echo "::error::Guarded buzz_agent builds require publish=true and GHOST_KITCHEN_STAGING_PUBLISH=true"
++            exit 1
++          fi
++          if [ "$IN_AGENT" != "true" ]; then
++            echo "::error::Guarded buzz_agent builds require buzz_agent=true"
++            exit 1
++          fi
++          for flag in             "paseo_daemon_order_up=$IN_PASEO_OU"             "paseo_daemon=$IN_PASEO"             "buzz_sandbox_reaper=$IN_REAPER"             "order_up_fleet=$IN_FLEET"             "ci_rust=$IN_CI_RUST"             "ci_test_runner=$IN_CI_TEST_RUNNER"             "ci_order_up=$IN_CI_ORDER_UP"             "republish_skills=$IN_REPUBLISH_SKILLS"; do
++            name=${flag%%=*}
++            val=${flag#*=}
++            if [ "$val" != "false" ]; then
++              echo "::error::Guarded buzz_agent builds require explicit $name=false (got '$val')"
++              exit 1
++            fi
++          done
+       - name: Image input filters
+         id: inputs
+         if: github.event_name == 'pull_request'
+@@ -545,6 +618,34 @@ jobs:
+       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         with:
+           persist-credentials: false
++      - name: Verify expected_sha before build and AWS credentials
++        env:
++          REQUEST_ID: ${{ inputs.request_id }}
++          EXPECTED_SHA: ${{ inputs.expected_sha }}
++          REF: ${{ github.ref }}
++          SHA: ${{ github.sha }}
++        run: |
++          set -euo pipefail
++          if [ -z "$REQUEST_ID" ] && [ -z "$EXPECTED_SHA" ]; then
++            exit 0
++          fi
++          if [ "$MATRIX_IMAGE" != "buzz-agent" ] || [ "$REF" != "refs/heads/main" ]; then
++            echo "::error::Guarded publish only permits buzz-agent on refs/heads/main"
++            exit 1
++          fi
++          if ! [[ "$REQUEST_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || [ "$REQUEST_ID" = "00000000-0000-0000-0000-000000000000" ]; then
++            echo "::error::Invalid request_id"
++            exit 1
++          fi
++          if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
++            echo "::error::Invalid expected_sha"
++            exit 1
++          fi
++          head_sha=$(git rev-parse HEAD)
++          if [ "$SHA" != "$EXPECTED_SHA" ] || [ "$head_sha" != "$EXPECTED_SHA" ]; then
++            echo "::error::Commit SHA drift before build: expected $EXPECTED_SHA, github.sha=$SHA, HEAD=$head_sha"
++            exit 1
++          fi
+       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+         with:
+           buildkitd-config-inline: |
+@@ -684,16 +785,19 @@ jobs:
+             *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
+           esac
+           test -n "$repo"
+-          if digest=$(aws ecr describe-images --repository-name "$repo" \
++          if ecr_digest=$(aws ecr describe-images --repository-name "$repo" \
+               --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' \
+               --output text 2>/tmp/describe-error); then
+-            echo "::warning::Tag $TAG already exists ($digest); not replaced"
++            echo "::warning::Tag $TAG already exists ($ecr_digest); not replaced"
++            digest="$ecr_digest"
+             result="Tag already existed; kept the existing image"
+           elif grep -q ImageNotFoundException /tmp/describe-error; then
+             target="$REGISTRY/$repo:$TAG"
+             docker tag "$IMAGE" "$target"
+             docker push "$target"
+-            digest=$(aws ecr describe-images --repository-name "$repo" \
++            repo_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$target")
++            digest="${repo_digest##*@}"
++            ecr_digest=$(aws ecr describe-images --repository-name "$repo" \
+               --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' \
+               --output text)
+             result="Published"
+@@ -702,10 +806,120 @@ jobs:
+             exit 1
+           fi
+           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
++          [[ "$ecr_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
++          if [ "$digest" != "$ecr_digest" ]; then
++            echo "::error::Digest mismatch between pushed image ($digest) and ECR ($ecr_digest)"
++            exit 1
++          fi
+           {
+             echo "digest=$digest"
++            echo "ecr_digest=$ecr_digest"
++            echo "repo=$repo"
+             echo "result=$result"
+           } >> "$GITHUB_OUTPUT"
++      - name: Collect ECR scan status and write staging-image-build-v1 evidence
++        if: inputs.request_id != ''
++        env:
++          REQUEST_ID: ${{ inputs.request_id }}
++          EXPECTED_SHA: ${{ inputs.expected_sha }}
++          REPOSITORY: ${{ github.repository }}
++          REF: ${{ github.ref }}
++          SHA: ${{ github.sha }}
++          RUN_ID: ${{ github.run_id }}
++          RUN_ATTEMPT: ${{ github.run_attempt }}
++          ECR_REPO: ${{ steps.publish_image.outputs.repo }}
++          DIGEST: ${{ steps.publish_image.outputs.digest }}
++          ECR_DIGEST: ${{ steps.publish_image.outputs.ecr_digest }}
++        run: |
++          set -euo pipefail
++          scan_file="$RUNNER_TEMP/ecr-scan.json"
++          if ! aws ecr describe-image-scan-findings --repository-name "$ECR_REPO" \
++              --image-id imageDigest="$ECR_DIGEST" --output json > "$scan_file" 2>/tmp/scan-error; then
++            echo "::warning::ECR scan findings unavailable; recording scan hold"
++            printf '{}' > "$scan_file"
++          fi
++          mkdir -p "$RUNNER_TEMP/staging-image-build-v1"
++          python3 - "$scan_file" "$RUNNER_TEMP/staging-image-build-v1/staging-image-build-v1.json" <<'PY'
++          import json, os, re, sys
++
++          scan_path, out_path = sys.argv[1], sys.argv[2]
++          try:
++              with open(scan_path, "r", encoding="utf-8") as fh:
++                  raw_scan = json.loads(fh.read(262144))
++          except Exception:
++              raw_scan = {}
++
++          status_map = {
++              "COMPLETE": "complete",
++              "IN_PROGRESS": "in_progress",
++              "PENDING": "pending",
++              "FAILED": "failed",
++              "UNSUPPORTED_IMAGE": "unsupported",
++          }
++          raw_status = ((raw_scan.get("imageScanStatus") or {}).get("status") or "").upper()
++          scan_status = status_map.get(raw_status, "unavailable")
++
++          raw_counts = ((raw_scan.get("imageScanFindings") or {}).get("findingSeverityCounts") or {})
++          severities = ("critical", "high", "medium", "low", "informational", "undefined")
++          severity_counts = {}
++          for sev in severities:
++              val = raw_counts.get(sev.upper(), 0)
++              if not isinstance(val, int) or isinstance(val, bool) or val < 0:
++                  val = 0
++                  scan_status = "unavailable"
++              severity_counts[sev] = val
++
++          requires_follow_up = (
++              scan_status != "complete"
++              or severity_counts["critical"] > 0
++              or severity_counts["high"] > 0
++          )
++
++          request_id = os.environ["REQUEST_ID"]
++          expected_sha = os.environ["EXPECTED_SHA"]
++          sha = os.environ["SHA"]
++          digest = os.environ["DIGEST"]
++          ecr_digest = os.environ["ECR_DIGEST"]
++          run_id = os.environ["RUN_ID"]
++          run_attempt = int(os.environ["RUN_ATTEMPT"])
++          tag = os.environ["TAG"]
++
++          assert sha == expected_sha, "sha mismatch"
++          assert digest == ecr_digest, "digest mismatch"
++          assert re.fullmatch(r"[1-9][0-9]{0,19}", run_id), "invalid run_id"
++          assert run_attempt >= 1, "invalid run_attempt"
++
++          evidence = {
++              "schema_version": 1,
++              "request_id": request_id,
++              "kind": "buzz_agent",
++              "repository": "voltagecloud/ghost-kitchen",
++              "workflow": ".github/workflows/images.yml",
++              "ref": "refs/heads/main",
++              "sha": sha,
++              "run_id": run_id,
++              "run_attempt": run_attempt,
++              "tag": tag,
++              "digest": digest,
++              "ecr_digest": ecr_digest,
++              "scan": {
++                  "status": scan_status,
++                  "severity_counts": severity_counts,
++                  "requires_follow_up": requires_follow_up,
++              },
++          }
++          with open(out_path, "w", encoding="utf-8") as fh:
++              json.dump(evidence, fh, indent=2, sort_keys=False)
++              fh.write("\n")
++          PY
++      - name: Upload staging-image-build-v1 evidence artifact
++        if: inputs.request_id != ''
++        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
++        with:
++          name: staging-image-build-v1
++          path: ${{ runner.temp }}/staging-image-build-v1/staging-image-build-v1.json
++          if-no-files-found: error
++          retention-days: 14
+       - name: Summary
+         env:
+           NAME: ${{ matrix.image }}
