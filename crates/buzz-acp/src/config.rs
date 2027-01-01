@@ -664,6 +664,12 @@ pub struct CliArgs {
     )]
     pub checkpoint_after_turn_secs: u64,
 
+    /// With --checkpoint-on-stop, also save bounded intermediate checkpoints
+    /// during long active turns, at most once per this many seconds, skipping
+    /// unchanged or mutating workspaces. 0 disables.
+    #[arg(long, env = "BUZZ_ACP_CHECKPOINT_IN_TURN_SECS", default_value_t = 180)]
+    pub checkpoint_in_turn_secs: u64,
+
     /// Exit after this many seconds since the last channel dispatch or completion,
     /// with no turn in flight. Heartbeat completion does not renew this interval.
     /// 0 disables inactivity self-termination.
@@ -825,6 +831,9 @@ pub struct Config {
     /// Minimum seconds between background checkpoints after turns; 0 = disabled.
     /// Applies only with `checkpoint_on_stop`.
     pub checkpoint_after_turn_secs: u64,
+    /// Minimum seconds between bounded intermediate checkpoints during long
+    /// active turns; 0 = disabled. Applies only with `checkpoint_on_stop`.
+    pub checkpoint_in_turn_secs: u64,
     /// Seconds without dispatched events before an idle harness exits. 0 = disabled.
     pub exit_after_inactivity_secs: u64,
     /// Whether ACP/LLM subprocess initialization is deferred until accepted work arrives.
@@ -1595,6 +1604,7 @@ impl Config {
             deny_only: args.deny_only,
             checkpoint_on_stop: args.checkpoint_on_stop,
             checkpoint_after_turn_secs: args.checkpoint_after_turn_secs,
+            checkpoint_in_turn_secs: args.checkpoint_in_turn_secs,
             exit_after_inactivity_secs: args.exit_after_inactivity,
             lazy_pool: args.lazy_pool,
             idle_pool_sleep_secs: args.idle_pool_sleep,
@@ -2310,6 +2320,7 @@ mod tests {
             deny_only: false,
             checkpoint_on_stop: false,
             checkpoint_after_turn_secs: 0,
+            checkpoint_in_turn_secs: 0,
             exit_after_inactivity_secs: 0,
             lazy_pool: false,
             idle_pool_sleep_secs: 0,

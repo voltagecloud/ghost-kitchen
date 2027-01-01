@@ -73,6 +73,38 @@ It cannot attest to a completed review or replace a verdict.
 - `POST /v1/jobs/start` enforces `tool_isolation: true` and `enable_subagents: false`,
   strips untrusted `BUZZ_JOB_EVENT_*` and reserved keys from caller `env`, and starts
   the Sandbox in one atomic call. This disables headless Kubernetes claims.
+  To resume an abruptly lost or ended job Sandbox on the same
+  `(channel_id, thread_root)`, pass an optional `recovery` object
+  (`{"mode":"checkpoint"}` or `{"mode":"fresh"}`, with optional `ended_before`
+  and `unless_stopped`). The provider enforces the same identity, generation,
+  journal-pin, and verified-checkpoint checks as mention recovery.
+- **In-flight checkpoint recovery (rollout and rollback):**
+  - **Controller dependency:** Older Order Up controllers remain wire-compatible
+    (`recovery` omitted). To automatically recover an abruptly lost coding
+    Sandbox into a fresh session via `POST /v1/jobs/start`, the Order Up
+    controller must wait for the reaper tombstone (with `checkpoint` set and
+    `checkpoint-source=listed`) and send `recovery: {"mode":"checkpoint"}` on
+    the same `(channel_id, thread_root)` with matching job scope. Owner mention
+    recovery on the thread also works without controller changes.
+  - **Rollout order:** (1) Deploy the updated `buzz-agent` image containing
+    `checkpoint.py` (`--intermediate`, `--if-changed-from`) and `buzz-acp`
+    (`BUZZ_ACP_CHECKPOINT_IN_TURN_SECS`, default 180s). (2) Deploy the updated
+    `buzz-sandbox-reaper` image adding `recovery` on `POST /v1/jobs/start`.
+    (3) Optionally enable `recovery: {"mode":"checkpoint"}` retries in the Order
+    Up controller. No IAM, S3 bucket, or Kubernetes CRD changes are required.
+  - **Rollback:** Set `BUZZ_ACP_CHECKPOINT_IN_TURN_SECS=0` in launch `env` (or
+    roll back the `buzz-agent` image) to disable in-turn intermediate saves
+    immediately while keeping stop and idle-turn checkpoints intact. Roll back
+    `buzz-sandbox-reaper` after disabling `recovery` requests in the controller.
+    Existing uploaded intermediate archives remain valid standard checkpoints
+    readable by older `buzz-agent` images.
+  - **Limitations:** Edits made after the last verified intermediate save (up
+    to `BUZZ_ACP_CHECKPOINT_IN_TURN_SECS`, default 3 minutes) or while a secret
+    scan or workspace mutation blocks saving are not in S3. Uncommitted edits
+    are never pushed to GitHub branches as a recovery mechanism. When a Pod
+    exits non-zero while still present on a node (`State::Failed`) with only a
+    `listed` checkpoint, the reaper retains the existing 24-hour hold unless
+    the Sandbox is stopped/deleted or confirmed `Lost`.
 - A managed job can [delegate to Buzz workers](recovery-and-worker-delegation.md#delegating-to-workers-from-a-coder) (tools: [swarm-routing](swarm-routing.md#delegation-from-a-coder))
   through the `buzz-swarm` MCP server. Workers run in separate threads in the
   same channel. The parent keeps the job checkout, reporting credentials and

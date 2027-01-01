@@ -917,6 +917,19 @@ impl Start {
         self.deploy(client, namespace, routing, None, None).await
     }
 
+    /// Same as [`Start::request`], with an explicit recovery directive when
+    /// resuming an ended Sandbox on the same `(channel_id, thread_root)`.
+    pub async fn request_with_recovery(
+        &self,
+        client: kube::Client,
+        namespace: &str,
+        routing: &crate::routing::Policy,
+        recovery: Option<Value>,
+    ) -> Result<Launch, Value> {
+        self.deploy(client, namespace, routing, recovery, None)
+            .await
+    }
+
     /// The same launch as [`Start::request`], as a checkpoint recovery of the
     /// thread's ended session. The provider restores the tombstone's
     /// checkpoint only if the session ended before this mention, less

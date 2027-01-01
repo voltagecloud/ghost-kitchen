@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -107,24 +108,102 @@ fn helper_step(code: i32) -> Option<&'static str> {
 
 /// Only these fields reach activity; anything else the helper adds is ignored.
 #[derive(Deserialize)]
-struct Receipt {
+struct RawReceipt {
     version: u32,
-    key: String,
-    sha256: String,
-    repositories: u64,
-    bytes: u64,
+    #[serde(default)]
+    skipped: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    repositories: Option<u64>,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
-fn receipt(bytes: &[u8]) -> Result<serde_json::Value, CheckpointError> {
-    let saved: Receipt = serde_json::from_slice(bytes)
+/// Verified checkpoint save returned by `buzz-agent-checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedReceipt {
+    details: serde_json::Value,
+    key: String,
+    bytes: u64,
+    fingerprint: Option<String>,
+}
+
+/// Bounded skip reason returned by an intermediate save when no upload is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipReason {
+    Unchanged,
+    Mutated,
+}
+
+impl SkipReason {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "unchanged" => Some(Self::Unchanged),
+            "mutated" => Some(Self::Mutated),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Mutated => "mutated",
+        }
+    }
+}
+
+/// Intermediate save skipped without uploading to storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedReceipt {
+    reason: SkipReason,
+}
+
+/// Typed outcome parsed from `buzz-agent-checkpoint` stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckpointOutcome {
+    Saved(SavedReceipt),
+    Skipped(SkippedReceipt),
+}
+
+fn is_hex_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_outcome(bytes: &[u8], allow_skipped: bool) -> Result<CheckpointOutcome, CheckpointError> {
+    let saved: RawReceipt = serde_json::from_slice(bytes)
         .map_err(|_| CheckpointError::ReceiptInvalid("malformed receipt"))?;
     if saved.version != 1 {
         return Err(CheckpointError::ReceiptInvalid("unsupported version"));
     }
-    if saved.sha256.len() != 64 || !saved.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if saved.skipped {
+        if !allow_skipped {
+            return Err(CheckpointError::ReceiptInvalid(
+                "unexpected skipped receipt",
+            ));
+        }
+        let reason = saved
+            .reason
+            .as_deref()
+            .and_then(SkipReason::parse)
+            .ok_or(CheckpointError::ReceiptInvalid("invalid skip reason"))?;
+        return Ok(CheckpointOutcome::Skipped(SkippedReceipt { reason }));
+    }
+    let sha256 = saved
+        .sha256
+        .ok_or(CheckpointError::ReceiptInvalid("malformed receipt"))?;
+    if !is_hex_digest(&sha256) {
         return Err(CheckpointError::ReceiptInvalid("invalid sha256"));
     }
-    let key = saved.key.as_str();
+    let key = saved
+        .key
+        .ok_or(CheckpointError::ReceiptInvalid("malformed receipt"))?;
     if key.is_empty()
         || key.len() > 200
         || key.starts_with('/')
@@ -135,8 +214,43 @@ fn receipt(bytes: &[u8]) -> Result<serde_json::Value, CheckpointError> {
     {
         return Err(CheckpointError::ReceiptInvalid("invalid key"));
     }
-    Ok(serde_json::json!({"key":saved.key,"sha256":saved.sha256,
-        "repositories":saved.repositories,"bytes":saved.bytes}))
+    let repositories = saved
+        .repositories
+        .ok_or(CheckpointError::ReceiptInvalid("malformed receipt"))?;
+    let bytes = saved
+        .bytes
+        .ok_or(CheckpointError::ReceiptInvalid("malformed receipt"))?;
+    let fingerprint = match saved.fingerprint {
+        Some(fp) => {
+            if !is_hex_digest(&fp) {
+                return Err(CheckpointError::ReceiptInvalid("invalid fingerprint"));
+            }
+            Some(fp)
+        }
+        None => None,
+    };
+    let details = serde_json::json!({
+        "key": key,
+        "sha256": sha256,
+        "repositories": repositories,
+        "bytes": bytes,
+    });
+    Ok(CheckpointOutcome::Saved(SavedReceipt {
+        details,
+        key,
+        bytes,
+        fingerprint,
+    }))
+}
+
+#[cfg(test)]
+fn receipt(bytes: &[u8]) -> Result<serde_json::Value, CheckpointError> {
+    match parse_outcome(bytes, false)? {
+        CheckpointOutcome::Saved(saved) => Ok(saved.details),
+        CheckpointOutcome::Skipped(_) => Err(CheckpointError::ReceiptInvalid(
+            "unexpected skipped receipt",
+        )),
+    }
 }
 
 /// Kubernetes container termination-message path. The kubelet mounts it into
@@ -228,7 +342,7 @@ async fn final_save(
     termination_log: Option<&Path>,
     stop_deadline: tokio::time::Instant,
 ) -> anyhow::Result<()> {
-    let saved = save_with_command(observer, save, SAVE_TIMEOUT, termination_log).await;
+    let saved = save_with_command(observer, save, SAVE_TIMEOUT, termination_log, false).await;
     if saved.is_err() {
         let left = stop_deadline.saturating_duration_since(tokio::time::Instant::now());
         if left < QUARANTINE_MINIMUM {
@@ -245,15 +359,52 @@ async fn final_save(
             quarantine_with_command(observer, quarantine, QUARANTINE_TIMEOUT.min(left)).await;
         }
     }
-    saved.map_err(failed)
+    saved.map(|_| ()).map_err(failed)
 }
 
 /// A background save after a completed turn. Its failure only logs: the
 /// final save still runs, and quarantines the workspace if it fails too.
-async fn turn_save(observer: Option<&ObserverHandle>) -> anyhow::Result<()> {
-    save_with_command(observer, helper("save"), SAVE_TIMEOUT, None)
+async fn turn_save(
+    observer: Option<&ObserverHandle>,
+    last_fingerprint: &Arc<Mutex<Option<String>>>,
+) -> anyhow::Result<()> {
+    let outcome = save_with_command(observer, helper("save"), SAVE_TIMEOUT, None, false)
         .await
-        .map_err(failed)
+        .map_err(failed)?;
+    if let CheckpointOutcome::Saved(saved) = outcome {
+        if let Some(fp) = saved.fingerprint {
+            if let Ok(mut guard) = last_fingerprint.lock() {
+                *guard = Some(fp);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A bounded intermediate save during a long active turn. Never writes a
+/// termination receipt and never quarantines on failure; skips unchanged or
+/// actively mutating workspaces.
+async fn in_turn_save(
+    observer: Option<&ObserverHandle>,
+    last_fingerprint: &Arc<Mutex<Option<String>>>,
+) -> anyhow::Result<()> {
+    let mut command = helper("save");
+    command.arg("--intermediate");
+    let previous = last_fingerprint.lock().ok().and_then(|guard| guard.clone());
+    if let Some(fp) = previous {
+        command.arg("--if-changed-from").arg(fp);
+    }
+    let outcome = save_with_command(observer, command, SAVE_TIMEOUT, None, true)
+        .await
+        .map_err(failed)?;
+    if let CheckpointOutcome::Saved(saved) = outcome {
+        if let Some(fp) = saved.fingerprint {
+            if let Ok(mut guard) = last_fingerprint.lock() {
+                *guard = Some(fp);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn failed(error: CheckpointError) -> anyhow::Error {
@@ -280,17 +431,24 @@ async fn quarantine_with_command(
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     command.process_group(0);
-    match run_checkpoint(command, timeout).await {
-        Ok(details) => {
-            if let Some(bytes) = details["bytes"].as_u64() {
-                observer
-                    .map_or_else(|| pod_event_counters(), ObserverHandle::pod_counters)
-                    .record_checkpoint_bytes(bytes);
-            }
+    match run_checkpoint(command, timeout, false).await {
+        Ok(CheckpointOutcome::Saved(saved)) => {
+            observer
+                .map_or_else(|| pod_event_counters(), ObserverHandle::pod_counters)
+                .record_checkpoint_bytes(saved.bytes);
             tracing::warn!(
                 "final checkpoint failed; quarantined the workspace without the secret scan"
             );
-            emit("checkpoint_quarantined", details);
+            emit("checkpoint_quarantined", saved.details);
+        }
+        Ok(CheckpointOutcome::Skipped(_)) => {
+            let error = CheckpointError::ReceiptInvalid("unexpected skipped receipt");
+            tracing::error!(
+                reason = error.reason(),
+                step = error.step(),
+                "workspace quarantine failed: {error}"
+            );
+            emit("checkpoint_quarantine_failed", error.details());
         }
         Err(error) => {
             tracing::error!(
@@ -305,16 +463,20 @@ async fn quarantine_with_command(
 
 type SaveFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Background checkpoints after completed turns. A node lost without warning
-/// sends no SIGTERM, so the save on stop never runs; these bound the loss to
-/// the work since the last one. Saves start only at idle points, one runs at
-/// a time, at most one starts per `interval`, and the save on stop still runs
+/// Background checkpoints after completed turns and during long active turns.
+/// A node lost without warning sends no SIGTERM, so the save on stop never
+/// runs; these bound the loss to the work since the last verified save. One
+/// save runs at a time across both paths, and the save on stop still runs
 /// after the adapters exit. A completed turn whose save cannot start yet stays
 /// pending until [`TurnCheckpoints::at_idle`] finds an idle point.
 pub(crate) struct TurnCheckpoints {
     interval: Duration,
+    in_turn_interval: Duration,
     start: Box<dyn FnMut() -> SaveFuture + Send>,
+    start_in_turn: Box<dyn FnMut() -> SaveFuture + Send>,
     last_started: Option<tokio::time::Instant>,
+    last_in_turn_started: Option<tokio::time::Instant>,
+    in_turn_since: Option<tokio::time::Instant>,
     running: Option<tokio::task::JoinHandle<()>>,
     pending: bool,
 }
@@ -337,26 +499,65 @@ impl Busy {
 }
 
 impl TurnCheckpoints {
-    /// Saves through `buzz-agent-checkpoint save`; `interval` zero disables.
-    pub(crate) fn new(interval: Duration, observer: Option<ObserverHandle>) -> Self {
-        Self::with_start(
+    /// Saves through `buzz-agent-checkpoint save`; zero intervals disable each path.
+    pub(crate) fn new(
+        interval: Duration,
+        in_turn_interval: Duration,
+        observer: Option<ObserverHandle>,
+    ) -> Self {
+        let last_fingerprint: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let idle_observer = observer.clone();
+        let idle_fp = Arc::clone(&last_fingerprint);
+        let in_turn_observer = observer;
+        let in_turn_fp = last_fingerprint;
+        Self::with_starts(
             interval,
+            in_turn_interval,
             Box::new(move || {
-                let observer = observer.clone();
+                let observer = idle_observer.clone();
+                let fp = Arc::clone(&idle_fp);
                 Box::pin(async move {
-                    if let Err(error) = turn_save(observer.as_ref()).await {
+                    if let Err(error) = turn_save(observer.as_ref(), &fp).await {
                         tracing::warn!(%error, "turn checkpoint failed");
+                    }
+                })
+            }),
+            Box::new(move || {
+                let observer = in_turn_observer.clone();
+                let fp = Arc::clone(&in_turn_fp);
+                Box::pin(async move {
+                    if let Err(error) = in_turn_save(observer.as_ref(), &fp).await {
+                        tracing::warn!(%error, "in-turn checkpoint failed");
                     }
                 })
             }),
         )
     }
 
+    #[cfg(test)]
     fn with_start(interval: Duration, start: Box<dyn FnMut() -> SaveFuture + Send>) -> Self {
+        Self::with_starts(
+            interval,
+            Duration::ZERO,
+            start,
+            Box::new(|| Box::pin(async {})),
+        )
+    }
+
+    fn with_starts(
+        interval: Duration,
+        in_turn_interval: Duration,
+        start: Box<dyn FnMut() -> SaveFuture + Send>,
+        start_in_turn: Box<dyn FnMut() -> SaveFuture + Send>,
+    ) -> Self {
         Self {
             interval,
+            in_turn_interval,
             start,
+            start_in_turn,
             last_started: None,
+            last_in_turn_started: None,
+            in_turn_since: None,
             running: None,
             pending: false,
         }
@@ -369,6 +570,9 @@ impl TurnCheckpoints {
     /// turn that starts while the save runs can still race it, so only the
     /// final save on stop attests the workspace.
     pub(crate) fn after_turn(&mut self, busy: Busy) {
+        if !busy.turn_in_flight {
+            self.in_turn_since = None;
+        }
         if self.interval.is_zero() {
             return;
         }
@@ -386,6 +590,9 @@ impl TurnCheckpoints {
     /// before its prompt task is joined, so the save can find the pool busy
     /// at that turn's own completion.
     pub(crate) fn at_idle(&mut self, busy: Busy) {
+        if !busy.turn_in_flight {
+            self.in_turn_since = None;
+        }
         if !self.pending || busy.any() || self.running.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
@@ -399,6 +606,50 @@ impl TurnCheckpoints {
         self.pending = false;
         self.last_started = Some(now);
         self.running = Some(tokio::spawn((self.start)()));
+    }
+
+    /// During an active turn, trigger at most one bounded intermediate save
+    /// per `in_turn_interval`, sharing the single-flight slot with idle saves.
+    pub(crate) fn during_turn(&mut self, busy: Busy) {
+        if !busy.turn_in_flight {
+            self.in_turn_since = None;
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let since = *self.in_turn_since.get_or_insert(now);
+        if self.in_turn_interval.is_zero()
+            || self.running.as_ref().is_some_and(|t| !t.is_finished())
+        {
+            return;
+        }
+        let anchor = self
+            .last_in_turn_started
+            .map_or(since, |last| last.max(since));
+        if now.duration_since(anchor) < self.in_turn_interval {
+            return;
+        }
+        self.last_in_turn_started = Some(now);
+        self.running = Some(tokio::spawn((self.start_in_turn)()));
+    }
+
+    /// Earliest `std::time::Instant` at which the main loop should wake to
+    /// consider an in-turn intermediate checkpoint.
+    pub(crate) fn next_in_turn_deadline(&self, turn_in_flight: bool) -> Option<std::time::Instant> {
+        if !turn_in_flight
+            || self.in_turn_interval.is_zero()
+            || self.running.as_ref().is_some_and(|t| !t.is_finished())
+        {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let since = self.in_turn_since.unwrap_or(now);
+        let anchor = self
+            .last_in_turn_started
+            .map_or(since, |last| last.max(since));
+        let remaining = self
+            .in_turn_interval
+            .saturating_sub(now.duration_since(anchor));
+        Some(std::time::Instant::now() + remaining)
     }
 
     /// Before the save on stop: let a running save finish by `deadline`,
@@ -470,7 +721,8 @@ async fn save_with_command(
     mut command: Command,
     timeout: Duration,
     termination_log: Option<&Path>,
-) -> Result<(), CheckpointError> {
+    allow_skipped: bool,
+) -> Result<CheckpointOutcome, CheckpointError> {
     // Only the final save may attest that all workspace writes have stopped.
     // An account-limit record survives the reset.
     if let Some(path) = termination_log {
@@ -489,20 +741,17 @@ async fn save_with_command(
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     command.process_group(0);
-    let saved = run_checkpoint(command, timeout).await;
+    let saved = run_checkpoint(command, timeout, allow_skipped).await;
     cancelled.0 = None;
     match saved {
-        Ok(details) => {
-            let bytes = details["bytes"].as_u64();
-            if let Some(bytes) = bytes {
-                observer
-                    .map_or_else(|| pod_event_counters(), ObserverHandle::pod_counters)
-                    .record_checkpoint_bytes(bytes);
-            }
-            if let (Some(path), Some(key)) = (termination_log, details["key"].as_str()) {
+        Ok(CheckpointOutcome::Saved(saved)) => {
+            observer
+                .map_or_else(|| pod_event_counters(), ObserverHandle::pod_counters)
+                .record_checkpoint_bytes(saved.bytes);
+            if let Some(path) = termination_log {
                 // The checkpoint itself is saved and the stop proceeds; the
                 // reaper can still discover the saved object in the session prefix.
-                if let Err(error) = write_termination_receipt(path, key, bytes) {
+                if let Err(error) = write_termination_receipt(path, &saved.key, Some(saved.bytes)) {
                     tracing::warn!(%error, "could not write the checkpoint termination receipt");
                     emit(
                         "checkpoint_receipt_failed",
@@ -510,8 +759,15 @@ async fn save_with_command(
                     );
                 }
             }
-            emit("checkpoint_saved", details);
-            Ok(())
+            emit("checkpoint_saved", saved.details.clone());
+            Ok(CheckpointOutcome::Saved(saved))
+        }
+        Ok(CheckpointOutcome::Skipped(skipped)) => {
+            emit(
+                "checkpoint_skipped",
+                serde_json::json!({"reason": skipped.reason.as_str()}),
+            );
+            Ok(CheckpointOutcome::Skipped(skipped))
         }
         Err(error) => {
             tracing::error!(
@@ -528,7 +784,8 @@ async fn save_with_command(
 async fn run_checkpoint(
     mut command: Command,
     timeout: Duration,
-) -> Result<serde_json::Value, CheckpointError> {
+    allow_skipped: bool,
+) -> Result<CheckpointOutcome, CheckpointError> {
     let mut child = command.spawn().map_err(CheckpointError::Spawn)?;
     // `id()` is `None` once the helper is reaped. Capture the group now so a
     // failed helper's surviving descendants are still killed.
@@ -551,7 +808,7 @@ async fn run_checkpoint(
         if !status.success() {
             return Err(CheckpointError::ExitStatus(status));
         }
-        receipt(&output)
+        parse_outcome(&output, allow_skipped)
     })
     .await
     .unwrap_or(Err(CheckpointError::Timeout(timeout)));
@@ -632,6 +889,7 @@ mod tests {
             command,
             Duration::from_secs(10),
             Some(Path::new(NO_LOG_PATH)),
+            false,
         )
         .await
         .unwrap_err();
@@ -696,7 +954,8 @@ mod tests {
                 Some(&observer),
                 command,
                 Duration::from_millis(100),
-                Some(Path::new(NO_LOG_PATH))
+                Some(Path::new(NO_LOG_PATH)),
+                false,
             )
             .await
             .is_err());
@@ -717,7 +976,8 @@ mod tests {
                 Some(&observer),
                 command,
                 Duration::from_secs(1),
-                Some(Path::new(NO_LOG_PATH))
+                Some(Path::new(NO_LOG_PATH)),
+                false,
             )
             .await,
             Err(CheckpointError::Spawn(_))
@@ -746,7 +1006,8 @@ mod tests {
                 None,
                 command,
                 Duration::from_secs(5),
-                Some(Path::new(NO_LOG_PATH))
+                Some(Path::new(NO_LOG_PATH)),
+                false,
             )
             .await,
             Err(CheckpointError::ExitStatus(_))
@@ -781,9 +1042,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("termination-log");
         std::fs::write(&log, "stale").unwrap();
-        save_with_command(Some(&observer), command, Duration::from_secs(1), Some(&log))
-            .await
-            .unwrap();
+        save_with_command(
+            Some(&observer),
+            command,
+            Duration::from_secs(1),
+            Some(&log),
+            false,
+        )
+        .await
+        .unwrap();
         let events = observer.snapshot();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, "checkpoint_started");
@@ -815,6 +1082,7 @@ mod tests {
             command,
             Duration::from_secs(1),
             Some(dir.path()),
+            false,
         )
         .await
         .unwrap();
@@ -845,7 +1113,7 @@ mod tests {
         .to_string();
         let mut command = Command::new("sh");
         command.args(["-c", "printf '%s' \"$1\"", "checkpoint-test", &valid]);
-        save_with_command(None, command, Duration::from_secs(1), Some(&absent))
+        save_with_command(None, command, Duration::from_secs(1), Some(&absent), false)
             .await
             .unwrap();
         assert!(!absent.exists());
@@ -854,7 +1122,7 @@ mod tests {
         let mut failing = Command::new("sh");
         failing.args(["-c", "exit 1"]);
         assert!(
-            save_with_command(None, failing, Duration::from_secs(1), Some(&present))
+            save_with_command(None, failing, Duration::from_secs(1), Some(&present), false)
                 .await
                 .is_err()
         );
@@ -870,7 +1138,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "exit 1"]);
         assert!(
-            save_with_command(None, command, Duration::from_secs(1), Some(&log))
+            save_with_command(None, command, Duration::from_secs(1), Some(&log), false)
                 .await
                 .is_err()
         );
@@ -991,9 +1259,15 @@ mod tests {
         .to_string();
         let mut command = Command::new("sh");
         command.args(["-c", "printf '%s' \"$1\"", "checkpoint-test", &valid]);
-        save_with_command(Some(&observer), command, Duration::from_secs(1), None)
-            .await
-            .unwrap();
+        save_with_command(
+            Some(&observer),
+            command,
+            Duration::from_secs(1),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let events = observer.snapshot();
         assert_eq!(events[0].kind, "checkpoint_started");
         let saved = &events[1];
@@ -1153,9 +1427,14 @@ mod tests {
                 Box::pin(async move {
                     let mut command = Command::new("sh");
                     command.args(["-c", "sleep 300"]);
-                    let _ =
-                        save_with_command(Some(&observer), command, Duration::from_secs(600), None)
-                            .await;
+                    let _ = save_with_command(
+                        Some(&observer),
+                        command,
+                        Duration::from_secs(600),
+                        None,
+                        false,
+                    )
+                    .await;
                 })
             }),
         );
@@ -1189,7 +1468,7 @@ mod tests {
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped());
         command.process_group(0);
-        let save = tokio::spawn(run_checkpoint(command, Duration::from_secs(600)));
+        let save = tokio::spawn(run_checkpoint(command, Duration::from_secs(600), false));
         let child_pid = loop {
             if let Ok(text) = std::fs::read_to_string(&pid_file) {
                 if let Ok(pid) = text.trim().parse::<i32>() {
@@ -1210,5 +1489,169 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(gone, "background helper survived cancellation");
+    }
+
+    #[test]
+    fn skipped_receipt_is_allowed_only_for_intermediate_saves_with_known_reasons() {
+        let unchanged = serde_json::json!({"version": 1, "skipped": true, "reason": "unchanged"});
+        let mutated = serde_json::json!({"version": 1, "skipped": true, "reason": "mutated"});
+        let bogus = serde_json::json!({"version": 1, "skipped": true, "reason": "secret-leak"});
+        assert!(matches!(
+            parse_outcome(unchanged.to_string().as_bytes(), true),
+            Ok(CheckpointOutcome::Skipped(SkippedReceipt {
+                reason: SkipReason::Unchanged
+            }))
+        ));
+        assert!(matches!(
+            parse_outcome(mutated.to_string().as_bytes(), true),
+            Ok(CheckpointOutcome::Skipped(SkippedReceipt {
+                reason: SkipReason::Mutated
+            }))
+        ));
+        assert!(matches!(
+            parse_outcome(unchanged.to_string().as_bytes(), false),
+            Err(CheckpointError::ReceiptInvalid(
+                "unexpected skipped receipt"
+            ))
+        ));
+        assert!(matches!(
+            parse_outcome(bogus.to_string().as_bytes(), true),
+            Err(CheckpointError::ReceiptInvalid("invalid skip reason"))
+        ));
+        let mut bad_fp = valid_receipt();
+        bad_fp["fingerprint"] = "not-hex".into();
+        assert!(matches!(
+            parse_outcome(bad_fp.to_string().as_bytes(), true),
+            Err(CheckpointError::ReceiptInvalid("invalid fingerprint"))
+        ));
+        let mut good_fp = valid_receipt();
+        good_fp["fingerprint"] = "b".repeat(64).into();
+        assert!(matches!(
+            parse_outcome(good_fp.to_string().as_bytes(), true),
+            Ok(CheckpointOutcome::Saved(SavedReceipt {
+                fingerprint: Some(fp),
+                ..
+            })) if fp == "b".repeat(64)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skipped_intermediate_save_emits_checkpoint_skipped_without_touching_receipts() {
+        let observer = ObserverHandle::in_process();
+        let skipped =
+            serde_json::json!({"version": 1, "skipped": true, "reason": "unchanged"}).to_string();
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '%s' \"$1\"", "checkpoint-test", &skipped]);
+        let outcome =
+            save_with_command(Some(&observer), command, Duration::from_secs(1), None, true)
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome,
+            CheckpointOutcome::Skipped(SkippedReceipt {
+                reason: SkipReason::Unchanged
+            })
+        );
+        let events = observer.snapshot();
+        assert_eq!(
+            events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["checkpoint_started", "checkpoint_skipped"]
+        );
+        assert_eq!(
+            events[1].payload,
+            serde_json::json!({"reason": "unchanged"})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_turn_checkpoints_fire_during_long_turns_and_never_overlap() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let idle_started = Arc::new(AtomicUsize::new(0));
+        let in_turn_started = Arc::new(AtomicUsize::new(0));
+        let idle_count = Arc::clone(&idle_started);
+        let in_turn_count = Arc::clone(&in_turn_started);
+        let mut checkpoints = TurnCheckpoints::with_starts(
+            Duration::from_secs(600),
+            Duration::from_secs(180),
+            Box::new(move || {
+                idle_count.fetch_add(1, SeqCst);
+                Box::pin(tokio::time::sleep(Duration::from_secs(5)))
+            }),
+            Box::new(move || {
+                in_turn_count.fetch_add(1, SeqCst);
+                Box::pin(tokio::time::sleep(Duration::from_secs(30)))
+            }),
+        );
+        let active = Busy {
+            turn_in_flight: true,
+            prompt_tasks: true,
+            work_queued: false,
+        };
+        // Turn starts: does not save immediately.
+        checkpoints.during_turn(active);
+        settle_tasks().await;
+        assert_eq!(in_turn_started.load(SeqCst), 0);
+        assert!(checkpoints.next_in_turn_deadline(true).is_some());
+
+        // Before interval elapses: still no save.
+        tokio::time::advance(Duration::from_secs(179)).await;
+        checkpoints.during_turn(active);
+        settle_tasks().await;
+        assert_eq!(in_turn_started.load(SeqCst), 0);
+
+        // At 180s: fires first intermediate save.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        checkpoints.during_turn(active);
+        settle_tasks().await;
+        assert_eq!(in_turn_started.load(SeqCst), 1);
+        // While running, no deadline spin and no overlapping idle or in-turn save.
+        assert!(checkpoints.next_in_turn_deadline(true).is_none());
+        checkpoints.during_turn(active);
+        checkpoints.after_turn(Busy::default());
+        settle_tasks().await;
+        assert_eq!(idle_started.load(SeqCst), 0);
+        assert_eq!(in_turn_started.load(SeqCst), 1);
+
+        // Start a new active turn; wait for the previous save to finish and a
+        // full interval to elapse before the next intermediate save fires.
+        checkpoints.during_turn(active);
+        tokio::time::advance(Duration::from_secs(180)).await;
+        settle_tasks().await;
+        checkpoints.during_turn(active);
+        settle_tasks().await;
+        assert_eq!(in_turn_started.load(SeqCst), 2);
+
+        // Settle cancels/waits cleanly on stop.
+        let before = tokio::time::Instant::now();
+        checkpoints.settle(before + Duration::from_secs(60)).await;
+        assert_eq!(before.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_in_turn_interval_disables_in_turn_checkpoints() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let started = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&started);
+        let mut checkpoints = TurnCheckpoints::with_starts(
+            Duration::from_secs(600),
+            Duration::ZERO,
+            Box::new(|| Box::pin(async {})),
+            Box::new(move || {
+                count.fetch_add(1, SeqCst);
+                Box::pin(async {})
+            }),
+        );
+        let active = Busy {
+            turn_in_flight: true,
+            prompt_tasks: true,
+            work_queued: false,
+        };
+        checkpoints.during_turn(active);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        checkpoints.during_turn(active);
+        settle_tasks().await;
+        assert_eq!(started.load(SeqCst), 0);
+        assert!(checkpoints.next_in_turn_deadline(true).is_none());
     }
 }

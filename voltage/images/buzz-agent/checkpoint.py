@@ -3,6 +3,7 @@
 import argparse
 import base64
 import concurrent.futures
+import difflib
 import hashlib
 import json
 import os
@@ -405,6 +406,132 @@ def scan(directory, *, history=False, revisions=(), env_override=None):
     step(previous)
 
 
+def review_added_lines(repo, path, content, *, env=None):
+    """Return the lines `content` adds over `HEAD:<path>` for the secret scan."""
+    result = subprocess.run(
+        ['git', *SAFE_GIT_ARGS, '-C', str(repo), 'cat-file', 'blob', f'HEAD:{path.as_posix()}'],
+        env=env, capture_output=True, timeout=60,
+    )
+    base_bytes = result.stdout if result.returncode == 0 else b''
+    if base_bytes == content:
+        return b''
+    base_lines = base_bytes.splitlines()
+    new_lines = content.splitlines()
+    added = []
+    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(a=base_lines, b=new_lines, autojunk=False).get_opcodes():
+        if tag in ('insert', 'replace'):
+            added.extend(new_lines[j1:j2])
+    return (b'\n'.join(added) + b'\n') if added else b''
+
+
+def workspace_fingerprint(workspace):
+    """Compute a bounded, deterministic digest of recoverable workspace state.
+
+    Covers repository origins, refs, HEAD, shallow boundaries, non-excluded
+    working-tree edits/untracked files, and harness state. Excluded build
+    artifacts and credential paths never enter the digest. Unsafe workspaces
+    fail closed before any upload."""
+    workspace = workspace.resolve(strict=True)
+    repos = repositories(workspace)
+    if any(repo == workspace for repo in repos):
+        raise ValueError('Use a workspace directory containing repositories')
+    hasher = hashlib.sha256()
+    has_local_work = False
+    total = 0
+    count = 0
+
+    def feed(kind, value):
+        data = value.encode('utf-8') if isinstance(value, str) else value
+        hasher.update(kind.encode('ascii'))
+        hasher.update(b':')
+        hasher.update(str(len(data)).encode('ascii'))
+        hasher.update(b':')
+        hasher.update(data)
+        hasher.update(b'\n')
+
+    with tempfile.TemporaryDirectory(prefix='agent-checkpoint-fp-') as git_temp:
+        git_stage = Path(git_temp)
+        for index, repo in enumerate(repos):
+            relative = repo.relative_to(workspace).as_posix()
+            origin = public_origin(repo, workspace=workspace)
+            safe_env = _safe_git_env(repo, workspace, git_stage / str(index))
+            head = git(repo, 'rev-parse', 'HEAD', env=safe_env).decode().strip()
+            branch = git(repo, 'branch', '--show-current', env=safe_env).decode().strip()
+            shallow = shallow_commits(repo, env=safe_env)
+            refs = sorted(
+                git(repo, 'for-each-ref', '--format=%(objectname) %(objecttype) %(refname)',
+                    'refs/heads/', 'refs/tags/', 'refs/stash', env=safe_env).decode().splitlines()
+            )
+            remote_oids = set(
+                git(repo, 'for-each-ref', '--format=%(objectname)',
+                    'refs/remotes/', env=safe_env).decode().splitlines()
+            )
+            if head not in remote_oids:
+                has_local_work = True
+            for line in refs:
+                oid, _kind, ref = line.split(' ', 2)
+                if ref == 'refs/stash' or (ref.startswith('refs/heads/') and oid not in remote_oids):
+                    has_local_work = True
+            feed('repo', relative)
+            feed('origin', origin)
+            feed('head', head)
+            feed('branch', branch)
+            for item in shallow:
+                feed('shallow', item)
+            for item in refs:
+                feed('ref', item)
+            names = (
+                git(repo, 'ls-files', '-z', '--others', '--exclude-standard', env=safe_env) + b'\0'
+                + git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD', env=safe_env)
+            )
+            for raw in sorted(set(names.split(b'\0')) - {b''}):
+                path = safe_path(os.fsdecode(raw))
+                if excluded(path):
+                    continue
+                has_local_work = True
+                source = repo / path
+                if any((repo / PurePosixPath(*path.parts[:depth])).is_symlink()
+                       for depth in range(1, len(path.parts))):
+                    feed('deleted', path.as_posix())
+                    continue
+                if not source.exists() and not source.is_symlink():
+                    feed('deleted', path.as_posix())
+                    continue
+                if source.is_dir() and not source.is_symlink():
+                    continue
+                info = source.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    link = os.readlink(source)
+                    resolved = (source.parent / link).resolve()
+                    if not resolved.is_relative_to(repo) or Path(link).is_absolute():
+                        raise ValueError('Checkpoint refused an external repository symlink')
+                    feed('symlink', path.as_posix())
+                    feed('target', link)
+                elif stat.S_ISREG(info.st_mode):
+                    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(fd, 'rb') as stream:
+                        content = stream.read(MAX_BYTES + 1)
+                    total += len(content)
+                    if total > MAX_BYTES:
+                        raise ValueError('Checkpoint exceeds the 256 MiB source budget')
+                    feed('file', path.as_posix())
+                    feed('mode', '755' if info.st_mode & 0o111 else '644')
+                    feed('sha256', hashlib.sha256(content).hexdigest())
+                else:
+                    raise ValueError('Checkpoint refused a special file')
+                count += 1
+                if count > MAX_FILES:
+                    raise ValueError('Checkpoint exceeds the file-count budget')
+        state = harness_state(workspace)
+        if state:
+            has_local_work = True
+        for path in state:
+            content = read_state(workspace / path)
+            feed('harness', path.as_posix())
+            feed('sha256', hashlib.sha256(content).hexdigest())
+    return hasher.hexdigest(), has_local_work
+
+
 def review_changes(repo, review, *, env=None):
     """Write what the working tree adds to HEAD into review, for the secret scan.
 
@@ -689,8 +816,19 @@ def pack(workspace, output, *, scanned=True):
                     scan(repo, history=True, revisions=beyond + ['^' + value for value in boundary], env_override=safe_env)
             elif scanned:
                 scan(repo, history=True, env_override=safe_env)
+            untracked_review = set()
+            dirty_review = set()
             if scanned:
-                review_changes(repo, review / str(index), env=safe_env)
+                for raw in git(repo, 'ls-files', '-z', '--others', '--exclude-standard', env=safe_env).split(b'\0'):
+                    if raw:
+                        path = safe_path(os.fsdecode(raw))
+                        if not excluded(path):
+                            untracked_review.add(path.as_posix())
+                for raw in git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD', env=safe_env).split(b'\0'):
+                    if raw:
+                        path = safe_path(os.fsdecode(raw))
+                        if not excluded(path):
+                            dirty_review.add(path.as_posix())
             bundle = destination / 'history.bundle'
             if base == 'bundle':
                 # The whole history, and every file: restore needs nothing else.
@@ -758,6 +896,18 @@ def pack(workspace, output, *, scanned=True):
                         raise ValueError('Checkpoint exceeds the 256 MiB source budget')
                     target.write_bytes(content)
                     target.chmod(0o755 if info.st_mode & 0o111 else 0o644)
+                    if scanned:
+                        rel_posix = path.as_posix()
+                        if rel_posix in untracked_review:
+                            review_target = review / str(index) / path
+                            review_target.parent.mkdir(parents=True, exist_ok=True)
+                            review_target.write_bytes(content)
+                        elif rel_posix in dirty_review:
+                            added = review_added_lines(repo, path, content, env=safe_env)
+                            if added:
+                                review_target = review / str(index) / path
+                                review_target.parent.mkdir(parents=True, exist_ok=True)
+                                review_target.write_bytes(added)
                 else:
                     raise ValueError('Checkpoint refused a special file')
                 count += 1
@@ -1119,6 +1269,21 @@ def storage():
     return bucket, prefix + session + '/'
 
 
+def _upload_artifact(bucket, session, prefix, artifact, manifest):
+    step('uploading the checkpoint')
+    checksum = base64.b64encode(digest(artifact)).decode()
+    key = session + prefix + str(uuid.uuid4()) + '.tar.gz'
+    run('aws', 's3api', 'put-object', '--bucket', bucket, '--key', key,
+        '--body', str(artifact), '--if-none-match', '*', '--server-side-encryption', 'AES256',
+        '--checksum-algorithm', 'SHA256', '--checksum-sha256', checksum)
+    head = json.loads(run('aws', 's3api', 'head-object', '--bucket', bucket,
+                          '--key', key, '--checksum-mode', 'ENABLED'))
+    if head.get('ChecksumSHA256') != checksum or head.get('ContentLength') != artifact.stat().st_size:
+        raise ValueError('Checkpoint upload could not be verified')
+    return {'version': 1, 'key': key, 'sha256': digest(artifact).hex(),
+            'repositories': len(manifest['repositories']), 'bytes': artifact.stat().st_size}
+
+
 def upload(workspace, prefix, *, scanned):
     """Pack the workspace, store it under `prefix`, and return its receipt."""
     step('reading the checkpoint settings')
@@ -1127,18 +1292,7 @@ def upload(workspace, prefix, *, scanned):
         artifact = Path(temp) / 'checkpoint.tar.gz'
         step('packing the workspace')
         manifest = pack(workspace, artifact, scanned=scanned)
-        step('uploading the checkpoint')
-        checksum = base64.b64encode(digest(artifact)).decode()
-        key = session + prefix + str(uuid.uuid4()) + '.tar.gz'
-        run('aws', 's3api', 'put-object', '--bucket', bucket, '--key', key,
-            '--body', str(artifact), '--if-none-match', '*', '--server-side-encryption', 'AES256',
-            '--checksum-algorithm', 'SHA256', '--checksum-sha256', checksum)
-        head = json.loads(run('aws', 's3api', 'head-object', '--bucket', bucket,
-                              '--key', key, '--checksum-mode', 'ENABLED'))
-        if head.get('ChecksumSHA256') != checksum or head.get('ContentLength') != artifact.stat().st_size:
-            raise ValueError('Checkpoint upload could not be verified')
-        return {'version': 1, 'key': key, 'sha256': digest(artifact).hex(),
-                'repositories': len(manifest['repositories']), 'bytes': artifact.stat().st_size}
+        return _upload_artifact(bucket, session, prefix, artifact, manifest)
 
 
 def quarantine(workspace):
@@ -1150,7 +1304,35 @@ def quarantine(workspace):
     return upload(workspace, QUARANTINE, scanned=False)
 
 
-def save(workspace):
+def save_intermediate(workspace, *, if_changed_from=None):
+    """Save a verified intermediate checkpoint only when recoverable state changed.
+
+    Skips empty, clean, unchanged, or mid-mutation workspaces without uploading.
+    Never writes `.config/buzz-agent/checkpoint.json` or a termination receipt."""
+    if if_changed_from is not None and not re.fullmatch('[0-9a-f]{64}', if_changed_from):
+        raise ValueError('Invalid checkpoint fingerprint')
+    step('reading the checkpoint settings')
+    bucket, session = storage()
+    step('packing the workspace')
+    pre_fp, has_local_work = workspace_fingerprint(workspace)
+    if if_changed_from is not None and pre_fp == if_changed_from:
+        return {'version': 1, 'skipped': True, 'reason': 'unchanged', 'fingerprint': pre_fp}
+    if if_changed_from is None and not has_local_work:
+        return {'version': 1, 'skipped': True, 'reason': 'unchanged', 'fingerprint': pre_fp}
+    with tempfile.TemporaryDirectory(prefix='agent-upload-') as temp:
+        artifact = Path(temp) / 'checkpoint.tar.gz'
+        manifest = pack(workspace, artifact, scanned=True)
+        post_fp, _ = workspace_fingerprint(workspace)
+        if post_fp != pre_fp:
+            return {'version': 1, 'skipped': True, 'reason': 'mutated'}
+        receipt = _upload_artifact(bucket, session, '', artifact, manifest)
+        receipt['fingerprint'] = pre_fp
+        return receipt
+
+
+def save(workspace, *, intermediate=False, if_changed_from=None):
+    if intermediate:
+        return save_intermediate(workspace, if_changed_from=if_changed_from)
     receipt = upload(workspace, '', scanned=True)
     private = workspace / '.config/buzz-agent'
     private.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1274,11 +1456,13 @@ def main():
     parser.add_argument('--archive', type=Path)
     parser.add_argument('--destination', type=Path)
     parser.add_argument('--key')
+    parser.add_argument('--intermediate', action='store_true')
+    parser.add_argument('--if-changed-from')
     args = parser.parse_args()
     if args.action in ('restore', 'recover', 'restore-once'):
         step('restoring the checkpoint')
     if args.action == 'save':
-        result = save(args.workspace)
+        result = save(args.workspace, intermediate=args.intermediate, if_changed_from=args.if_changed_from)
     elif args.action == 'quarantine':
         result = quarantine(args.workspace)
     elif args.action == 'pack' and args.archive:

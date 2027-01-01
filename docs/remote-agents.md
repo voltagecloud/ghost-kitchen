@@ -1725,26 +1725,39 @@ under `<developer>/`, the reaper may list the bucket, and the bucket's 30-day
 expiration rule has no filter, so quarantine archives expire with the
 session's other checkpoints.
 
-**Checkpoints after turns.** With `BUZZ_ACP_CHECKPOINT_ON_STOP`, the harness
-also saves in the background after completed turns, without a termination
-receipt. A save starts only at an idle point: after a turn's result, when no
-turn or heartbeat is in flight and no accepted work waits for dispatch. One
-save runs at a time, and at most one starts per
-`BUZZ_ACP_CHECKPOINT_AFTER_TURN_SECS` (default 600; 0 disables). A session
-that is never idle therefore saves nothing in the background. A background
-save does not stop the adapters: a turn that starts while it runs can change
-the workspace that it reads. Such a save is recorded only as `listed`, never
-as `receipt`. Only a successful final save after the drain attests the final
-workspace. The final save clears any earlier receipt before it starts. On
-stop, a running background save gets 60s from the start of the stop path,
-overlapping the drain; then it is cancelled (`checkpoint_failed` with reason
-`cancelled`) and the final save runs.
+**Checkpoints after turns and during long active turns.** With
+`BUZZ_ACP_CHECKPOINT_ON_STOP`, the harness saves in the background in two
+bounded modes, both without a termination receipt:
 
-Every background save adds one object to the session prefix: up to 144 a day
-at the default interval. The checkpoint bucket's 30-day expiration lifecycle
-rule (in the infrastructure configuration) bounds this growth, and the reaper's listing bound
-(10,000 objects per session prefix) assumes it. Keep that rule when you change
-the bucket.
+- **After turns (`BUZZ_ACP_CHECKPOINT_AFTER_TURN_SECS`, default 600; 0 disables):**
+  starts at an idle point after a turn's result, when no turn or heartbeat is
+  in flight and no accepted work waits for dispatch.
+- **During long active turns (`BUZZ_ACP_CHECKPOINT_IN_TURN_SECS`, default 180; 0 disables):**
+  runs `buzz-agent-checkpoint save --intermediate [--if-changed-from <sha256>]`
+  periodically while a turn is in flight so an abrupt Sandbox loss (spot
+  interruption, OOMKill, or node loss before any idle point) preserves recent
+  edits. Intermediate saves skip empty, clean-checkout, unchanged (including
+  build-artifact-only churn in `target/` or `node_modules/`), and mid-mutation
+  workspaces without uploading, emit `checkpoint_skipped` with the bounded
+  reason, never write `.config/buzz-agent/checkpoint.json` or
+  `/dev/termination-log`, and never quarantine on failure. Secret scanning,
+  unsafe-workspace checks, size/file bounds, and S3 SHA-256 verification remain
+  enforced.
+
+One background save runs at a time across both modes, so saves never overlap.
+A background save does not stop the adapters and is recorded by the reaper only
+as `listed`, never as `receipt`. Only a successful final save after the drain
+attests the final workspace. The final save clears any earlier receipt before
+it starts. On stop, any running background save gets 60s from the start of the
+stop path, overlapping the drain; then it is cancelled (`checkpoint_failed`
+with reason `cancelled`, killing its helper process group) and the final save
+runs.
+
+Every uploaded background save adds one object to the session prefix. Skipping
+unchanged workspaces keeps object counts bounded during long builds, and the
+checkpoint bucket's 30-day expiration lifecycle rule (in the infrastructure
+configuration) bounds growth within the reaper's 10,000-object per-session
+listing limit. Keep that rule when you change the bucket.
 
 Each pass has a 60-second deadline. Liveness (`/healthz`) records when each
 pass starts, so slow S3 or apiserver responses fail only readiness
