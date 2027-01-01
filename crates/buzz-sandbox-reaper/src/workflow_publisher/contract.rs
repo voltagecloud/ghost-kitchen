@@ -418,9 +418,13 @@ pub fn sanitize_error_text(raw: &str, secrets: &[&str]) -> String {
     }
     out = redact_prefixed_tokens(&out);
     out = redact_bearer_phrases(&out);
-    // Keep error strings bounded and single-line safe.
+    // Keep error strings bounded and single-line safe without splitting UTF-8 codepoints.
     if out.len() > 512 {
-        out.truncate(512);
+        let mut end = 512;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
     }
     out
 }
@@ -456,8 +460,8 @@ fn redact_bearer_phrases(input: &str) -> String {
     let mut idx = 0;
     let bytes = input.as_bytes();
     while idx < bytes.len() {
-        if input[idx..].len() >= 7
-            && input[idx..idx + 6].eq_ignore_ascii_case("bearer")
+        if bytes.len().saturating_sub(idx) >= 7
+            && bytes[idx..idx + 6].eq_ignore_ascii_case(b"bearer")
             && bytes[idx + 6].is_ascii_whitespace()
         {
             out.push_str(&input[idx..idx + 6]);
@@ -480,4 +484,25 @@ fn redact_bearer_phrases(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_error_text;
+
+    #[test]
+    fn sanitize_error_text_truncates_safely_on_multibyte_utf8_boundary() {
+        // Place a 4-byte emoji across byte offset 512 (bytes 511..515) and
+        // include a multi-byte character 5 bytes after 'b' so redact_bearer_phrases
+        // also encounters non-ASCII across its 6-byte lookahead window.
+        let mut raw = "a".repeat(500);
+        raw.push_str("beare🚀");
+        raw.push_str("zz");
+        raw.push('🚀');
+        raw.push_str("trailing");
+
+        let sanitized = sanitize_error_text(&raw, &[]);
+        assert_eq!(sanitized.len(), 511);
+        assert!(sanitized.is_char_boundary(sanitized.len()));
+    }
 }

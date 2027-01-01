@@ -5,17 +5,28 @@
 //! simulated implementations without touching GitHub or real signing keys.
 
 use std::future::Future;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 use zeroize::Zeroizing;
 
 use super::config::read_private_token;
 use super::contract::is_lower_hex;
+
+/// Hard wall-clock timeout for `git commit-tree -S`.
+const GIT_SIGN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard wall-clock timeout for `git push` over HTTPS.
+const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Git HTTP minimum transfer rate (bytes/sec) before aborting stalled transfers.
+const GIT_HTTP_LOW_SPEED_LIMIT: &str = "1000";
+/// Git HTTP stall window (seconds) below `GIT_HTTP_LOW_SPEED_LIMIT`.
+const GIT_HTTP_LOW_SPEED_TIME: &str = "30";
 
 /// Boxed `Send` future alias for async backend traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -155,60 +166,55 @@ impl CommitSigner for GitSshCommitSigner {
         let message = commit_message.to_owned();
 
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let key_str = key_path
-                    .to_str()
-                    .ok_or_else(|| SignerError("non-UTF-8 signing key path".into()))?;
-                let mut child = Command::new("git")
-                    .env_clear()
-                    .env(
-                        "PATH",
-                        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
-                    )
-                    .env("GIT_DIR", &bare)
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_AUTHOR_NAME", &author_name)
-                    .env("GIT_AUTHOR_EMAIL", &author_email)
-                    .env("GIT_COMMITTER_NAME", &author_name)
-                    .env("GIT_COMMITTER_EMAIL", &author_email)
-                    .args([
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "-c",
-                        "gpg.format=ssh",
-                        "-c",
-                        &format!("user.signingkey={key_str}"),
-                        "commit-tree",
-                        "-S",
-                        &tree,
-                        "-p",
-                        &parent,
-                    ])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|_| SignerError("failed to invoke git commit-tree".into()))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin
-                        .write_all(message.as_bytes())
-                        .map_err(|_| SignerError("failed to write commit message".into()))?;
-                }
-                let output = child
-                    .wait_with_output()
-                    .map_err(|_| SignerError("failed waiting for git commit-tree".into()))?;
-                if !output.status.success() {
-                    return Err(SignerError("signed commit creation failed".into()));
-                }
-                let oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                if !is_lower_hex(&oid, 40) {
-                    return Err(SignerError("invalid signed commit OID".into()));
-                }
-                Ok(oid)
-            })
+            let key_str = key_path
+                .to_str()
+                .ok_or_else(|| SignerError("non-UTF-8 signing key path".into()))?;
+            let mut cmd = Command::new("git");
+            cmd.kill_on_drop(true)
+                .env_clear()
+                .env(
+                    "PATH",
+                    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+                )
+                .env("GIT_DIR", &bare)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", &author_name)
+                .env("GIT_AUTHOR_EMAIL", &author_email)
+                .env("GIT_COMMITTER_NAME", &author_name)
+                .env("GIT_COMMITTER_EMAIL", &author_email)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "gpg.format=ssh",
+                    "-c",
+                    &format!("user.signingkey={key_str}"),
+                    "commit-tree",
+                    "-S",
+                    &tree,
+                    "-p",
+                    &parent,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let output = run_async_command_with_timeout(
+                &mut cmd,
+                Some(message.as_bytes()),
+                GIT_SIGN_TIMEOUT,
+            )
             .await
-            .map_err(|_| SignerError("signer task panicked".into()))?
+            .map_err(|reason| SignerError(reason.to_owned()))?;
+            if !output.status.success() {
+                return Err(SignerError("signed commit creation failed".into()));
+            }
+            let oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !is_lower_hex(&oid, 40) {
+                return Err(SignerError("invalid signed commit OID".into()));
+            }
+            Ok(oid)
         })
     }
 }
@@ -239,7 +245,8 @@ impl GitHubForgeClient {
         }
         let http = reqwest::Client::builder()
             .user_agent("buzz-workflow-publisher/1")
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("build GitHub HTTP client")?;
         Ok(Self {
@@ -343,47 +350,54 @@ impl ForgeClient for GitHubForgeClient {
         let git_base = self.git_base.clone();
         Box::pin(async move {
             let token = self.read_token()?;
-            tokio::task::spawn_blocking(move || {
-                use base64::Engine as _;
-                let basic = base64::engine::general_purpose::STANDARD
-                    .encode(format!("x-access-token:{}", token.as_str()));
-                let remote_url = format!("{git_base}/{repo}.git");
-                let refspec = format!("{oid}:refs/heads/{br}");
-                // `--force-with-lease=refs/heads/<br>:` guarantees new-branch-only push.
-                let lease = format!("--force-with-lease=refs/heads/{br}:");
-                let output = Command::new("git")
-                    .env_clear()
-                    .env(
-                        "PATH",
-                        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            use base64::Engine as _;
+            let basic = base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", token.as_str()));
+            let remote_url = format!("{git_base}/{repo}.git");
+            let refspec = format!("{oid}:refs/heads/{br}");
+            // `--force-with-lease=refs/heads/<br>:` guarantees new-branch-only push.
+            let lease = format!("--force-with-lease=refs/heads/{br}:");
+            let mut cmd = Command::new("git");
+            cmd.kill_on_drop(true)
+                .env_clear()
+                .env(
+                    "PATH",
+                    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+                )
+                .env("GIT_DIR", &bare)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_COUNT", "4")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: Basic {basic}"),
+                )
+                .env("GIT_CONFIG_KEY_1", "core.hooksPath")
+                .env("GIT_CONFIG_VALUE_1", "/dev/null")
+                .env("GIT_CONFIG_KEY_2", "http.lowSpeedLimit")
+                .env("GIT_CONFIG_VALUE_2", GIT_HTTP_LOW_SPEED_LIMIT)
+                .env("GIT_CONFIG_KEY_3", "http.lowSpeedTime")
+                .env("GIT_CONFIG_VALUE_3", GIT_HTTP_LOW_SPEED_TIME)
+                .args(["push", &lease, &remote_url, &refspec])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let output = run_async_command_with_timeout(&mut cmd, None, GIT_PUSH_TIMEOUT)
+                .await
+                .map_err(|_| {
+                    ForgeError::Uncertain(
+                        "git push timed out or failed; outcome must be verified".into(),
                     )
-                    .env("GIT_DIR", &bare)
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_CONFIG_COUNT", "2")
-                    .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-                    .env(
-                        "GIT_CONFIG_VALUE_0",
-                        format!("Authorization: Basic {basic}"),
-                    )
-                    .env("GIT_CONFIG_KEY_1", "core.hooksPath")
-                    .env("GIT_CONFIG_VALUE_1", "/dev/null")
-                    .args(["push", &lease, &remote_url, &refspec])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|_| ForgeError::Uncertain("failed to execute git push".into()))?;
-                if !output.status.success() {
-                    return Err(ForgeError::Uncertain(
-                        "git push exited non-zero; outcome must be verified".into(),
-                    ));
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|_| ForgeError::Uncertain("git push task panicked".into()))?
+                })?;
+            if !output.status.success() {
+                return Err(ForgeError::Uncertain(
+                    "git push exited non-zero; outcome must be verified".into(),
+                ));
+            }
+            Ok(())
         })
     }
 
@@ -469,5 +483,135 @@ impl ForgeClient for GitHubForgeClient {
 
     fn redact_secrets(&self) -> Vec<Zeroizing<String>> {
         self.read_token().into_iter().collect()
+    }
+}
+
+pub(crate) async fn run_async_command_with_timeout(
+    cmd: &mut Command,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<std::process::Output, &'static str> {
+    let mut child = cmd.spawn().map_err(|_| "failed to spawn git subprocess")?;
+    let fut = async {
+        if let Some(data) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(data)
+                    .await
+                    .map_err(|_| "failed to write stdin to git subprocess")?;
+                stdin
+                    .shutdown()
+                    .await
+                    .map_err(|_| "failed to close stdin of git subprocess")?;
+            }
+        }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|_| "failed waiting for git subprocess")
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| "git subprocess timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use axum::http::{header, StatusCode};
+    use axum::routing::get;
+    use axum::Router;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn run_async_command_with_timeout_kills_stalled_subprocess() {
+        let mut cmd = Command::new("sleep");
+        cmd.kill_on_drop(true)
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let start = Instant::now();
+        let err = run_async_command_with_timeout(&mut cmd, None, Duration::from_millis(100))
+            .await
+            .expect_err("stalled command must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn github_forge_client_does_not_follow_redirects() {
+        let redirected_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&redirected_hits);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect_target = format!("http://{addr}/redirected");
+
+        let app = Router::new()
+            .route(
+                "/repos/voltagecloud/ghost-kitchen/git/ref/heads/main",
+                get(move || {
+                    let target = redirect_target.clone();
+                    async move { (StatusCode::FOUND, [(header::LOCATION, target)]) }
+                }),
+            )
+            .route(
+                "/redirected",
+                get(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            r#"{"object":{"sha":"1111111111111111111111111111111111111111"}}"#,
+                        )
+                    }
+                }),
+            );
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let token_path = tmp.path().join("gh-token");
+        fs::write(&token_path, "ghs_test_redirect_token_0123456789\n").unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let client = GitHubForgeClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            token_path,
+            &[],
+        )
+        .unwrap();
+
+        let err = client
+            .get_ref_oid("voltagecloud/ghost-kitchen", "refs/heads/main")
+            .await
+            .expect_err("3xx redirect must fail closed");
+        assert!(
+            matches!(err, ForgeError::Rejected(_)),
+            "expected Rejected on 302, got {err:?}"
+        );
+        assert_eq!(
+            redirected_hits.load(Ordering::SeqCst),
+            0,
+            "token-bearing client must never follow redirects"
+        );
+
+        server.abort();
     }
 }

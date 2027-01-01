@@ -5,15 +5,19 @@
 //! is never checked out or executed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use buzz_sdk::workflow_draft::is_valid_v2_repo_path;
 use serde_yaml::Value as YamlValue;
 use tempfile::TempDir;
 
 use super::contract::is_lower_hex;
+
+/// Hard wall-clock timeout for local Git verification commands.
+const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum accepted size for a single modified workflow YAML blob (256 KiB).
 const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
@@ -563,15 +567,32 @@ fn check_permissions(
 ) {
     let base_perms = mapping_get(base_map, "permissions");
     let cand_perms = mapping_get(cand_map, "permissions");
-    if base_perms.is_some_and(is_empty_mapping) && !cand_perms.is_some_and(is_empty_mapping) {
-        findings.push(format!("{path}: workflow permissions: {{}} was relaxed"));
-    }
-    if let Some(perms) = cand_perms {
-        if has_dangerous_permission(perms) {
-            findings.push(format!(
-                "{path}: write permissions or permission escalation detected"
-            ));
+    match (base_perms, cand_perms) {
+        (Some(base), None) => {
+            if is_empty_mapping(base) {
+                findings.push(format!("{path}: workflow permissions: {{}} was relaxed"));
+            } else {
+                findings.push(format!("{path}: workflow permissions block was removed"));
+            }
         }
+        (Some(base), Some(cand)) => {
+            if is_empty_mapping(base) && !is_empty_mapping(cand) {
+                findings.push(format!("{path}: workflow permissions: {{}} was relaxed"));
+            }
+            if has_dangerous_permission(cand) {
+                findings.push(format!(
+                    "{path}: write permissions or permission escalation detected"
+                ));
+            }
+        }
+        (None, Some(cand)) => {
+            if has_dangerous_permission(cand) {
+                findings.push(format!(
+                    "{path}: write permissions or permission escalation detected"
+                ));
+            }
+        }
+        (None, None) => {}
     }
 }
 
@@ -584,17 +605,38 @@ fn check_job_permissions(
 ) {
     let base_perms = base_job.and_then(|m| mapping_get(m, "permissions"));
     let cand_perms = mapping_get(cand_job, "permissions");
-    if base_perms.is_some_and(is_empty_mapping) && !cand_perms.is_some_and(is_empty_mapping) {
-        findings.push(format!(
-            "{path}: job {job_name} permissions: {{}} was relaxed"
-        ));
-    }
-    if let Some(perms) = cand_perms {
-        if has_dangerous_permission(perms) {
-            findings.push(format!(
-                "{path}: job {job_name} has forbidden write permissions"
-            ));
+    match (base_perms, cand_perms) {
+        (Some(base), None) => {
+            if is_empty_mapping(base) {
+                findings.push(format!(
+                    "{path}: job {job_name} permissions: {{}} was relaxed"
+                ));
+            } else {
+                findings.push(format!(
+                    "{path}: job {job_name} permissions block was removed"
+                ));
+            }
         }
+        (Some(base), Some(cand)) => {
+            if is_empty_mapping(base) && !is_empty_mapping(cand) {
+                findings.push(format!(
+                    "{path}: job {job_name} permissions: {{}} was relaxed"
+                ));
+            }
+            if has_dangerous_permission(cand) {
+                findings.push(format!(
+                    "{path}: job {job_name} has forbidden write permissions"
+                ));
+            }
+        }
+        (None, Some(cand)) => {
+            if has_dangerous_permission(cand) {
+                findings.push(format!(
+                    "{path}: job {job_name} has forbidden write permissions"
+                ));
+            }
+        }
+        (None, None) => {}
     }
 }
 
@@ -604,7 +646,7 @@ fn is_empty_mapping(val: &YamlValue) -> bool {
 
 fn has_dangerous_permission(val: &YamlValue) -> bool {
     if let Some(s) = val.as_str() {
-        return s.eq_ignore_ascii_case("write-all");
+        return !s.eq_ignore_ascii_case("read-all");
     }
     if let Some(map) = val.as_mapping() {
         for (k, v) in map {
@@ -621,8 +663,8 @@ fn has_dangerous_permission(val: &YamlValue) -> bool {
             {
                 return true;
             }
-            // Fail closed on unknown write permission scopes too.
-            if level.eq_ignore_ascii_case("write") {
+            // Fail closed on unknown write or non-read/none permission levels too.
+            if !level.eq_ignore_ascii_case("read") && !level.eq_ignore_ascii_case("none") {
                 return true;
             }
         }
@@ -788,21 +830,149 @@ fn run_git_bytes(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| GitCheckError("failed to execute git".into()))?;
-    if let Some(data) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(data)
-                .map_err(|_| GitCheckError("failed to write patch to git stdin".into()))?;
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|_| GitCheckError("failed waiting for git".into()))?;
+    let output = run_command_with_timeout(&mut cmd, stdin_data, GIT_CHECK_TIMEOUT)?;
     if !output.status.success() {
         return Err(GitCheckError("git verification command failed".into()));
     }
     Ok(output.stdout)
+}
+
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output, GitCheckError> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| GitCheckError("failed to execute git".into()))?;
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    std::thread::scope(|scope| {
+        let stdin_handle = stdin_data.and_then(|data| {
+            child_stdin.map(|mut stdin| {
+                scope.spawn(move || {
+                    let res = stdin.write_all(data);
+                    drop(stdin);
+                    res
+                })
+            })
+        });
+        let stdout_handle = child_stdout.map(|mut stdout| {
+            scope.spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child_stderr.map(|mut stderr| {
+            scope.spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(GitCheckError("git verification command timed out".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(GitCheckError("failed waiting for git".into()));
+                }
+            }
+        };
+
+        if let Some(handle) = stdin_handle {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) if !status.success() => {}
+                _ => {
+                    return Err(GitCheckError("failed to write patch to git stdin".into()));
+                }
+            }
+        }
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PINNED: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn review_workflow_yaml_rejects_deleted_workflow_permissions_block() {
+        let base = format!(
+            "name: CI\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{PINNED}\n"
+        );
+        let cand = format!(
+            "name: CI\non:\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{PINNED}\n"
+        );
+        let err = review_workflow_yaml(".github/workflows/ci.yml", &base, &cand)
+            .expect_err("deleting workflow-level permissions block must be rejected");
+        assert!(
+            err.0.contains("workflow permissions block was removed"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    #[test]
+    fn review_workflow_yaml_rejects_deleted_job_permissions_block() {
+        let base = format!(
+            "name: CI\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout@{PINNED}\n"
+        );
+        let cand = format!(
+            "name: CI\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{PINNED}\n"
+        );
+        let err = review_workflow_yaml(".github/workflows/ci.yml", &base, &cand)
+            .expect_err("deleting job-level permissions block must be rejected");
+        assert!(
+            err.0.contains("job test permissions block was removed"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_stalled_subprocess() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let start = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, None, Duration::from_millis(100))
+            .expect_err("stalled command must time out");
+        assert!(err.0.contains("timed out"), "unexpected error: {}", err.0);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+    }
 }

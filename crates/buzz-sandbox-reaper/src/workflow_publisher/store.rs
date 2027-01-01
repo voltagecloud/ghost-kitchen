@@ -123,7 +123,9 @@ impl StateStore {
         Ok(self.replays_dir.join(format!("{event_id}.json")))
     }
 
-    /// Atomically claim a `proposal_id` via `O_CREAT | O_EXCL` before signing/pushing.
+    /// Atomically claim a `proposal_id` via temp-file write + `fsync` +
+    /// `persist_noclobber` (`link(2)`) before signing/pushing so concurrent
+    /// callers never observe a 0-byte or partially written JSON file.
     ///
     /// If already claimed (concurrent request, replay, or prior restart), returns
     /// the existing durable [`ProposalRecord`] so callers can report exact
@@ -131,20 +133,15 @@ impl StateStore {
     pub fn claim_proposal(&self, record: &ProposalRecord) -> Result<(), StoreError> {
         let path = self.proposal_path(&record.proposal_id)?;
         let bytes = serde_json::to_vec(record).map_err(|_| StoreError::Io)?;
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
-                    let _ = fs::remove_file(&path);
-                    return Err(StoreError::Io);
-                }
-                Ok(())
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+        let mut tmp = NamedTempFile::new_in(&self.proposals_dir).map_err(|_| StoreError::Io)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| StoreError::Io)?;
+        tmp.write_all(&bytes).map_err(|_| StoreError::Io)?;
+        tmp.as_file().sync_all().map_err(|_| StoreError::Io)?;
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => Ok(()),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
                 let existing = self
                     .read_proposal(&record.proposal_id)?
                     .ok_or(StoreError::Io)?;
@@ -188,7 +185,8 @@ impl StateStore {
         }
     }
 
-    /// Atomically consume a signed event ID once via `O_CREAT | O_EXCL` + `fsync`.
+    /// Atomically consume a signed event ID once via temp-file write + `fsync` +
+    /// `persist_noclobber` (`link(2)`).
     pub fn consume_replay_once(
         &self,
         event_id: &str,
@@ -204,20 +202,15 @@ impl StateStore {
             consumed_at: now,
         };
         let bytes = serde_json::to_vec(&marker).map_err(|_| StoreError::Io)?;
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
-                    let _ = fs::remove_file(&path);
-                    return Err(StoreError::Io);
-                }
-                Ok(())
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+        let mut tmp = NamedTempFile::new_in(&self.replays_dir).map_err(|_| StoreError::Io)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| StoreError::Io)?;
+        tmp.write_all(&bytes).map_err(|_| StoreError::Io)?;
+        tmp.as_file().sync_all().map_err(|_| StoreError::Io)?;
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => Ok(()),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
                 Err(StoreError::ReplayAlreadyConsumed)
             }
             Err(_) => Err(StoreError::Io),
@@ -255,5 +248,71 @@ impl StateStore {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn claim_proposal_concurrent_writers_never_observe_partial_json() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(StateStore::open(tmp.path().to_path_buf()).unwrap());
+        let threads_per_round = 12;
+
+        for round in 0..24u32 {
+            let proposal_id = format!("wfp-{round:032x}");
+            let record = ProposalRecord {
+                proposal_id: proposal_id.clone(),
+                event_id: "a".repeat(64),
+                repository: "voltagecloud/ghost-kitchen".into(),
+                base_ref: "main".into(),
+                base: "1".repeat(40),
+                branch: "order-up/pa-d37c716d-d37c716d".into(),
+                status: ProposalStatus::InProgress,
+                pushed_head: None,
+                pr_url: None,
+                updated_at: 1_800_000_100,
+            };
+            let barrier = Arc::new(Barrier::new(threads_per_round));
+            let mut handles = Vec::with_capacity(threads_per_round);
+
+            for _ in 0..threads_per_round {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let record = record.clone();
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    store.claim_proposal(&record)
+                }));
+            }
+
+            let mut claimed = 0usize;
+            let mut existed = 0usize;
+            for h in handles {
+                match h.join().unwrap() {
+                    Ok(()) => claimed += 1,
+                    Err(StoreError::ProposalExists(existing)) => {
+                        assert_eq!(*existing, record);
+                        existed += 1;
+                    }
+                    Err(other) => {
+                        panic!("unexpected error under concurrent claim_proposal: {other:?}")
+                    }
+                }
+            }
+            assert_eq!(claimed, 1, "round {round} must have exactly one winner");
+            assert_eq!(
+                existed,
+                threads_per_round - 1,
+                "round {round} losers must all observe complete ProposalExists"
+            );
+        }
     }
 }
