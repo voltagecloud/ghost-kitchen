@@ -993,22 +993,17 @@ mod tests {
                 )
                 .unwrap();
                 for key in keys {
-                    let forwarded = if matches!(
-                        key,
-                        crate::job_journal::PIN
-                            | crate::job_journal::ISOLATED
-                            | crate::job_journal::INGEST_TOKEN_DATA
-                            | crate::job_journal::INGEST_TOKEN
-                    ) && matches!(target, Target::Managed { .. })
-                    {
-                        None
-                    } else if key == crate::job_journal::WORKFLOW_DRAFT
-                        && matches!(target, Target::Kubeconfig)
-                    {
-                        None
-                    } else {
-                        expected
+                    let withheld = match target {
+                        Target::Managed { .. } | Target::ManagedShared { .. } => matches!(
+                            key,
+                            crate::job_journal::PIN
+                                | crate::job_journal::ISOLATED
+                                | crate::job_journal::INGEST_TOKEN_DATA
+                                | crate::job_journal::INGEST_TOKEN
+                        ),
+                        Target::Kubeconfig => key == crate::job_journal::WORKFLOW_DRAFT,
                     };
+                    let forwarded = if withheld { None } else { expected };
                     assert_eq!(rendered.get(key).map(String::as_str), forwarded, "{key}");
                 }
                 if launch {
