@@ -39,8 +39,14 @@ key, SSH agent or network access.
 | `bash scripts/ci/discovery.sh` | Python 3 and Bash. Checks the database test conventions and wrapper without starting a database. |
 | `bash scripts/ci/clippy.sh full` | Clippy for all workspace targets. |
 | `bash scripts/ci/unit.sh full` | Nextest, the relay-key checks and Cargo doctests. No external services. |
+| `bash scripts/ci/doctests.sh full` | Runs Cargo doctests for crates with compile-fail examples. Replace `full` with crate names to narrow the selection. |
 | `bash scripts/ci/postgres.sh buzz-db` and `bash scripts/ci/postgres.sh other` | Run both lanes, each with its own disposable PostgreSQL service and schema tooling. |
 | `bash scripts/ci/integration.sh build` | Compile once. Keep the checkout, tools and binary metadata in the same job for the following steps. |
+
+Add a crate to [the doctest selection](scripts/ci/doctests.sh) when it gains
+its first compile-fail example. The repository check verifies coverage.
+The archive builder runs these examples before handing off to runners
+without rustdoc.
 
 Order Up supplies the base commit in `KITCHEN_BASE` because its checkout
 has no `origin/main` reference. To reproduce the web file-size check in a

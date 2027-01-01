@@ -88,9 +88,7 @@ if "$full"; then
   cargo nextest archive --locked --cargo-profile ci \
     --workspace --lib --bins --tests \
     --archive-file "$archive_out"
-  # Doctests require rustdoc and cannot be archived; run them in Stage A.
-  cargo test --locked -p buzz-auth --doc
-  cargo test --locked -p buzz-db --doc
+  bash scripts/ci/doctests.sh full
 else
   archive_pkgs=("${requested[@]}")
   if "$need_integration"; then
@@ -104,10 +102,5 @@ else
   cargo nextest archive --locked --cargo-profile ci \
     "${archive_pkgs[@]/#/--package=}" --lib --bins --tests \
     --archive-file "$archive_out"
-  case " ${requested[*]} " in
-    *" buzz-auth "*) cargo test --locked -p buzz-auth --doc ;;
-  esac
-  case " ${requested[*]} " in
-    *" buzz-db "*) cargo test --locked -p buzz-db --doc ;;
-  esac
+  bash scripts/ci/doctests.sh "${requested[@]}"
 fi

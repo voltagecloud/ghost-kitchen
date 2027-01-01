@@ -78,6 +78,10 @@ ensure_infra() {
 run_unit_tests() {
   section "Unit Tests (no infra required)"
 
+  # The whole-package invocations below already include ACP and Kubernetes.
+  run_test_step "Typestate doctests for library-only selections" \
+    bash scripts/ci/doctests.sh buzz-auth buzz-db buzz-sdk
+
   run_test_step "buzz-core tests" \
     cargo test -p buzz-core --lib -- --nocapture
 
