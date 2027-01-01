@@ -478,9 +478,31 @@ job. The authenticated direct launch must set `job_events.allow_open_revision`
 to true and supply `job_events.revision` with the verified `number`, `branch`
 and `head`. The manager reserves `BUZZ_JOB_EVENT_REVISION` for this assignment.
 The worker checks the assigned repository, configured base, author, open state
-and branch, then requires the pinned head before checkout and publication.
-A moved head requires a fresh revision. A pinned job cannot create another PR.
+and branch, then requires the expected revision tip before checkout and
+publication. Within the same live `pr-revise` job, `job-git.py` keeps the
+launch grant, original pin and policy base immutable, and tracks the expected
+tip in memory inside the trusted provider starting from the pinned head. The
+tip advances only after `publish --pr NUMBER` confirms that its own signed
+child commit is the exact remote head of the assigned PR and branch, allowing
+sequential signed fast-forward updates on that PR (existing draft or eligible
+open PR) without re-authorizing. Any external movement, failed or ambiguous
+confirmation, lease race, deleted/closed/merged ref, or daemon restart after
+the remote moved requires a fresh revision; the helper never auto-retries a
+push or adopts an unconfirmed remote SHA. A pinned job cannot create another PR.
 Deploy the manager and worker before the controller sends revision assignments.
+
+Because `buzz-job-git publish` does not advance the local checkout, check out
+into a fresh directory for each follow-up commit in the same `pr-revise` job so
+you never discard local work or publish from a stale parent:
+
+```sh
+buzz-job-git status --pr NUMBER
+buzz-job-git checkout work-2 --pr NUMBER
+cd work-2
+# Edit, test, review the diff and stage the intended files.
+git add path/to/file
+buzz-job-git publish --pr NUMBER -m 'fix: follow-up change'
+```
 
 New pull requests always remain drafts (`draft=True`).
 
