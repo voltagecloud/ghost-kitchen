@@ -5,8 +5,8 @@
 //! - Independent, concurrent handlers with bounded setup and verification.
 //! - Placeholder requests cannot identify a concrete tier. They only enforce
 //!   Gemini-family membership and exclusion of Flash Lite.
-//! - The wrapper retires before its private 24-hour trust bundle expires.
-//!   A new launch gets fresh trust material. Never restart or replay a turn here.
+//! - A process-local issuer renews the 24-hour leaf for new handshakes.
+//!   Existing connections and the wrapped ACP process continue uninterrupted.
 //! - Strictly allowlists TLS inspection to Google Gemini inference hosts; all
 //!   other `CONNECT` targets (OAuth, GitHub, tool traffic) are blindly TCP-tunneled.
 //! - On `:streamGenerateContent` / `:generateContent`, buffers only until the
@@ -53,7 +53,7 @@ pub const DEFAULT_RETRY_BUDGET: u32 = 2;
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
 
 const CERT_HOURS: i64 = 24;
-const GUARD_LIFETIME: Duration = Duration::from_secs((CERT_HOURS as u64 * 60 - 5) * 60);
+const RENEW_AFTER: Duration = Duration::from_secs((CERT_HOURS as u64 * 60 - 5) * 60);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const VERDICT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -158,7 +158,8 @@ impl DowngradeTracker {
 
 struct GuardState {
     config: GuardConfig,
-    acceptor: TlsAcceptor,
+    issuer: GuardIssuer,
+    leaf: Mutex<GuardLeaf>,
     connector: TlsConnector,
     tracker: DowngradeTracker,
 }
@@ -355,7 +356,7 @@ pub async fn run_cli(args: &[String]) -> Result<(), CliError> {
         ));
     };
 
-    let mut guard = start_guard(GuardConfig {
+    let guard = start_guard(GuardConfig {
         retry_budget,
         window: Duration::from_secs(window_secs),
         ..GuardConfig::default()
@@ -373,15 +374,9 @@ pub async fn run_cli(args: &[String]) -> Result<(), CliError> {
         .spawn()
         .map_err(|e| CliError::Other(format!("failed to spawn `{program}`: {e}")))?;
 
-    let status = tokio::select! {
-        status = wait_with_signal_forwarding(&mut child) => status,
-        _ = &mut guard.task => {
-            // Session trust is process-local. Never leave a CLI running against
-            // a retired listener, or automatically replay an interrupted turn.
-            child.kill().await.map_err(|e| CliError::Other(format!("failed to stop wrapped child: {e}")))?;
-            return Err(CliError::Other("Gemini guard retired. Start a new session to continue.".into()));
-        }
-    };
+    // An EOF can requeue a turn after tool effects. Certificate maintenance
+    // must never end the child or reset its per-model downgrade history.
+    let status = wait_with_signal_forwarding(&mut child).await;
     guard.shutdown().await;
     let status = status.map_err(CliError::Other)?;
 
@@ -431,15 +426,9 @@ async fn wait_with_signal_forwarding(
 pub async fn start_guard(config: GuardConfig) -> Result<RunningGuard, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let retire_at = tokio::time::Instant::now() + GUARD_LIFETIME;
-    let bundle = generate_ephemeral_ca_and_leaf(&config.inspected_hosts)?;
-    let server_cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![bundle.leaf_cert_der, bundle.ca_cert_der],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bundle.leaf_pkcs8_der)),
-        )
-        .map_err(|e| format!("failed to build guard TLS ServerConfig: {e}"))?;
+    let issuer = GuardIssuer::new()?;
+    let leaf = issuer.issue(&config.inspected_hosts)?;
+    let ca_pem = encode_pem("CERTIFICATE", issuer.cert.as_ref());
 
     let roots = match &config.upstream_roots {
         Some(custom) => Arc::clone(custom),
@@ -456,7 +445,7 @@ pub async fn start_guard(config: GuardConfig) -> Result<RunningGuard, String> {
     std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("failed to chmod guard tempdir: {e}"))?;
     let ca_bundle_path = tempdir.path().join("ca-bundle.pem");
-    write_combined_ca_bundle(&ca_bundle_path, &bundle.ca_cert_pem)?;
+    write_combined_ca_bundle(&ca_bundle_path, &ca_pem)?;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -465,7 +454,8 @@ pub async fn start_guard(config: GuardConfig) -> Result<RunningGuard, String> {
 
     let state = Arc::new(GuardState {
         config,
-        acceptor: TlsAcceptor::from(Arc::new(server_cfg)),
+        issuer,
+        leaf: Mutex::new(leaf),
         connector: TlsConnector::from(Arc::new(client_cfg)),
         tracker: DowngradeTracker::default(),
     });
@@ -477,12 +467,13 @@ pub async fn start_guard(config: GuardConfig) -> Result<RunningGuard, String> {
             tokio::select! {
                 biased;
                 _ = &mut shutdown_rx => break,
-                _ = tokio::time::sleep_until(retire_at) => break,
                 _ = clients.join_next(), if !clients.is_empty() => {},
 
                 accepted = listener.accept() => {
                     let Ok((stream, _peer)) = accepted else {
-                        break;
+                        // A transient accept error must not retire the wrapper.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     };
                     let st = Arc::clone(&state);
                     clients.spawn(async move {
@@ -500,7 +491,7 @@ pub async fn start_guard(config: GuardConfig) -> Result<RunningGuard, String> {
     Ok(RunningGuard {
         addr,
         ca_bundle_path,
-        cert_pem: bundle.ca_cert_pem,
+        cert_pem: ca_pem,
         _tempdir: tempdir,
         shutdown_tx: Some(shutdown_tx),
         task,
@@ -598,7 +589,14 @@ async fn handle_client(mut stream: TcpStream, state: Arc<GuardState>) -> Result<
     }
 
     setup(stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")).await?;
-    let mut client_tls = setup(state.acceptor.accept(stream)).await?;
+    let acceptor = {
+        let mut leaf = state.leaf.lock().unwrap_or_else(|e| e.into_inner());
+        if leaf.issued.elapsed() >= RENEW_AFTER || chrono::Utc::now() >= leaf.renew_at {
+            *leaf = state.issuer.issue(&state.config.inspected_hosts)?;
+        }
+        leaf.acceptor.clone()
+    };
+    let mut client_tls = setup(acceptor.accept(stream)).await?;
 
     handle_inspected_http(&mut client_tls, &host, port, &state).await
 }
@@ -697,11 +695,26 @@ where
     // is consumed, EOF/error means abandonment and extra bytes are pipelining.
     // Dropping the losing future closes the upstream even during a TLS read.
     let mut extra = [0_u8; 1];
-    let pending = prepare_response(state, host, port, &req, requested_model.as_deref());
+    // Establish TLS separately from the first HTTP write.
+    // No HTTP request could have reached the provider on setup failure. Let
+    // the caller see the transport error, without a model verdict or notice.
+    let deadline = tokio::time::Instant::now() + VERDICT_TIMEOUT;
+    let upstream = tokio::select! {
+        biased;
+        _ = client.read(&mut extra) => return Err("guard client disconnected or pipelined".into()),
+        result = tokio::time::timeout_at(deadline, connect_upstream(state, host, port)) =>
+            result.map_err(|_| "upstream setup timed out")??,
+    };
+    // The first write can fail after a partial send. From here on, even a
+    // timeout must fail closed. Setup consumed part of this same deadline.
+    if tokio::time::Instant::now() >= deadline {
+        return Err("upstream setup timed out".into());
+    }
+    let pending = prepare_response(upstream, &req, requested_model.as_deref());
     let response = tokio::select! {
         biased;
         _ = client.read(&mut extra) => return Err("guard client disconnected or pipelined".into()),
-        result = tokio::time::timeout(VERDICT_TIMEOUT, pending) => result,
+        result = tokio::time::timeout_at(deadline, pending) => result,
     };
     let mut response = match response {
         Ok(Ok(response)) => response,
@@ -839,19 +852,24 @@ impl PendingResponse {
     }
 }
 
-async fn prepare_response(
+async fn connect_upstream(
     state: &GuardState,
     host: &str,
     port: u16,
-    req: &ParsedHttpRequest,
-    requested_model: Option<&str>,
-) -> Result<PendingResponse, String> {
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let stream = match state.config.upstream_override {
         Some(addr) => setup(TcpStream::connect(addr)).await?,
         None => setup(TcpStream::connect((host, port))).await?,
     };
     let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid upstream host")?;
-    let mut upstream = setup(state.connector.connect(name, stream)).await?;
+    setup(state.connector.connect(name, stream)).await
+}
+
+async fn prepare_response(
+    mut upstream: tokio_rustls::client::TlsStream<TcpStream>,
+    req: &ParsedHttpRequest,
+    requested_model: Option<&str>,
+) -> Result<PendingResponse, String> {
     setup(upstream.write_all(&build_forward_request(req, requested_model.is_some()))).await?;
     let Some(requested_model) = requested_model else {
         // Preserve byte-for-byte forwarding for non-generation traffic.
@@ -1347,140 +1365,175 @@ fn collect_model_versions_from_json(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-struct EphemeralCertBundle {
-    ca_cert_der: CertificateDer<'static>,
-    ca_cert_pem: String,
-    leaf_cert_der: CertificateDer<'static>,
-    leaf_pkcs8_der: Vec<u8>,
+// The wrapped client may load SSL_CERT_FILE just once. Keep its trust
+// anchor stable for this process. Only the public certificate goes to disk.
+struct GuardIssuer {
+    key: EcdsaKeyPair,
+    cert: CertificateDer<'static>,
 }
 
-fn generate_ephemeral_ca_and_leaf(dns_names: &[String]) -> Result<EphemeralCertBundle, String> {
-    let rng = SystemRandom::new();
-    let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-        .map_err(|_| "failed to generate ephemeral CA ECDSA P-256 key")?;
-    let ca_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref(), &rng)
-        .map_err(|_| "failed to parse generated CA ECDSA key")?;
+struct GuardLeaf {
+    acceptor: TlsAcceptor,
+    issued: tokio::time::Instant,
+    renew_at: chrono::DateTime<chrono::Utc>,
+}
 
-    let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-        .map_err(|_| "failed to generate ephemeral leaf ECDSA P-256 key")?;
-    let leaf_key =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
-            .map_err(|_| "failed to parse generated leaf ECDSA key")?;
+fn signature_algorithm() -> Vec<u8> {
+    der_sequence(&[der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])])
+}
 
-    let mut ca_serial = [0u8; 8];
-    let mut leaf_serial = [0u8; 8];
-    rng.fill(&mut ca_serial)
-        .map_err(|_| "failed to generate CA cert serial")?;
-    rng.fill(&mut leaf_serial)
-        .map_err(|_| "failed to generate leaf cert serial")?;
-    ca_serial[0] = (ca_serial[0] & 0x7f) | 0x01;
-    leaf_serial[0] = (leaf_serial[0] & 0x7f) | 0x02;
+fn cn_name(cn: &str) -> Vec<u8> {
+    let cn_oid = der_oid(&[0x55, 0x04, 0x03]);
+    let cn_val = der_utf8_string(cn);
+    der_sequence(&[der_set(&[der_sequence(&[cn_oid, cn_val])])])
+}
 
-    let now = chrono::Utc::now();
-    let not_before = format_utc_time(now - chrono::Duration::hours(1));
-    let not_after = format_utc_time(now + chrono::Duration::hours(CERT_HOURS));
-
-    let sig_alg = der_sequence(&[der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])]);
-
-    let cn_name = |cn: &str| {
-        let cn_oid = der_oid(&[0x55, 0x04, 0x03]);
-        let cn_val = der_utf8_string(cn);
-        der_sequence(&[der_set(&[der_sequence(&[cn_oid, cn_val])])])
-    };
-    let ca_name = cn_name("ghost-kitchen-gemini-guard-ca");
-    let leaf_name = cn_name("ghost-kitchen-gemini-guard");
-
-    let ec_pub_alg = der_sequence(&[
+fn ec_pub_alg() -> Vec<u8> {
+    der_sequence(&[
         der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
         der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
-    ]);
-    let ca_spki = der_sequence(&[
-        ec_pub_alg.clone(),
-        der_bit_string(ca_key.public_key().as_ref()),
-    ]);
-    let leaf_spki = der_sequence(&[ec_pub_alg, der_bit_string(leaf_key.public_key().as_ref())]);
+    ])
+}
 
-    let ca_basic_constraints = der_sequence(&[
-        der_oid(&[0x55, 0x1d, 0x13]),
-        der_bool(true),
-        der_octet_string(&der_sequence(&[der_bool(true)])),
-    ]);
-    let ca_key_usage = der_sequence(&[
-        der_oid(&[0x55, 0x1d, 0x0f]),
-        der_bool(true),
-        der_octet_string(&[0x03, 0x02, 0x01, 0x06]),
-    ]);
-    let ca_extensions = der_explicit(3, &der_sequence(&[ca_basic_constraints, ca_key_usage]));
+impl GuardIssuer {
+    fn new() -> Result<Self, String> {
+        let rng = SystemRandom::new();
+        let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|_| "failed to generate ephemeral CA ECDSA P-256 key")?;
+        let ca_key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref(), &rng)
+                .map_err(|_| "failed to parse generated CA ECDSA key")?;
 
-    let ca_tbs = der_sequence(&[
-        der_explicit(0, &der_integer(&[0x02])),
-        der_integer(&ca_serial),
-        sig_alg.clone(),
-        ca_name.clone(),
-        der_sequence(&[not_before.clone(), not_after.clone()]),
-        ca_name.clone(),
-        ca_spki,
-        ca_extensions,
-    ]);
-    let ca_sig = ca_key
-        .sign(&rng, &ca_tbs)
-        .map_err(|_| "failed to sign ephemeral CA certificate")?;
-    let ca_cert_bytes = der_sequence(&[ca_tbs, sig_alg.clone(), der_bit_string(ca_sig.as_ref())]);
-    let ca_cert_pem = encode_pem("CERTIFICATE", &ca_cert_bytes);
+        let mut ca_serial = [0u8; 8];
+        rng.fill(&mut ca_serial)
+            .map_err(|_| "failed to generate CA cert serial")?;
+        ca_serial[0] = (ca_serial[0] & 0x7f) | 0x01;
+        let now = chrono::Utc::now();
+        let not_before = format_utc_time(now - chrono::Duration::hours(1));
+        let not_after = format_utc_time(now + chrono::Duration::days(3650));
+        let sig_alg = signature_algorithm();
+        let ca_name = cn_name("ghost-kitchen-gemini-guard-ca");
+        let ca_spki = der_sequence(&[ec_pub_alg(), der_bit_string(ca_key.public_key().as_ref())]);
 
-    let leaf_basic_constraints = der_sequence(&[
-        der_oid(&[0x55, 0x1d, 0x13]),
-        der_bool(true),
-        der_octet_string(&der_sequence(&[])),
-    ]);
-    let leaf_key_usage = der_sequence(&[
-        der_oid(&[0x55, 0x1d, 0x0f]),
-        der_bool(true),
-        der_octet_string(&[0x03, 0x02, 0x07, 0x80]),
-    ]);
-    let eku = der_sequence(&[
-        der_oid(&[0x55, 0x1d, 0x25]),
-        der_octet_string(&der_sequence(&[der_oid(&[
-            0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
-        ])])),
-    ]);
-    let san_entries: Vec<Vec<u8>> = dns_names
-        .iter()
-        .map(|dns| der_tag(0x82, dns.as_bytes()))
-        .collect();
-    let san = der_sequence(&[
-        der_oid(&[0x55, 0x1d, 0x11]),
-        der_octet_string(&der_sequence(&san_entries)),
-    ]);
-    let leaf_extensions = der_explicit(
-        3,
-        &der_sequence(&[leaf_basic_constraints, leaf_key_usage, eku, san]),
-    );
+        let ca_basic_constraints = der_sequence(&[
+            der_oid(&[0x55, 0x1d, 0x13]),
+            der_bool(true),
+            der_octet_string(&der_sequence(&[der_bool(true)])),
+        ]);
+        let ca_key_usage = der_sequence(&[
+            der_oid(&[0x55, 0x1d, 0x0f]),
+            der_bool(true),
+            der_octet_string(&[0x03, 0x02, 0x01, 0x06]),
+        ]);
+        let ca_extensions = der_explicit(3, &der_sequence(&[ca_basic_constraints, ca_key_usage]));
 
-    let leaf_tbs = der_sequence(&[
-        der_explicit(0, &der_integer(&[0x02])),
-        der_integer(&leaf_serial),
-        sig_alg.clone(),
-        ca_name,
-        der_sequence(&[not_before, not_after]),
-        leaf_name,
-        leaf_spki,
-        leaf_extensions,
-    ]);
-    let leaf_sig = ca_key
-        .sign(&rng, &leaf_tbs)
-        .map_err(|_| "failed to sign ephemeral leaf certificate")?;
-    let leaf_cert_bytes = der_sequence(&[leaf_tbs, sig_alg, der_bit_string(leaf_sig.as_ref())]);
+        let ca_tbs = der_sequence(&[
+            der_explicit(0, &der_integer(&[0x02])),
+            der_integer(&ca_serial),
+            sig_alg.clone(),
+            ca_name.clone(),
+            der_sequence(&[not_before, not_after]),
+            ca_name,
+            ca_spki,
+            ca_extensions,
+        ]);
+        let ca_sig = ca_key
+            .sign(&rng, &ca_tbs)
+            .map_err(|_| "failed to sign ephemeral CA certificate")?;
+        let ca_cert_bytes = der_sequence(&[ca_tbs, sig_alg, der_bit_string(ca_sig.as_ref())]);
+        Ok(Self {
+            key: ca_key,
+            cert: CertificateDer::from(ca_cert_bytes),
+        })
+    }
 
-    Ok(EphemeralCertBundle {
-        ca_cert_der: CertificateDer::from(ca_cert_bytes),
-        ca_cert_pem,
-        leaf_cert_der: CertificateDer::from(leaf_cert_bytes),
-        leaf_pkcs8_der: leaf_pkcs8.as_ref().to_vec(),
-    })
+    fn issue(&self, dns_names: &[String]) -> Result<GuardLeaf, String> {
+        let rng = SystemRandom::new();
+        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|_| "failed to generate ephemeral leaf ECDSA P-256 key")?;
+        let leaf_key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
+                .map_err(|_| "failed to parse generated leaf ECDSA key")?;
+
+        let mut leaf_serial = [0u8; 8];
+        rng.fill(&mut leaf_serial)
+            .map_err(|_| "failed to generate leaf cert serial")?;
+        leaf_serial[0] = (leaf_serial[0] & 0x7f) | 0x02;
+        let issued = tokio::time::Instant::now();
+        let now = chrono::Utc::now();
+        let not_before = format_utc_time(now - chrono::Duration::hours(1));
+        let expires = now + chrono::Duration::hours(CERT_HOURS);
+        let not_after = format_utc_time(expires);
+        let sig_alg = signature_algorithm();
+        let ca_name = cn_name("ghost-kitchen-gemini-guard-ca");
+        let leaf_name = cn_name("ghost-kitchen-gemini-guard");
+        let leaf_spki =
+            der_sequence(&[ec_pub_alg(), der_bit_string(leaf_key.public_key().as_ref())]);
+
+        let leaf_basic_constraints = der_sequence(&[
+            der_oid(&[0x55, 0x1d, 0x13]),
+            der_bool(true),
+            der_octet_string(&der_sequence(&[])),
+        ]);
+        let leaf_key_usage = der_sequence(&[
+            der_oid(&[0x55, 0x1d, 0x0f]),
+            der_bool(true),
+            der_octet_string(&[0x03, 0x02, 0x07, 0x80]),
+        ]);
+        let eku = der_sequence(&[
+            der_oid(&[0x55, 0x1d, 0x25]),
+            der_octet_string(&der_sequence(&[der_oid(&[
+                0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+            ])])),
+        ]);
+        let san_entries: Vec<Vec<u8>> = dns_names
+            .iter()
+            .map(|dns| der_tag(0x82, dns.as_bytes()))
+            .collect();
+        let san = der_sequence(&[
+            der_oid(&[0x55, 0x1d, 0x11]),
+            der_octet_string(&der_sequence(&san_entries)),
+        ]);
+        let leaf_extensions = der_explicit(
+            3,
+            &der_sequence(&[leaf_basic_constraints, leaf_key_usage, eku, san]),
+        );
+
+        let leaf_tbs = der_sequence(&[
+            der_explicit(0, &der_integer(&[0x02])),
+            der_integer(&leaf_serial),
+            sig_alg.clone(),
+            ca_name,
+            der_sequence(&[not_before, not_after]),
+            leaf_name,
+            leaf_spki,
+            leaf_extensions,
+        ]);
+        let leaf_sig = self
+            .key
+            .sign(&rng, &leaf_tbs)
+            .map_err(|_| "failed to sign ephemeral leaf certificate")?;
+        let leaf_cert_bytes = der_sequence(&[leaf_tbs, sig_alg, der_bit_string(leaf_sig.as_ref())]);
+
+        let server_cfg = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_cert_bytes), self.cert.clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_pkcs8.as_ref().to_vec())),
+            )
+            .map_err(|e| format!("failed to build guard TLS ServerConfig: {e}"))?;
+        Ok(GuardLeaf {
+            acceptor: TlsAcceptor::from(Arc::new(server_cfg)),
+            issued,
+            renew_at: expires - chrono::Duration::minutes(5),
+        })
+    }
 }
 
 fn format_utc_time(dt: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
+    if dt.year() >= 2050 {
+        return der_tag(0x18, dt.format("%Y%m%d%H%M%SZ").to_string().as_bytes());
+    }
     let s = format!(
         "{:02}{:02}{:02}{:02}{:02}{:02}Z",
         dt.year() % 100,
@@ -1601,15 +1654,8 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let bundle = generate_ephemeral_ca_and_leaf(&[host.to_owned()]).unwrap();
-        let server_cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![bundle.leaf_cert_der, bundle.ca_cert_der.clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bundle.leaf_pkcs8_der)),
-            )
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let issuer = GuardIssuer::new().unwrap();
+        let acceptor = issuer.issue(&[host.to_owned()]).unwrap().acceptor;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1663,15 +1709,14 @@ mod tests {
                 });
             }
         });
-        (addr, bundle.ca_cert_der, task)
+        (addr, issuer.cert, task)
     }
 
-    async fn send_via_proxy(
+    async fn open_proxy_tls(
         proxy_addr: SocketAddr,
         guard_cert: CertificateDer<'static>,
         host: &str,
-        requested_model: &str,
-    ) -> (u16, String) {
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let mut roots = RootCertStore::empty();
         roots.add(guard_cert).unwrap();
         let client_cfg = ClientConfig::builder()
@@ -1688,10 +1733,19 @@ mod tests {
         let connect_resp = read_until_double_crlf(&mut tcp, 4096).await.unwrap();
         assert!(String::from_utf8_lossy(&connect_resp).starts_with("HTTP/1.1 200"));
 
-        let mut tls = connector
+        connector
             .connect(ServerName::try_from(host.to_owned()).unwrap(), tcp)
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn send_via_proxy(
+        proxy_addr: SocketAddr,
+        guard_cert: CertificateDer<'static>,
+        host: &str,
+        requested_model: &str,
+    ) -> (u16, String) {
+        let mut tls = open_proxy_tls(proxy_addr, guard_cert, host).await;
         let body = json!({"model": requested_model, "request": {"contents": []}}).to_string();
         let req = format!(
             "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1720,23 +1774,162 @@ mod tests {
         )
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn guard_retires_listener_before_trust_expires() {
-        let mut guard = start_guard(GuardConfig::default()).await.unwrap();
-        let margin = Duration::from_secs(300);
-        let lifetime = Duration::from_secs(24 * 60 * 60);
-        tokio::time::advance(lifetime - margin - Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(!guard.task.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::time::timeout(Duration::from_secs(1), &mut guard.task)
+    #[tokio::test]
+    async fn guard_renews_leaf_without_interrupting_an_established_connection() {
+        let host = INSPECTED_GEMINI_HOSTS[0];
+        let (addr, cert, server) = spawn_mock_upstream(
+            host,
+            vec![
+                MockReply::Model("gemini-4-neon"),
+                MockReply::Model("gemini-4-neon"),
+            ],
+        )
+        .await;
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let guard = start_guard(GuardConfig {
+            upstream_override: Some(addr),
+            upstream_roots: Some(Arc::new(roots)),
+            ..GuardConfig::default()
+        })
+        .await
+        .unwrap();
+        let ca = decode_pem_cert(&guard.cert_pem);
+        // Cross the refresh point during an established connection, without
+        // advancing that connection past its own 30 second setup timeout.
+        tokio::time::pause();
+        tokio::time::advance(RENEW_AFTER - Duration::from_secs(15)).await;
+        tokio::time::resume();
+        let old = open_proxy_tls(guard.addr, ca.clone(), host).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        let new = open_proxy_tls(guard.addr, ca, host).await;
+        let old_chain = old.get_ref().1.peer_certificates().unwrap();
+        let new_chain = new.get_ref().1.peer_certificates().unwrap();
+        assert_ne!(old_chain[0], new_chain[0]);
+        assert_eq!(old_chain[1], new_chain[1]);
+        for mut connection in [old, new] {
+            connection
+                .write_all(&generation_request(host, 0))
+                .await
+                .unwrap();
+            let mut raw = Vec::new();
+            connection.read_to_end(&mut raw).await.unwrap();
+            assert!(raw.starts_with(b"HTTP/1.1 200 OK"));
+        }
+        let path = guard.ca_bundle_path.clone();
+        guard.shutdown().await;
+        assert!(!path.exists());
+        server.abort();
+    }
+
+    fn generation_request(host: &str, padding: usize) -> Vec<u8> {
+        let body =
+            json!({"model":"gemini-4-neon-high", "request":{"contents": ["x".repeat(padding)]}})
+                .to_string();
+        format!("POST /v1internal:generateContent HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn guard_pre_forward_failures_have_no_http_or_model_verdict() {
+        let host = INSPECTED_GEMINI_HOSTS[0];
+        // Reserve a port without listening. Then use that same endpoint to
+        // reject a ClientHello and to time out a TLS handshake.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let guard = start_guard(GuardConfig {
+            upstream_override: Some(socket.local_addr().unwrap()),
+            ..GuardConfig::default()
+        })
+        .await
+        .unwrap();
+        let request = || {
+            let ca = decode_pem_cert(&guard.cert_pem);
+            let addr = guard.addr;
+            tokio::spawn(async move {
+                let mut tls = open_proxy_tls(addr, ca, host).await;
+                tls.write_all(&generation_request(host, 0)).await.unwrap();
+                let mut raw = Vec::new();
+                if let Err(err) = tls.read_to_end(&mut raw).await {
+                    assert!(matches!(
+                        err.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    ));
+                }
+                assert!(
+                    raw.is_empty(),
+                    "pre-forward failure emitted an HTTP verdict: {raw:?}"
+                );
+            })
+        };
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, request())
             .await
             .unwrap()
             .unwrap();
-        assert!(TcpStream::connect(guard.addr).await.is_err());
-        let bundle_path = guard.ca_bundle_path.clone();
-        drop(guard);
-        assert!(!bundle_path.exists());
+        let listener = socket.listen(2).unwrap();
+        for stall in [false, true] {
+            let pending = request();
+            let (mut tcp, _) = tokio::time::timeout(limit, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut hello = [0; 1];
+            tokio::time::timeout(limit, tcp.read_exact(&mut hello))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hello, [22]);
+            if stall {
+                tokio::time::pause();
+                tokio::time::advance(SETUP_TIMEOUT + Duration::from_secs(1)).await;
+                tokio::time::resume();
+            } else {
+                tcp.write_all(b"not TLS").await.unwrap();
+            }
+            tokio::time::timeout(limit, pending).await.unwrap().unwrap();
+        }
+        guard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn guard_upstream_lost_after_request_prefix_is_terminal() {
+        let host = INSPECTED_GEMINI_HOSTS[0];
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let issuer = GuardIssuer::new().unwrap();
+        let acceptor = issuer.issue(&[host.to_owned()]).unwrap().acceptor;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.cert).unwrap();
+        let guard = start_guard(GuardConfig {
+            upstream_override: Some(listener.local_addr().unwrap()),
+            upstream_roots: Some(Arc::new(roots)),
+            ..GuardConfig::default()
+        })
+        .await
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut upstream = acceptor.accept(tcp).await.unwrap();
+            let mut prefix = [0; 5];
+            upstream.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, b"POST ");
+            // Drop the connection without consuming the rest of the body.
+        });
+        let mut tls = open_proxy_tls(guard.addr, decode_pem_cert(&guard.cert_pem), host).await;
+        tls.write_all(&generation_request(host, 1024 * 1024))
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        tokio::time::timeout(Duration::from_secs(10), tls.read_to_string(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+        assert!(raw.starts_with("HTTP/1.1 400"));
+        assert!(raw.contains("Model response unverified: unverified(upstream_error)"));
+        guard.shutdown().await;
     }
 
     #[tokio::test]
@@ -1988,15 +2181,8 @@ mod tests {
     ) {
         let host = "daily-cloudcode-pa.googleapis.com";
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let bundle = generate_ephemeral_ca_and_leaf(&[host.to_owned()]).unwrap();
-        let server_cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![bundle.leaf_cert_der, bundle.ca_cert_der.clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bundle.leaf_pkcs8_der)),
-            )
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let issuer = GuardIssuer::new().unwrap();
+        let acceptor = issuer.issue(&[host.to_owned()]).unwrap().acceptor;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = listener.local_addr().unwrap();
 
@@ -2093,7 +2279,7 @@ mod tests {
         });
 
         let mut upstream_roots = RootCertStore::empty();
-        upstream_roots.add(bundle.ca_cert_der).unwrap();
+        upstream_roots.add(issuer.cert).unwrap();
         let guard = start_guard(GuardConfig {
             retry_budget: 2,
             window: Duration::from_secs(60),
@@ -2192,15 +2378,8 @@ mod tests {
     async fn guard_rejects_contradictory_path_body_and_conflicting_buffered_models() {
         let host = "daily-cloudcode-pa.googleapis.com";
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let bundle = generate_ephemeral_ca_and_leaf(&[host.to_owned()]).unwrap();
-        let server_cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![bundle.leaf_cert_der, bundle.ca_cert_der.clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bundle.leaf_pkcs8_der)),
-            )
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let issuer = GuardIssuer::new().unwrap();
+        let acceptor = issuer.issue(&[host.to_owned()]).unwrap().acceptor;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = listener.local_addr().unwrap();
 
@@ -2262,7 +2441,7 @@ mod tests {
         });
 
         let mut upstream_roots = RootCertStore::empty();
-        upstream_roots.add(bundle.ca_cert_der).unwrap();
+        upstream_roots.add(issuer.cert).unwrap();
         let guard = start_guard(GuardConfig {
             retry_budget: 2,
             window: Duration::from_secs(60),
@@ -2332,15 +2511,8 @@ mod tests {
     async fn guard_interleaved_overlapping_and_unrelated_successes_do_not_reset_bounded_retry() {
         let host = "daily-cloudcode-pa.googleapis.com";
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let bundle = generate_ephemeral_ca_and_leaf(&[host.to_owned()]).unwrap();
-        let server_cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![bundle.leaf_cert_der, bundle.ca_cert_der.clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bundle.leaf_pkcs8_der)),
-            )
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let issuer = GuardIssuer::new().unwrap();
+        let acceptor = issuer.issue(&[host.to_owned()]).unwrap().acceptor;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = listener.local_addr().unwrap();
 
@@ -2425,7 +2597,7 @@ mod tests {
         });
 
         let mut upstream_roots = RootCertStore::empty();
-        upstream_roots.add(bundle.ca_cert_der).unwrap();
+        upstream_roots.add(issuer.cert).unwrap();
         let guard = start_guard(GuardConfig {
             retry_budget: 2,
             window: Duration::from_secs(60),

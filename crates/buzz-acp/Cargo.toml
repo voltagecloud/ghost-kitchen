@@ -85,6 +85,10 @@ evalexpr = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs", "signal", "user", "inotify", "poll"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+# Exercise the actual guard around an ACP child with a private Tokio clock.
+buzz-cli = { path = "../buzz-cli" }
+
 [dev-dependencies]
 proptest.workspace = true
 axum = { workspace = true }

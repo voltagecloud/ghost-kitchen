@@ -1314,12 +1314,57 @@ async fn direct_cancelled_and_downgraded_turns_preserve_wake_hold_job_ack_notice
         crate::config::DedupMode::Queue,
         crate::config::DedupMode::Drop,
     ] {
-        assert_direct_model_failure(mode, &format!("{echoed},{downgrade}"), null).await;
-        assert_direct_model_failure(mode, echoed, &format!("{null},{downgrade}")).await;
+        assert_direct_model_failure(mode, &format!("{echoed},{downgrade}"), null, false).await;
+        assert_direct_model_failure(mode, echoed, &format!("{null},{downgrade}"), false).await;
     }
 }
 
-async fn assert_direct_model_failure(mode: crate::config::DedupMode, update: &str, terminal: &str) {
+// Re-enter this test in the ACP subprocess. Only the guard's clock advances:
+// the parent's prompt, cancellation and queue deadlines stay real.
+#[cfg(unix)]
+#[tokio::test]
+async fn guard_renewal_after_tool_effect_does_not_replay_queue_turn() {
+    use tokio::io::AsyncWriteExt;
+
+    if let Ok(script) = std::env::var("BUZZ_TEST_GUARD_RENEWAL_SCRIPT") {
+        let clock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = clock.local_addr().unwrap().port().to_string();
+        let guard = buzz_cli::run_from_args([
+            "ghost-kitchen",
+            "gemini-guard",
+            "--",
+            "bash",
+            &script,
+            &port,
+        ]);
+        let cross_deadline = async {
+            let (mut barrier, _) = clock.accept().await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+            tokio::time::resume();
+            tokio::task::yield_now().await;
+            barrier.write_all(b"continue\n").await.unwrap();
+        };
+        let (code, ()) = tokio::join!(guard, cross_deadline);
+        assert_eq!(code, 0);
+        return;
+    }
+
+    assert_direct_model_failure(
+        crate::config::DedupMode::Queue,
+        r#""modelVersion":"3.1-flash-lite-05-2026""#,
+        r#""_meta":{"modelVersion":null}"#,
+        true,
+    )
+    .await;
+}
+
+async fn assert_direct_model_failure(
+    mode: crate::config::DedupMode,
+    update: &str,
+    terminal: &str,
+    renew_guard: bool,
+) {
     use axum::{routing::post, Json, Router};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1431,6 +1476,7 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Needs you: cancelled partial"}}}}\n' "$sess"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
       elif [ "$turn" -eq 2 ]; then
+        EFFECT_BARRIER
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Needs you: downgraded partial"},UPDATE_FIELDS}}}\n' "$sess"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens",TERMINAL_FIELDS}}\n' "$id"
       else
@@ -1444,7 +1490,43 @@ done
     let script = script
         .replace("UPDATE_FIELDS", update)
         .replace("TERMINAL_FIELDS", terminal);
-    let acp = crate::acp::AcpClient::spawn("bash", &["-c".to_string(), script], &[], false)
+    let effects = directory.path().join("effects");
+    let args = if renew_guard {
+        // Preserve the ACP pipe on fd 3 and divert libtest chatter to stderr.
+        // Only the wrapped mock writes JSON-RPC to that descriptor.
+        let mock = directory.path().join("agent.sh");
+        let barrier = r#"
+        echo effect >> "$TMPDIR/effects"
+        exec 5<>"/dev/tcp/127.0.0.1/$1"
+        read -r -t 10 reply <&5
+        [[ $reply == continue && -f $SSL_CERT_FILE && $HTTPS_PROXY == http://127.0.0.1:* ]]
+        exec 6<>"/dev/tcp/127.0.0.1/${HTTPS_PROXY##*:}"
+        printf 'CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n\r\n' >&6
+        read -r -t 10 status <&6
+        [[ $status == 'HTTP/1.1 200 '* ]]
+        exec 6>&-
+        "#;
+        std::fs::write(
+            &mock,
+            format!(
+                "set -e\nexec >&3\n{}",
+                script.replace("EFFECT_BARRIER", barrier)
+            ),
+        )
+        .unwrap();
+        vec![
+            "-c".into(),
+            r#"export TMPDIR="$1" BUZZ_TEST_GUARD_RENEWAL_SCRIPT="$2"
+               exec "$3" --exact sharing::tests::guard_renewal_after_tool_effect_does_not_replay_queue_turn --nocapture 3>&1 1>&2"#.into(),
+            "guard-fixture".into(),
+            directory.path().display().to_string(),
+            mock.display().to_string(),
+            std::env::current_exe().unwrap().display().to_string(),
+        ]
+    } else {
+        vec!["-c".into(), script.replace("EFFECT_BARRIER", ":")]
+    };
+    let acp = crate::acp::AcpClient::spawn("bash", &args, &[], false)
         .await
         .expect("spawn ACP script");
     let mut agent = crate::pool::OwnedAgent {
@@ -1765,6 +1847,11 @@ done
             ),
         ]
     );
+    if renew_guard {
+        assert_eq!(std::fs::read_to_string(effects).unwrap(), "effect\n");
+        assert_eq!(queue.pending_channels(), 0);
+        assert_eq!(notices.lock().unwrap().len(), 1);
+    }
     res3.agent.acp.shutdown().await;
     notice_server.abort();
     server.abort();

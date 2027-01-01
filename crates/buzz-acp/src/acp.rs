@@ -5775,10 +5775,29 @@ sleep 1"#,
     }
 
     #[test]
+    fn guard_setup_transport_errors_do_not_signal_model_failure() {
+        for message in [
+            "connection refused",
+            "TLS handshake timed out",
+            "unexpected EOF",
+        ] {
+            assert!(matches!(
+                agent_error_from_json(&serde_json::json!({"message":message})),
+                AcpError::AgentError { .. }
+            ));
+            let warning = format!("⚠ {message}");
+            assert!(agy_limit_error(&warning).is_none());
+            assert!(agy_downgrade_error(&warning).is_none());
+        }
+    }
+
+    #[test]
     fn guard_rejections_distinguish_unverified_requests_and_responses() {
         for (message, before_upstream) in [
             ("Model request unverified: unverified(missing_request_model)", true),
             ("Model response unverified: unverified(missing_model_version)", false),
+            ("Model response unverified: unverified(upstream_error)", false),
+            ("Model response unverified: unverified(verification_timeout)", false),
             ("Silent model downgrade rejected: requested unverified(missing_request_model), upstream served unverified(blocked_before_upstream)", true),
             ("Silent model downgrade rejected: requested neon, upstream served unverified(malformed_response)", false),
         ] {

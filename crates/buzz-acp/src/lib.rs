@@ -16256,7 +16256,22 @@ mod error_outcome_emission_tests {
         assert_eq!(started.elapsed(), ACCOUNT_LIMIT_NOTICE_GRACE);
     }
 
+    #[tokio::test]
+    async fn unrelated_agent_exit_and_setup_transport_error_still_requeue() {
+        assert_retryable_outcome_is_requeued(PromptOutcome::AgentExited).await;
+        assert_application_error_is_requeued(acp::AcpError::AgentError {
+            code: -32000,
+            message: "TLS handshake timed out".into(),
+            data: None,
+        })
+        .await;
+    }
+
     async fn assert_application_error_is_requeued(error: acp::AcpError) {
+        assert_retryable_outcome_is_requeued(PromptOutcome::Error(error)).await;
+    }
+
+    async fn assert_retryable_outcome_is_requeued(outcome: PromptOutcome) {
         let keys = nostr::Keys::generate();
         let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "test")
             .sign_with_keys(&keys)
@@ -16309,7 +16324,7 @@ mod error_outcome_emission_tests {
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
-            outcome: PromptOutcome::Error(error),
+            outcome,
             batch: Some(batch),
         };
         handle_prompt_result(
@@ -16327,16 +16342,16 @@ mod error_outcome_emission_tests {
             &mut tokio::time::Instant::now(),
         );
 
-        // Non-auth application error: batch IS requeued (first attempt, retry budget > 0).
+        // Retryable outcome: batch IS requeued (first attempt, retry budget > 0).
         assert_eq!(
             queue.pending_channels(),
             1,
-            "non-auth application error must requeue the batch for retry"
+            "retryable outcome must requeue the batch for retry"
         );
         assert_eq!(
             queue.queued_event_count(channel_id),
             1,
-            "non-auth application error must preserve the event for retry"
+            "retryable outcome must preserve the event for retry"
         );
     }
 
