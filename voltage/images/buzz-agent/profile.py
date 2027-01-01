@@ -13,6 +13,7 @@ import stat
 import ssl
 import subprocess
 import sys
+import time
 import tomllib
 from urllib import request as http
 from urllib.parse import urlsplit
@@ -532,12 +533,169 @@ def claude_runner_token(command, arguments):
     return value
 
 
+WORKFLOW_BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
+WORKFLOW_REPO = r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
+WORKFLOW_BASE_REF = r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}'
+WORKFLOW_OID = r'[a-f0-9]{40}'
+WORKFLOW_RUN_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+WORKFLOW_SHA256 = r'[0-9a-f]{64}'
+WORKFLOW_PUBKEY = r'[0-9a-f]{64}'
+WORKFLOW_PATH = r'\.github/workflows/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml'
+WORKFLOW_TEMPLATE_PATH = r'[A-Za-z0-9._/-]{1,256}'
+WORKFLOW_MERGE_MODE = 'human_manual'
+WORKFLOW_V2_PURPOSE = 'buzz:workflow-draft:v2'
+
+
+def _valid_workflow_template_path(path):
+    if not (isinstance(path, str) and re.fullmatch(WORKFLOW_TEMPLATE_PATH, path, re.ASCII)):
+        return False
+    if path.startswith('/') or path.endswith('/') or '//' in path:
+        return False
+    parts = path.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    return parts[0].lower() not in ('.git', '.github', '.gitmodules')
+
+
+def parse_workflow_draft_opt_in(raw):
+    """Validate explicit root-owned per-project operator opt-in. Absent means denied."""
+    if raw is None:
+        return None
+    require(isinstance(raw, dict) and 'enabled' in raw and set(raw) <= {'enabled', 'paths'},
+            'Invalid workflow draft operator policy')
+    require(type(raw['enabled']) is bool, 'Invalid workflow draft operator policy')
+    paths = None
+    if 'paths' in raw:
+        raw_paths = raw['paths']
+        require(isinstance(raw_paths, list) and 0 < len(raw_paths) <= 32
+                and all(isinstance(item, str) and '..' not in item
+                        and re.fullmatch(WORKFLOW_PATH, item, re.ASCII)
+                        for item in raw_paths),
+                'Invalid workflow draft operator policy')
+        paths = frozenset(raw_paths)
+    if not raw['enabled']:
+        return None
+    return {'enabled': True, 'paths': paths}
+
+
+def parse_workflow_proposal_opt_in(raw):
+    """Validate explicit root-owned per-project opt-in for two-phase workflow proposals.
+
+    Absent or enabled=False means denied. Never activatable by worker input.
+    """
+    if raw is None:
+        return None
+    allowed_keys = {'enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir'}
+    require(isinstance(raw, dict) and 'enabled' in raw and set(raw) <= allowed_keys,
+            'Invalid workflow proposal operator policy')
+    require(type(raw['enabled']) is bool, 'Invalid workflow proposal operator policy')
+    workflows = []
+    if 'approved_workflows' in raw:
+        raw_wf = raw['approved_workflows']
+        require(isinstance(raw_wf, list) and len(raw_wf) <= 32
+                and all(isinstance(item, str) and '..' not in item
+                        and re.fullmatch(WORKFLOW_PATH, item, re.ASCII)
+                        for item in raw_wf),
+                'Invalid workflow proposal operator policy')
+        workflows = sorted(set(raw_wf))
+    ci_tests = []
+    if 'approved_ci_tests' in raw:
+        raw_ci = raw['approved_ci_tests']
+        require(isinstance(raw_ci, list) and len(raw_ci) <= 32
+                and all(_valid_workflow_template_path(item) for item in raw_ci),
+                'Invalid workflow proposal operator policy')
+        ci_tests = sorted(set(raw_ci))
+    proposal_dir = raw.get('proposal_dir', '/run/buzz-job/private/workflow-proposals')
+    require(isinstance(proposal_dir, str) and proposal_dir.startswith('/')
+            and '\0' not in proposal_dir and '..' not in Path(proposal_dir).parts,
+            'Invalid workflow proposal operator policy')
+    if not raw['enabled']:
+        return None
+    require(bool(workflows or ci_tests), 'Invalid workflow proposal operator policy')
+    return {
+        'enabled': True,
+        'approved_workflows': workflows,
+        'approved_ci_tests': ci_tests,
+        'proposal_dir': proposal_dir,
+    }
+
+
+def normalize_workflow_draft(raw_text, *, opt_in, profile_owner, scope, target,
+                             branch, grant_expires, policy_base):
+    """Validate and normalize manager-verified BUZZ_JOB_EVENT_WORKFLOW_DRAFT (v1)."""
+    require(opt_in is not None, 'Workflow draft publication requires operator opt-in')
+    require(isinstance(profile_owner, str) and re.fullmatch(WORKFLOW_PUBKEY, profile_owner),
+            'Invalid Buzz owner')
+    require(isinstance(raw_text, str) and 0 < len(raw_text.encode()) <= MAX_BYTES,
+            'Invalid workflow draft scope')
+    try:
+        raw = json.loads(raw_text)
+    except ValueError:
+        raise Refused('Invalid workflow draft scope') from None
+    require(isinstance(raw, dict), 'Invalid workflow draft scope')
+    if raw.get('version') == 2 or raw.get('purpose') == WORKFLOW_V2_PURPOSE:
+        raise Refused('Workflow draft v2 requires external trusted publisher')
+    required = {'repository', 'base_ref', 'base', 'path', 'content_sha256',
+                'run', 'branch', 'owner', 'expires', 'merge_mode'}
+    optional = {'template_path', 'project'}
+    require(required <= set(raw) <= required | optional, 'Invalid workflow draft scope')
+    if 'project' in raw:
+        require(isinstance(raw['project'], str) and raw['project'] == scope['project'],
+                'Workflow draft project mismatch')
+    require(isinstance(raw['repository'], str) and re.fullmatch(WORKFLOW_REPO, raw['repository'], re.ASCII)
+            and not any(part in ('.', '..') for part in raw['repository'].split('/'))
+            and raw['repository'] == target['repository'], 'Workflow draft repository mismatch')
+    require(isinstance(raw['base_ref'], str) and re.fullmatch(WORKFLOW_BASE_REF, raw['base_ref'], re.ASCII)
+            and '..' not in raw['base_ref'] and '//' not in raw['base_ref']
+            and not raw['base_ref'].endswith(('/', '.lock'))
+            and raw['base_ref'] == target['base'], 'Workflow draft base ref mismatch')
+    require(isinstance(raw['base'], str) and re.fullmatch(WORKFLOW_OID, raw['base'])
+            and raw['base'] == policy_base, 'Workflow draft base does not match publish policy')
+    path = raw['path']
+    require(isinstance(path, str) and '..' not in path and re.fullmatch(WORKFLOW_PATH, path, re.ASCII),
+            'Invalid workflow draft path')
+    if opt_in['paths'] is not None:
+        require(path in opt_in['paths'], 'Workflow draft path is not permitted by operator policy')
+    require(isinstance(raw['content_sha256'], str) and re.fullmatch(WORKFLOW_SHA256, raw['content_sha256']),
+            'Invalid workflow draft content digest')
+    require(isinstance(raw['run'], str) and re.fullmatch(WORKFLOW_RUN_ID, raw['run'])
+            and raw['run'] == scope['run'], 'Workflow draft run mismatch')
+    expected_branch = f"order-up/pa-{scope['run'][:8]}-{scope['run'][:8]}"
+    require(isinstance(raw['branch'], str) and re.fullmatch(WORKFLOW_BRANCH, raw['branch'])
+            and raw['branch'] == branch and raw['branch'] == expected_branch,
+            'Workflow draft branch mismatch')
+    require(isinstance(raw['owner'], str) and re.fullmatch(WORKFLOW_PUBKEY, raw['owner'])
+            and raw['owner'] == profile_owner, 'Workflow draft owner mismatch')
+    require(type(raw['expires']) is int and time.time() < raw['expires'] <= grant_expires,
+            'Workflow draft scope expired or exceeds grant')
+    require(raw['merge_mode'] == WORKFLOW_MERGE_MODE, 'Unsupported workflow draft merge mode')
+    normalized = {
+        'repository': raw['repository'],
+        'base_ref': raw['base_ref'],
+        'base': raw['base'],
+        'path': path,
+        'content_sha256': raw['content_sha256'],
+        'run': raw['run'],
+        'branch': raw['branch'],
+        'owner': raw['owner'],
+        'expires': raw['expires'],
+        'merge_mode': raw['merge_mode'],
+    }
+    if 'template_path' in raw:
+        tpl = raw['template_path']
+        require(_valid_workflow_template_path(tpl) and tpl != path,
+                'Invalid workflow draft template path')
+        normalized['template_path'] = tpl
+    return normalized
+
+
 def _validate_publish_policy(raw, *, branch=None, parent_pr=None):
     try:
         policy = json.loads(raw)
     except ValueError:
         raise Refused('Invalid publish policy') from None
     require(isinstance(policy, dict) and 'workflow_draft' not in policy
+            and 'workflow_proposal' not in policy
             and 'parent_pr' not in policy
             and isinstance(policy.get('base'), str)
             and re.fullmatch(r'[0-9a-f]{40}', policy['base']) is not None,
@@ -565,18 +723,25 @@ def _validate_publish_policy(raw, *, branch=None, parent_pr=None):
 
 def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories.json')):
     """Only managed, isolated launches with an operator-pinned controller and project."""
+    has_workflow_event = 'BUZZ_JOB_EVENT_WORKFLOW_DRAFT' in events
     # The provider strips its journal pin and isolation marker before
     # launch. Only an isolated job has this provider-side observation mount.
     if not policy.is_file() or deny_only() or not os.path.ismount('/run/buzz-observations'):
+        require(not has_workflow_event,
+                'Workflow draft publication requires operator opt-in on a managed isolated job')
         return
     allowed = json.loads(policy.read_text()).get(profile['developer'])
     if not allowed:
+        require(not has_workflow_event,
+                'Workflow draft publication requires operator opt-in on a managed isolated job')
         return
     # The manager verifies the signature and claim before creating this pod.
     # The tools side never receives the grant or chooses the repository.
     scope = json.loads(events['BUZZ_JOB_EVENT_SCOPE'])
     target = allowed['projects'].get(scope['project'])
     if not target:
+        require(not has_workflow_event,
+                'Workflow draft publication requires operator opt-in on a managed isolated job')
         return
     owner = events['BUZZ_JOB_EVENT_OWNER']
     tag, signer, fields, _ = json.loads(events['BUZZ_JOB_EVENT_GRANT'])
@@ -653,12 +818,6 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
             settings['allow_open_revision'] = False
     if profile['github'].get('tokens'):
         settings['tokens'] = profile['github']['tokens']
-    # Scoped owner-authorized workflow drafts require trusted controller and
-    # Sandbox manager scope verification that is not yet wired. Fail closed so
-    # live workflow publication stays disabled until that integration lands.
-    require(target.get('workflow_draft') is None
-            and 'BUZZ_JOB_EVENT_WORKFLOW_DRAFT' not in events,
-            'Workflow draft publication is disabled pending trusted controller scope integration')
     # Only launch settings can add pre-signing restrictions, never a tools request.
     if not read_only:
         if 'ORDER_UP_PUBLISH_POLICY' in os.environ:
@@ -669,6 +828,36 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
             )
         elif 'parent_pr' in settings:
             raise Refused('Stacked parent PR requires a valid publish policy')
+    # Explicit root-owned per-project operator opt-in: malformed policy fails closed
+    # on every run in this project; opt-in alone confers no authority without the
+    # manager-verified developer-owner scope (BUZZ_JOB_EVENT_WORKFLOW_DRAFT).
+    workflow_opt_in = parse_workflow_draft_opt_in(target.get('workflow_draft'))
+    if has_workflow_event:
+        require(not read_only and not settings['allow_open_revision']
+                and 'revision' not in settings and 'parent_pr' not in settings,
+                'Workflow draft is limited to a single new draft PR')
+        publish_policy = settings.get('publish_policy')
+        require(isinstance(publish_policy, dict)
+                and publish_policy.get('repair') is None
+                and isinstance(publish_policy.get('base'), str)
+                and re.fullmatch(WORKFLOW_OID, publish_policy['base']),
+                'Workflow draft requires a non-repair publish policy with pinned base')
+        settings['workflow_draft'] = normalize_workflow_draft(
+            events['BUZZ_JOB_EVENT_WORKFLOW_DRAFT'],
+            opt_in=workflow_opt_in,
+            profile_owner=profile.get('owner_pubkey'),
+            scope=scope,
+            target=target,
+            branch=settings['branch'],
+            grant_expires=settings['expires'],
+            policy_base=publish_policy['base'],
+        )
+    # Explicit root-owned per-project operator opt-in for two-phase workflow proposals
+    # (Phase 1 only: bounded patch validation + private retention; NO signing or push).
+    proposal_opt_in = parse_workflow_proposal_opt_in(target.get('workflow_proposal'))
+    if proposal_opt_in is not None and not read_only and 'parent_pr' not in settings and 'revision' not in settings:
+        settings['workflow_proposal'] = proposal_opt_in
+        settings['run'] = scope['run']
     # Read-only sources come only from the root-owned operator policy. Absent means denied.
     if target.get('sources') is not None:
         settings['sources'] = target['sources']
@@ -738,6 +927,8 @@ def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
     gemini_login = login if gemini else None
     cred_dir = buzz_env.credential_dir(env)
     if deny_only():
+        require(not (job_events and 'BUZZ_JOB_EVENT_WORKFLOW_DRAFT' in job_events),
+                'Workflow draft publication is not allowed in deny-only Sandboxes')
         return bootstrap_deny_only(profile, version, env, gemini_login, cred_dir=cred_dir)
     # Commits are signed with the agent-only SSH key; the key file stays out of checkpoints.
     signing_key = cred_dir / 'ssh-signing-key'
@@ -1109,6 +1300,8 @@ def main():
     # job grant. Restore the original settings only on the final harness exec.
     job_events = {key: os.environ.pop(key) for key in list(os.environ) if key.startswith('BUZZ_JOB_EVENT_')}
     if args.action == 'work':
+        require('BUZZ_JOB_EVENT_WORKFLOW_DRAFT' not in job_events,
+                'Workflow draft publication is only supported on managed isolated sessions')
         require('BUZZ_CODEX_SUBSCRIPTION_RUNNER' not in os.environ
                 and 'BUZZ_ROUTED_CODEX_TOKEN' not in os.environ
                 and 'BUZZ_ROUTED_CODEX_GRANT' not in os.environ
@@ -1193,7 +1386,10 @@ def main():
             # Only the harness receives this subscription setup token. Keep it
             # out of setup helpers, saved profiles, checkpoints and MCP env.
             env['CLAUDE_CODE_OAUTH_TOKEN'] = claude_token
-        os.execvpe(harness[0], harness, env | job_events)
+        # Never pass BUZZ_JOB_EVENT_WORKFLOW_DRAFT to the harness, adapters, MCP or tools.
+        harness_events = {key: value for key, value in job_events.items()
+                          if key != 'BUZZ_JOB_EVENT_WORKFLOW_DRAFT'}
+        os.execvpe(harness[0], harness, env | harness_events)
 
 
 if __name__ == '__main__':

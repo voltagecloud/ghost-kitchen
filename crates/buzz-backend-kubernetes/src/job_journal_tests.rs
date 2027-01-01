@@ -733,3 +733,103 @@ async fn eks_job_identity_is_confined_to_the_agent_and_verified_after_admission(
         .push(serde_json::from_value(mount.clone()).unwrap());
     assert_eq!(verify(Some(&actual), Some(&expected)), Err(REFUSED));
 }
+
+#[test]
+fn workflow_draft_v1_and_v2_journal_validation_and_strip() {
+    use buzz_sdk::workflow_draft::{
+        expected_branch_for_run, NormalizedWorkflowDraft, NormalizedWorkflowDraftV2, MERGE_MODE,
+        PURPOSE_V2, VERSION_V2,
+    };
+
+    let owner = nostr::Keys::generate().public_key();
+    let run = "d37c716d-e5dc-4178-8bb1-1cddaaa3e383".to_owned();
+    let ids = ScopeIds {
+        kitchen: "k".into(),
+        run: run.clone(),
+        session: "s".into(),
+        attempt: "1".into(),
+        project: "ghost-kitchen".into(),
+    };
+    let now = Timestamp::now().as_secs();
+    let mut env = BTreeMap::new();
+    env.insert(
+        "BUZZ_JOB_EVENT_REPOSITORY".into(),
+        "voltagecloud/ghost-kitchen".into(),
+    );
+
+    let v1 = NormalizedWorkflowDraft {
+        repository: "voltagecloud/ghost-kitchen".into(),
+        base_ref: "main".into(),
+        base: "0".repeat(40),
+        path: ".github/workflows/ci.yml".into(),
+        content_sha256: "a".repeat(64),
+        template_path: None,
+        run: run.clone(),
+        branch: expected_branch_for_run(&run),
+        owner: owner.to_hex(),
+        expires: now + 1800,
+        merge_mode: MERGE_MODE.into(),
+    };
+    let raw_v1 = serde_json::to_string(&v1).unwrap();
+    assert_eq!(
+        validate_journal_workflow_draft(&raw_v1, true, &env, &owner, &ids, None, now),
+        Ok(())
+    );
+    // Non-isolated fails closed.
+    assert_eq!(
+        validate_journal_workflow_draft(&raw_v1, false, &env, &owner, &ids, None, now),
+        Err(REFUSED)
+    );
+
+    let v2 = NormalizedWorkflowDraftV2 {
+        version: VERSION_V2,
+        purpose: PURPOSE_V2.into(),
+        repository: "voltagecloud/ghost-kitchen".into(),
+        base_ref: "main".into(),
+        base: "da95a2b7c79bd3d4591da31a599fd87e2add8ac0".into(),
+        paths: vec![
+            ".github/workflows/ci.yml".into(),
+            "ci/tests/smoke.py".into(),
+        ],
+        candidate_tree: "b".repeat(40),
+        patch_sha256: "c".repeat(64),
+        draft_only: true,
+        run: run.clone(),
+        branch: expected_branch_for_run(&run),
+        owner: owner.to_hex(),
+        expires: now + 1800,
+        merge_mode: MERGE_MODE.into(),
+    };
+    let raw_v2 = serde_json::to_string(&v2).unwrap();
+    assert_eq!(
+        validate_journal_workflow_draft(&raw_v2, true, &env, &owner, &ids, None, now),
+        Ok(())
+    );
+    // Combining with read-only or parent_pr fails closed.
+    for forbidden in [
+        "BUZZ_JOB_EVENT_READ_ONLY",
+        "BUZZ_JOB_EVENT_PARENT_PR",
+        "BUZZ_JOB_EVENT_REVISION",
+    ] {
+        let mut bad_env = env.clone();
+        bad_env.insert(forbidden.into(), "1".into());
+        assert_eq!(
+            validate_journal_workflow_draft(&raw_v2, true, &bad_env, &owner, &ids, None, now),
+            Err(REFUSED),
+            "expected refusal when {forbidden} is set"
+        );
+    }
+
+    // Unmanaged Target::Kubeconfig strips BUZZ_JOB_EVENT_WORKFLOW_DRAFT.
+    let mut request: crate::wire::DeployRequest = serde_json::from_value(serde_json::json!({
+        "agent": {
+            "relay_url": "wss://r",
+            "private_key_nsec": "nsec1x",
+            "env_vars": { WORKFLOW_DRAFT: raw_v2 }
+        },
+        "provider_config": {}
+    }))
+    .unwrap();
+    Target::strip_enrolled_logins(&mut request);
+    assert!(!request.agent.env_vars.contains_key(WORKFLOW_DRAFT));
+}

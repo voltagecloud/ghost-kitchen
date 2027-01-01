@@ -16,6 +16,7 @@ docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/te
 docker run --rm -i --network none --user 0:0 --tmpfs /run --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-bridge.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-source.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-workflow.py"
+python3 -I "$HERE/test-workflow-proposals.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-parent-pr.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-reliability.py"
 # The image deliberately lacks the installer. Mount the two checked-in files read-only at a test

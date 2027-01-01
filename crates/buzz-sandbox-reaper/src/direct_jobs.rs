@@ -26,8 +26,14 @@ use buzz_backend_kubernetes::lifecycle::{
 };
 use buzz_backend_kubernetes::provider::{self, stop_named, SandboxOptions, StopState, Target};
 use buzz_backend_kubernetes::wire::{Request as ProviderRequest, Response as ProviderResponse};
-use buzz_sdk::isolation::{JOB_EVENT_ENV_PREFIX, JOB_INGEST_TOKEN_PATH, JOB_JOURNAL_SOCKET};
+use buzz_sdk::isolation::{
+    JOB_EVENT_ENV_PREFIX, JOB_INGEST_TOKEN_PATH, JOB_JOURNAL_SOCKET, JOB_WORKFLOW_DRAFT_ENV,
+};
 use buzz_sdk::job_events::ScopeIds;
+use buzz_sdk::workflow_draft::{
+    verify_event_any as verify_workflow_draft_event, ExpectedLaunch, VerifiedWorkflowDraftAny,
+    WorkflowDraftError,
+};
 use kube::api::{Api, ListParams};
 use kube::core::DynamicObject;
 use nostr::{EventId, PublicKey, Timestamp};
@@ -188,8 +194,15 @@ pub struct DirectJobEvents {
     pub read_only: bool,
     #[serde(default)]
     pub review_pr: Option<job_binding::ReviewPrPin>,
+    #[serde(default)]
+    pub workflow_draft: Option<nostr::Event>,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
+}
+
+enum DirectJobWorkflowMode {
+    Standard,
+    WorkflowDraft(Box<VerifiedWorkflowDraftAny>),
 }
 
 /// A controller-verified existing PR. Only direct isolated jobs may carry this pin.
@@ -301,20 +314,25 @@ impl ApiError {
             "unauthorized_owner"
             | "signer_mismatch"
             | "job_controller_denied"
-            | "work_accounts_disabled" => StatusCode::FORBIDDEN,
+            | "work_accounts_disabled"
+            | "workflow_draft_owner_mismatch" => StatusCode::FORBIDDEN,
             "launch_not_registered" => StatusCode::NOT_FOUND,
             "session_ended"
             | "session_ending"
             | "session_deleting"
             | "config_differs"
             | "job_binding_conflict"
+            | "workflow_draft_replay"
             | "work_accounts_conflict"
             | "work_account_limit"
             | "work_account_busy" => StatusCode::CONFLICT,
+            "workflow_draft_replay_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             "work_account_delivery_failed" => StatusCode::BAD_GATEWAY,
-            "job_bind_invalid" | "job_bind_expired" | "invalid_start" | "invalid_work_accounts" => {
-                StatusCode::BAD_REQUEST
-            }
+            "job_bind_invalid"
+            | "job_bind_expired"
+            | "invalid_start"
+            | "invalid_work_accounts"
+            | "invalid_workflow_draft" => StatusCode::BAD_REQUEST,
             _ => default_status,
         };
         Self {
@@ -499,7 +517,7 @@ fn enforce_job_pod_options(defaults: &mut serde_json::Map<String, Value>) {
 fn strip_untrusted_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.iter()
         .filter(|(k, _)| {
-            !k.starts_with(JOB_EVENT_ENV_PREFIX)
+            !k.to_ascii_uppercase().starts_with(JOB_EVENT_ENV_PREFIX)
                 && !k.eq_ignore_ascii_case("BUZZ_DENY_ONLY")
                 && !k.eq_ignore_ascii_case("BUZZ_ACP_NO_PRESENCE")
                 && !k.eq_ignore_ascii_case("BUZZ_ACP_REPLAY_FLOOR")
@@ -736,7 +754,7 @@ async fn handle_start(
             let controller = PublicKey::from_hex(owner_hex).map_err(|_| {
                 ApiError::bad_request("invalid_job_owner", "job_events.owner must be 64-char hex")
             })?;
-            let _grant = job_binding::validate_grant(
+            let grant = job_binding::validate_grant(
                 &developer,
                 controller,
                 agent,
@@ -745,7 +763,7 @@ async fn handle_start(
                 now,
             )
             .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
-            Some((controller, grant_tag.clone()))
+            Some((controller, grant_tag.clone(), grant.expires_at))
         }
         (None, None) => None,
         _ => {
@@ -763,12 +781,96 @@ async fn handle_start(
         ));
     }
 
-    let pin_key = if let Some((controller, _)) = &nostr_grant {
-        serde_json::to_vec(&(controller, agent, &req.job_events.scope))
+    let workflow_mode = if let Some(wf_event) = &req.job_events.workflow_draft {
+        if !req.job_events.isolated {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_draft",
+                "workflow draft requires an isolated job",
+            ));
+        }
+        if req.job_events.read_only
+            || req.job_events.review_pr.is_some()
+            || req.job_events.parent_pr.is_some()
+            || req.job_events.revision.is_some()
+            || req.job_events.allow_open_revision == Some(true)
+        {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_draft",
+                "workflow draft cannot be combined with read-only, review PR, parent PR, or revision modes",
+            ));
+        }
+        let Some(repo) = repository.as_deref() else {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_draft",
+                "workflow draft requires job_events.repository",
+            ));
+        };
+        let verified = verify_workflow_draft_event(
+            wf_event,
+            &ExpectedLaunch {
+                developer: &developer.id,
+                owner: developer.owner,
+                agent,
+                channel_id: req.channel_id,
+                thread_root,
+                scope: &req.job_events.scope,
+                repository: repo,
+                max_expires: nostr_grant.as_ref().map(|(_, _, exp)| *exp),
+                now,
+            },
+        )
+        .map_err(|err| match err {
+            WorkflowDraftError::OwnerMismatch => ApiError {
+                status: StatusCode::FORBIDDEN,
+                code: "workflow_draft_owner_mismatch".into(),
+                message: err.to_string(),
+            },
+            other => ApiError::bad_request("invalid_workflow_draft", other.to_string()),
+        })?;
+        DirectJobWorkflowMode::WorkflowDraft(Box::new(verified))
+    } else {
+        DirectJobWorkflowMode::Standard
+    };
+
+    let workflow_pin_json = match &workflow_mode {
+        DirectJobWorkflowMode::Standard => None,
+        DirectJobWorkflowMode::WorkflowDraft(verified) => {
+            Some(verified.normalized().to_env_json().map_err(|_| {
+                ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
+            })?)
+        }
+    };
+
+    let pin_key = if let Some((controller, _, _)) = &nostr_grant {
+        if let Some(raw_wf) = workflow_pin_json.as_deref() {
+            serde_json::to_vec(&(
+                "grant-wf-v1",
+                controller,
+                agent,
+                &req.job_events.scope,
+                raw_wf,
+            ))
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+        } else {
+            serde_json::to_vec(&(controller, agent, &req.job_events.scope))
+                .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+        }
     } else if let Some((url, _)) = &ingest {
-        serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
+        if let Some(raw_wf) = workflow_pin_json.as_deref() {
+            serde_json::to_vec(&(
+                "http-ingest-wf-v1",
+                agent,
+                &req.job_events.scope,
+                url.as_str(),
+                raw_wf,
+            ))
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+        } else {
+            serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
+                .map_err(|_| {
+                    ApiError::bad_request("job_bind_invalid", "invalid job ingest scope")
+                })?
+        }
     } else {
         unreachable!("checked above")
     };
@@ -827,7 +929,20 @@ async fn handle_start(
     if let Some(pin) = revision {
         target_env.insert("BUZZ_JOB_EVENT_REVISION".into(), pin);
     }
-    if !req.job_events.read_only
+    if let DirectJobWorkflowMode::WorkflowDraft(verified) = workflow_mode {
+        let client = state.manager.client().clone();
+        let ns = developer.namespace.clone();
+        let consumed = verified
+            .consume_with(|event_id, expires_at| async move {
+                job_binding::consume_workflow_draft_replay(&client, &ns, event_id, expires_at).await
+            })
+            .await
+            .map_err(|err| ApiError::from_value(StatusCode::CONFLICT, err))?;
+        let env_json = consumed.into_env_json().map_err(|_| {
+            ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
+        })?;
+        target_env.insert(JOB_WORKFLOW_DRAFT_ENV.into(), env_json);
+    } else if !req.job_events.read_only
         && req
             .job_events
             .allow_open_revision
@@ -841,7 +956,7 @@ async fn handle_start(
     if let Some(repo) = repository {
         target_env.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), repo);
     }
-    if let Some((controller, grant_tag)) = nostr_grant {
+    if let Some((controller, grant_tag, _)) = nostr_grant {
         let grant_json = serde_json::to_string(&grant_tag)
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "could not encode job grant"))?;
         target_env.insert("BUZZ_JOB_EVENT_OWNER".into(), controller.to_hex());
@@ -2642,5 +2757,103 @@ mod tests {
             data.get("BUZZ_JOB_EVENT_USAGE_ROLE").is_none(),
             "read-only review job must not be tagged as implement usage"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_job_workflow_draft_v2_verifies_consumes_once_and_denies_replay() {
+        use buzz_sdk::workflow_draft::{
+            expected_branch_for_run, sign_event_v2, SignedWorkflowDraftPayloadV2, MERGE_MODE,
+            PURPOSE_V2, VERSION_V2,
+        };
+
+        let f = TestFixture::new().await;
+        let stranger_keys = nostr::Keys::generate();
+
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0x55; 32]);
+        let run = "d37c716d-e5dc-4178-8bb1-1cddaaa3e383".to_owned();
+        let now = Timestamp::now().as_secs();
+        let scope = ScopeIds {
+            kitchen: "kitchen-1".into(),
+            run: run.clone(),
+            session: "session-1".into(),
+            attempt: "attempt-1".into(),
+            project: "ghost-kitchen".into(),
+        };
+        let payload = SignedWorkflowDraftPayloadV2 {
+            version: VERSION_V2,
+            purpose: PURPOSE_V2.into(),
+            developer: "dev".into(),
+            owner: f.owner.public_key().to_hex(),
+            agent: f.agent.public_key().to_hex(),
+            channel_id,
+            thread_root: thread_root.to_hex(),
+            scope: scope.clone(),
+            repository: "voltagecloud/ghost-kitchen".into(),
+            base_ref: "main".into(),
+            base: "da95a2b7c79bd3d4591da31a599fd87e2add8ac0".into(),
+            paths: vec![
+                ".github/workflows/ci.yml".into(),
+                "ci/tests/smoke.py".into(),
+            ],
+            candidate_tree: "b".repeat(40),
+            patch_sha256: "c".repeat(64),
+            draft_only: true,
+            branch: expected_branch_for_run(&run),
+            expires: now + 1800,
+            merge_mode: MERGE_MODE.into(),
+        };
+        let auth_tag =
+            buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &f.agent.public_key(), "").unwrap();
+
+        // 1. Stranger-signed workflow draft fails with 403 workflow_draft_owner_mismatch.
+        let stranger_ev = sign_event_v2(&stranger_keys, &payload, Timestamp::from(now)).unwrap();
+        let body_stranger = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root.to_hex(),
+            "auth_tag": auth_tag,
+            "job_events": {
+                "scope": scope,
+                "repository": "voltagecloud/ghost-kitchen",
+                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                "ingest_token": "tok-secret-123",
+                "workflow_draft": stranger_ev,
+                "isolated": true
+            }
+        });
+        let (status, body) = f
+            .post("/v1/jobs/start", Some(&f.token), body_stranger)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body={body}");
+        assert_eq!(body["code"], "workflow_draft_owner_mismatch");
+
+        // 2. Owner-signed v2 workflow draft succeeds on first launch.
+        let owner_ev = sign_event_v2(&f.owner, &payload, Timestamp::from(now)).unwrap();
+        let body_ok = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root.to_hex(),
+            "auth_tag": auth_tag,
+            "job_events": {
+                "scope": scope,
+                "repository": "voltagecloud/ghost-kitchen",
+                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                "ingest_token": "tok-secret-123",
+                "workflow_draft": owner_ev,
+                "isolated": true
+            }
+        });
+        let (status, body) = f
+            .post("/v1/jobs/start", Some(&f.token), body_ok.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+
+        // 3. Replaying the exact same owner-signed event fails with 409 workflow_draft_replay.
+        let (status_replay, body_replay) = f.post("/v1/jobs/start", Some(&f.token), body_ok).await;
+        assert_eq!(status_replay, StatusCode::CONFLICT, "body={body_replay}");
+        assert_eq!(body_replay["code"], "workflow_draft_replay");
     }
 }

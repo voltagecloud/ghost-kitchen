@@ -289,8 +289,9 @@ impl Target {
         }
     }
 
-    fn strip_enrolled_logins(request: &mut wire::DeployRequest) {
-        // Only a managed target can supply an enrolled login.
+    pub(crate) fn strip_enrolled_logins(request: &mut wire::DeployRequest) {
+        // Only a managed target can supply an enrolled login or a verified
+        // workflow draft scope.
         for name in [
             crate::GEMINI_LAUNCH_LOGIN,
             crate::CODEX_LAUNCH_TOKEN,
@@ -298,6 +299,7 @@ impl Target {
             crate::CODEX_RUNNER,
             crate::CLAUDE_LAUNCH_TOKEN,
             crate::CLAUDE_RUNNER,
+            buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV,
         ] {
             if let Some(launch) = &mut request.agent.launch {
                 launch.env.remove(name);
@@ -948,6 +950,7 @@ mod tests {
             "BUZZ_JOB_EVENT_READ_ONLY",
             "BUZZ_JOB_EVENT_REVIEW_PR",
             "BUZZ_JOB_EVENT_REPOSITORY",
+            crate::job_journal::WORKFLOW_DRAFT,
         ];
         if let Target::Managed { env, .. } = &mut configured {
             for key in keys {
@@ -997,6 +1000,10 @@ mod tests {
                             | crate::job_journal::INGEST_TOKEN_DATA
                             | crate::job_journal::INGEST_TOKEN
                     ) && matches!(target, Target::Managed { .. })
+                    {
+                        None
+                    } else if key == crate::job_journal::WORKFLOW_DRAFT
+                        && matches!(target, Target::Kubeconfig)
                     {
                         None
                     } else {
