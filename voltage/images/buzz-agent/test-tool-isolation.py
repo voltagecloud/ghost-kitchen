@@ -399,6 +399,13 @@ class ToolIsolation(unittest.TestCase):
                 launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
                 self.assertEqual(launch['workflow_draft']['path'], '.github/workflows/ci.yml')
                 self.assertEqual(launch['workflow_draft']['owner'], dev_owner)
+            # Malformed workflow-draft event payloads (including `{}`) fail closed without spawning.
+            for bad_event in ('{}', 'not-json', '[]', json.dumps({'path': '.github/workflows/ci.yml'})):
+                bad_wf_events = dict(events, BUZZ_JOB_EVENT_WORKFLOW_DRAFT=bad_event)
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, bad_wf_events, policy)
+                    spawn.assert_not_called()
             # v2 event is refused on the worker-side launcher (requires external trusted publisher).
             v2_events = dict(events, BUZZ_JOB_EVENT_WORKFLOW_DRAFT=json.dumps({
                 'version': 2, 'purpose': 'buzz:workflow-draft:v2', 'draft_only': True,
@@ -407,6 +414,171 @@ class ToolIsolation(unittest.TestCase):
                 with self.assertRaisesRegex(profile.Refused, 'external trusted publisher'):
                     profile.start_job_git(record, v2_events, policy)
                 spawn.assert_not_called()
+
+    def test_workflow_proposal_only_launch_and_isolation(self):
+        profile = load('agent_profile', 'profile.py')
+        controller = 'c' * 64
+        dev_owner = 'a' * 64
+        agent_pk = 'b' * 64
+        channel_id = '11111111-2222-3333-4444-555555555555'
+        thread_root = 'd' * 64
+        run = 'd37c716d-e5dc-4178-8bb1-1cddaaa3e383'
+        branch = f'order-up/pa-{run[:8]}-{run[:8]}'
+        base_oid = '47e023a88d035bd9bf4f27ce70b028a05bcb6451'
+        now = int(__import__('time').time())
+        scope = dict(project='ghost-kitchen', kitchen='kitchen-1', run=run, session='s1', attempt='a1')
+        grant_exp = now + 3600
+        fields = f'v=1&kitchen=kitchen-1&run={run}&session=s1&attempt=a1&projects=ghost-kitchen&exp={grant_exp}'
+        ordinary_events = dict(
+            BUZZ_JOB_EVENT_OWNER=controller,
+            BUZZ_JOB_EVENT_SCOPE=json.dumps(scope),
+            BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+            BUZZ_JOB_EVENT_GRANT=json.dumps(['scope', controller, fields, 'sig']),
+        )
+        valid_proposal = dict(
+            developer='fixture',
+            owner=dev_owner,
+            agent=agent_pk,
+            channel_id=channel_id,
+            thread_root=thread_root,
+            scope=scope,
+            repository='voltagecloud/ghost-kitchen',
+            branch=branch,
+            base=base_oid,
+            paths=['.github/workflows/ci.yml', 'ci/tests/smoke.py'],
+            expires_at=now + 1800,
+        )
+        # Direct HTTP ingest proposal-only events (no Nostr grant synthesized).
+        proposal_events = dict(
+            BUZZ_JOB_EVENT_SCOPE=json.dumps(scope),
+            BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+            BUZZ_JOB_EVENT_INGEST_URL='http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events',
+            BUZZ_JOB_EVENT_INGEST_TOKEN_FILE='/run/buzz-job-ingest/token',
+            BUZZ_JOB_EVENT_REPOSITORY='voltagecloud/ghost-kitchen',
+            BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL=json.dumps(valid_proposal),
+        )
+        record = dict(
+            developer='fixture', owner_pubkey=dev_owner,
+            git={'name': 'Agent', 'email': 'agent@example.invalid', 'ssh_signing_key': 'ssh-ed25519 AAAAC3...'},
+            github={'token': 'ghs_fixture_token'},
+            via={'op_token': 'op_secret', 'profile': 'via-profile'},
+            models={},
+        )
+        policy = Path(self.dir.name) / 'workflow-proposal-pin.json'
+        opt_in = {
+            'enabled': True,
+            'approved_workflows': ['.github/workflows/ci.yml', '.github/workflows/release.yml'],
+            'approved_ci_tests': ['ci/tests/smoke.py'],
+        }
+        base_project = dict(
+            repository='voltagecloud/ghost-kitchen',
+            base='main',
+            sources={'ref': {'repository': 'org/other', 'commit': 'e' * 40}},
+            tooling={'terraform-helm': {'runs': [run]}},
+        )
+
+        def write_policy(project_entry):
+            policy.write_text(json.dumps({'fixture': dict(controller=controller, projects={'ghost-kitchen': project_entry})}))
+
+        write_policy(dict(base_project, workflow_proposal=opt_in))
+
+        with patch.object(profile.os.path, 'ismount', return_value=True), \
+                patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}, clear=False):
+            # 1. Ordinary job on an opted-in project MUST NOT receive workflow_proposal settings.
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, ordinary_events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertNotIn('workflow_proposal', launch)
+                self.assertNotIn('workflow_proposal_only', launch)
+
+            # 2. Positive #402-shaped direct HTTP ingest launch succeeds in strict proposal-only mode
+            # with NO signing identity, NO publish_policy, NO sources, NO tooling, and exact per-job paths.
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, proposal_events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertTrue(launch['workflow_proposal_only'])
+                self.assertNotIn('identity', launch)
+                self.assertNotIn('publish_policy', launch)
+                self.assertNotIn('sources', launch)
+                self.assertNotIn('tooling', launch)
+                self.assertFalse(launch['allow_open_revision'])
+                self.assertFalse(launch['read_only'])
+                self.assertEqual(launch['workflow_proposal']['base'], base_oid)
+                self.assertEqual(launch['workflow_proposal']['paths'], ['.github/workflows/ci.yml', 'ci/tests/smoke.py'])
+                self.assertEqual(launch['workflow_proposal']['approved_workflows'], ['.github/workflows/ci.yml'])
+                self.assertEqual(launch['workflow_proposal']['approved_ci_tests'], ['ci/tests/smoke.py'])
+
+            # 3. Missing direct HTTP ingest mount fails closed explicitly.
+            with patch.object(profile.os.path, 'ismount', side_effect=lambda p: p != '/run/buzz-job-ingest'), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, proposal_events, policy)
+                spawn.assert_not_called()
+
+            # 4. Missing/disabled opt-in or unauthorized path/repo/project fails closed.
+            for denied_proj in (
+                base_project,
+                dict(base_project, workflow_proposal={'enabled': False}),
+                dict(base_project, workflow_proposal={'enabled': True, 'approved_workflows': ['.github/workflows/other.yml']}),
+            ):
+                write_policy(denied_proj)
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, proposal_events, policy)
+                    spawn.assert_not_called()
+
+            # 5. Expired, malformed, changed base/paths, wrong repo, or mixed modes fail closed.
+            write_policy(dict(base_project, workflow_proposal=opt_in))
+            for bad_payload in (
+                '{}',
+                'not-json',
+                json.dumps(dict(valid_proposal, expires_at=now)),
+                json.dumps(dict(valid_proposal, base='UPPER' + '0' * 35)),
+                json.dumps(dict(valid_proposal, paths=['.github/workflows/ci.yml', 'README.md'])),
+                json.dumps(dict(valid_proposal, repository='other/repo')),
+                json.dumps(dict(valid_proposal, extra=1)),
+            ):
+                bad_ev = dict(proposal_events, BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL=bad_payload)
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, bad_ev, policy)
+                    spawn.assert_not_called()
+
+            for mixed_key, mixed_val in (
+                ('BUZZ_JOB_EVENT_READ_ONLY', '1'),
+                ('BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION', '1'),
+                ('BUZZ_JOB_EVENT_REVISION', json.dumps({'number': 311, 'branch': branch, 'head': base_oid})),
+                ('BUZZ_JOB_EVENT_PARENT_PR', json.dumps({'number': 280, 'expected_sha': base_oid})),
+                ('BUZZ_JOB_EVENT_WORKFLOW_DRAFT', '{}'),
+            ):
+                mixed_ev = dict(proposal_events)
+                mixed_ev[mixed_key] = mixed_val
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, mixed_ev, policy)
+                    spawn.assert_not_called()
+
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps({'base': base_oid, 'protected_paths': ['.github/']})}), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, proposal_events, policy)
+                spawn.assert_not_called()
+
+            # 6. bootstrap() for proposal-only writes NO reusable credentials (only profile.json)
+            # and does NOT configure commit signing or Lific.
+            cred_dir = Path(self.dir.name) / 'proposal-creds'
+            cred_dir.mkdir()
+            with patch.object(profile, 'verified_profile', return_value=(record, 'ver-1')), \
+                    patch.object(profile.buzz_env, 'credential_dir', return_value=cred_dir), \
+                    patch.object(profile, 'configure_models', side_effect=lambda p, e, g, sign=True, **kw: (self.assertFalse(sign), e)[1]), \
+                    patch.object(profile, 'start_job_git') as mock_job_git:
+                env_out = profile.bootstrap(gemini=False, job_events=proposal_events)
+                mock_job_git.assert_called_once_with(record, proposal_events)
+                self.assertEqual(sorted(p.name for p in cred_dir.iterdir()), ['profile.json'])
+                self.assertNotIn('BUZZ_GIT_SIGNING_KEY', env_out)
+                self.assertNotIn(profile.LIFIC_CONFIG_VARIABLE, env_out)
 
     def test_parent_pr_opt_in_and_fail_closed(self):
         profile = load('agent_profile', 'profile.py')

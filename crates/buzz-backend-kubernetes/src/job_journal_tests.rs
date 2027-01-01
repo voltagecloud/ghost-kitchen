@@ -833,3 +833,189 @@ fn workflow_draft_v1_and_v2_journal_validation_and_strip() {
     Target::strip_enrolled_logins(&mut request);
     assert!(!request.agent.env_vars.contains_key(WORKFLOW_DRAFT));
 }
+
+#[test]
+fn journal_workflow_proposal_validates_bounds_and_denies_reuse_or_mixed_modes() {
+    use buzz_sdk::workflow_draft::{
+        expected_branch_for_run, validate_workflow_proposal, ExpectedLaunch,
+        WorkflowProposalRequest,
+    };
+
+    let owner = nostr::Keys::generate().public_key();
+    let agent = nostr::Keys::generate().public_key();
+    let now = Timestamp::now().as_secs();
+    let channel_id = Uuid::new_v4();
+    let thread_root = EventId::from_byte_array([0x77; 32]);
+    let run = "d37c716d-e5dc-4178-8bb1-1cddaaa3e383".to_owned();
+    let ids = ScopeIds {
+        kitchen: "kitchen-1".into(),
+        run: run.clone(),
+        session: "session-1".into(),
+        attempt: "attempt-1".into(),
+        project: "ghost-kitchen".into(),
+    };
+    let req = WorkflowProposalRequest {
+        base: "47e023a88d035bd9bf4f27ce70b028a05bcb6451".into(),
+        paths: vec![
+            ".github/workflows/ci.yml".into(),
+            "ci/tests/smoke.py".into(),
+        ],
+        expires_at: now + 1800,
+    };
+    let expected = ExpectedLaunch {
+        developer: "dev",
+        owner,
+        agent,
+        channel_id,
+        thread_root,
+        scope: &ids,
+        repository: "voltagecloud/ghost-kitchen",
+        max_expires: None,
+        now,
+    };
+    let validated = validate_workflow_proposal(&req, &expected).unwrap();
+    assert_eq!(validated.normalized().branch, expected_branch_for_run(&run));
+    let raw_prop = validated.into_env_json().unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("BUZZ_DEVELOPER_ID".into(), "dev".into());
+    env.insert(
+        "BUZZ_JOB_EVENT_REPOSITORY".into(),
+        "voltagecloud/ghost-kitchen".into(),
+    );
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            true,
+            &env,
+            &owner,
+            &agent,
+            &channel_id.to_string(),
+            &thread_root.to_hex(),
+            &ids,
+            None,
+            now,
+        ),
+        Ok(())
+    );
+    // Non-isolated or mixed modes fail closed.
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            false,
+            &env,
+            &owner,
+            &agent,
+            &channel_id.to_string(),
+            &thread_root.to_hex(),
+            &ids,
+            None,
+            now,
+        ),
+        Err(REFUSED)
+    );
+    for forbidden in [
+        "BUZZ_JOB_EVENT_READ_ONLY",
+        "BUZZ_JOB_EVENT_REVIEW_PR",
+        "BUZZ_JOB_EVENT_PARENT_PR",
+        "BUZZ_JOB_EVENT_REVISION",
+        "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION",
+        WORKFLOW_DRAFT,
+        "ORDER_UP_PUBLISH_POLICY",
+    ] {
+        let mut bad_env = env.clone();
+        bad_env.insert(forbidden.into(), "1".into());
+        assert_eq!(
+            validate_journal_workflow_proposal(
+                &raw_prop,
+                true,
+                &bad_env,
+                &owner,
+                &agent,
+                &channel_id.to_string(),
+                &thread_root.to_hex(),
+                &ids,
+                None,
+                now,
+            ),
+            Err(REFUSED),
+            "expected refusal when {forbidden} is set"
+        );
+    }
+
+    // Expired or wrong repo / thread fails closed.
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            true,
+            &env,
+            &owner,
+            &agent,
+            &channel_id.to_string(),
+            &thread_root.to_hex(),
+            &ids,
+            None,
+            now + 1800,
+        ),
+        Err(REFUSED)
+    );
+    let mut wrong_repo = env.clone();
+    wrong_repo.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), "other/repo".into());
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            true,
+            &wrong_repo,
+            &owner,
+            &agent,
+            &channel_id.to_string(),
+            &thread_root.to_hex(),
+            &ids,
+            None,
+            now,
+        ),
+        Err(REFUSED)
+    );
+
+    // Journal intent isolates proposal-only Sandboxes from ordinary/isolated reuse.
+    let prop_journal = Journal {
+        pin: "job-abc123".into(),
+        isolated: true,
+        ingest_token: Some("tok".into()),
+        workflow_proposal_only: true,
+    };
+    let ordinary_journal = Journal {
+        pin: "job-abc123".into(),
+        isolated: true,
+        ingest_token: Some("tok".into()),
+        workflow_proposal_only: false,
+    };
+    let prop_intent = prop_journal.intent();
+    assert!(prop_intent.ends_with(":workflow-proposal-v1"));
+    assert_eq!(
+        Journal::check_previous(&prop_intent, Some(&prop_journal)),
+        Ok(())
+    );
+    assert_eq!(
+        Journal::check_previous(&prop_intent, Some(&ordinary_journal)),
+        Err(REFUSED)
+    );
+    assert_eq!(Journal::check_previous(&prop_intent, None), Err(REFUSED));
+    assert_eq!(
+        Journal::check_previous(&ordinary_journal.intent(), Some(&prop_journal)),
+        Err(REFUSED)
+    );
+
+    // Unmanaged Target::Kubeconfig strips BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL.
+    let mut request: crate::wire::DeployRequest = serde_json::from_value(serde_json::json!({
+        "agent": {
+            "relay_url": "wss://r",
+            "private_key_nsec": "nsec1x",
+            "env_vars": { WORKFLOW_PROPOSAL: raw_prop }
+        },
+        "provider_config": {}
+    }))
+    .unwrap();
+    Target::strip_enrolled_logins(&mut request);
+    assert!(!request.agent.env_vars.contains_key(WORKFLOW_PROPOSAL));
+}

@@ -28,11 +28,13 @@ use buzz_backend_kubernetes::provider::{self, stop_named, SandboxOptions, StopSt
 use buzz_backend_kubernetes::wire::{Request as ProviderRequest, Response as ProviderResponse};
 use buzz_sdk::isolation::{
     JOB_EVENT_ENV_PREFIX, JOB_INGEST_TOKEN_PATH, JOB_JOURNAL_SOCKET, JOB_WORKFLOW_DRAFT_ENV,
+    JOB_WORKFLOW_PROPOSAL_ENV,
 };
 use buzz_sdk::job_events::ScopeIds;
 use buzz_sdk::workflow_draft::{
-    verify_event_any as verify_workflow_draft_event, ExpectedLaunch, VerifiedWorkflowDraftAny,
-    WorkflowDraftError,
+    validate_workflow_proposal, verify_event_any as verify_workflow_draft_event, ExpectedLaunch,
+    ValidatedWorkflowProposal, VerifiedWorkflowDraftAny, WorkflowDraftError,
+    WorkflowProposalRequest,
 };
 use kube::api::{Api, ListParams};
 use kube::core::DynamicObject;
@@ -196,6 +198,8 @@ pub struct DirectJobEvents {
     pub review_pr: Option<job_binding::ReviewPrPin>,
     #[serde(default)]
     pub workflow_draft: Option<nostr::Event>,
+    #[serde(default)]
+    pub workflow_proposal: Option<WorkflowProposalRequest>,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
 }
@@ -203,6 +207,7 @@ pub struct DirectJobEvents {
 enum DirectJobWorkflowMode {
     Standard,
     WorkflowDraft(Box<VerifiedWorkflowDraftAny>),
+    WorkflowProposal(Box<ValidatedWorkflowProposal>),
 }
 
 /// A controller-verified existing PR. Only direct isolated jobs may carry this pin.
@@ -251,6 +256,8 @@ pub struct DirectJobStartResponse {
     pub namespace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pod_uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_proposal_only: Option<bool>,
 }
 
 /// Request payload for `POST /v1/jobs/stop`.
@@ -332,7 +339,8 @@ impl ApiError {
             | "job_bind_expired"
             | "invalid_start"
             | "invalid_work_accounts"
-            | "invalid_workflow_draft" => StatusCode::BAD_REQUEST,
+            | "invalid_workflow_draft"
+            | "invalid_workflow_proposal" => StatusCode::BAD_REQUEST,
             _ => default_status,
         };
         Self {
@@ -781,6 +789,13 @@ async fn handle_start(
         ));
     }
 
+    if req.job_events.workflow_draft.is_some() && req.job_events.workflow_proposal.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_workflow_proposal",
+            "workflow proposal cannot be combined with workflow draft",
+        ));
+    }
+
     let workflow_mode = if let Some(wf_event) = &req.job_events.workflow_draft {
         if !req.job_events.isolated {
             return Err(ApiError::bad_request(
@@ -828,51 +843,133 @@ async fn handle_start(
             other => ApiError::bad_request("invalid_workflow_draft", other.to_string()),
         })?;
         DirectJobWorkflowMode::WorkflowDraft(Box::new(verified))
+    } else if let Some(prop_req) = &req.job_events.workflow_proposal {
+        if !req.job_events.isolated {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_proposal",
+                "workflow proposal requires an isolated job",
+            ));
+        }
+        if req.job_events.read_only
+            || req.job_events.review_pr.is_some()
+            || req.job_events.parent_pr.is_some()
+            || req.job_events.revision.is_some()
+            || req.job_events.allow_open_revision == Some(true)
+        {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_proposal",
+                "workflow proposal cannot be combined with read-only, review PR, parent PR, or revision modes",
+            ));
+        }
+        if req
+            .env
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("ORDER_UP_PUBLISH_POLICY"))
+        {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_proposal",
+                "workflow proposal cannot be combined with ORDER_UP_PUBLISH_POLICY",
+            ));
+        }
+        let Some(repo) = repository.as_deref() else {
+            return Err(ApiError::bad_request(
+                "invalid_workflow_proposal",
+                "workflow proposal requires job_events.repository",
+            ));
+        };
+        let validated = validate_workflow_proposal(
+            prop_req,
+            &ExpectedLaunch {
+                developer: &developer.id,
+                owner: developer.owner,
+                agent,
+                channel_id: req.channel_id,
+                thread_root,
+                scope: &req.job_events.scope,
+                repository: repo,
+                max_expires: nostr_grant.as_ref().map(|(_, _, exp)| *exp),
+                now,
+            },
+        )
+        .map_err(|err| ApiError::bad_request("invalid_workflow_proposal", err.to_string()))?;
+        DirectJobWorkflowMode::WorkflowProposal(Box::new(validated))
     } else {
         DirectJobWorkflowMode::Standard
     };
 
-    let workflow_pin_json = match &workflow_mode {
-        DirectJobWorkflowMode::Standard => None,
-        DirectJobWorkflowMode::WorkflowDraft(verified) => {
-            Some(verified.normalized().to_env_json().map_err(|_| {
-                ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
-            })?)
-        }
-    };
+    let is_workflow_proposal_only =
+        matches!(workflow_mode, DirectJobWorkflowMode::WorkflowProposal(_));
 
-    let pin_key = if let Some((controller, _, _)) = &nostr_grant {
-        if let Some(raw_wf) = workflow_pin_json.as_deref() {
+    let pin_key = match (&nostr_grant, &ingest, &workflow_mode) {
+        (Some((controller, _, _)), _, DirectJobWorkflowMode::Standard) => {
+            serde_json::to_vec(&(controller, agent, &req.job_events.scope))
+                .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+        }
+        (Some((controller, _, _)), _, DirectJobWorkflowMode::WorkflowDraft(verified)) => {
+            let raw_wf = verified.normalized().to_env_json().map_err(|_| {
+                ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
+            })?;
             serde_json::to_vec(&(
                 "grant-wf-v1",
                 controller,
                 agent,
                 &req.job_events.scope,
-                raw_wf,
+                raw_wf.as_str(),
             ))
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
-        } else {
-            serde_json::to_vec(&(controller, agent, &req.job_events.scope))
-                .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
         }
-    } else if let Some((url, _)) = &ingest {
-        if let Some(raw_wf) = workflow_pin_json.as_deref() {
+        (Some((controller, _, _)), _, DirectJobWorkflowMode::WorkflowProposal(validated)) => {
+            let raw_prop = validated.normalized().to_env_json().map_err(|_| {
+                ApiError::bad_request(
+                    "invalid_workflow_proposal",
+                    "could not encode workflow proposal",
+                )
+            })?;
             serde_json::to_vec(&(
-                "http-ingest-wf-v1",
+                "grant-wf-proposal-v1",
+                controller,
                 agent,
                 &req.job_events.scope,
-                url.as_str(),
-                raw_wf,
+                raw_prop.as_str(),
             ))
-            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
-        } else {
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+        }
+        (None, Some((url, _)), DirectJobWorkflowMode::Standard) => {
             serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
                 .map_err(|_| {
                     ApiError::bad_request("job_bind_invalid", "invalid job ingest scope")
                 })?
         }
-    } else {
-        unreachable!("checked above")
+        (None, Some((url, _)), DirectJobWorkflowMode::WorkflowDraft(verified)) => {
+            let raw_wf = verified.normalized().to_env_json().map_err(|_| {
+                ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
+            })?;
+            serde_json::to_vec(&(
+                "http-ingest-wf-v1",
+                agent,
+                &req.job_events.scope,
+                url.as_str(),
+                raw_wf.as_str(),
+            ))
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+        }
+        (None, Some((url, _)), DirectJobWorkflowMode::WorkflowProposal(validated)) => {
+            let raw_prop = validated.normalized().to_env_json().map_err(|_| {
+                ApiError::bad_request(
+                    "invalid_workflow_proposal",
+                    "could not encode workflow proposal",
+                )
+            })?;
+            serde_json::to_vec(&(
+                "http-ingest-wf-proposal-v1",
+                agent,
+                &req.job_events.scope,
+                url.as_str(),
+                raw_prop.as_str(),
+            ))
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+        }
+        (None, None, _) => unreachable!("checked above"),
     };
     let pin = job_binding::journal_pin_with_key(
         &developer,
@@ -929,26 +1026,41 @@ async fn handle_start(
     if let Some(pin) = revision {
         target_env.insert("BUZZ_JOB_EVENT_REVISION".into(), pin);
     }
-    if let DirectJobWorkflowMode::WorkflowDraft(verified) = workflow_mode {
-        let client = state.manager.client().clone();
-        let ns = developer.namespace.clone();
-        let consumed = verified
-            .consume_with(|event_id, expires_at| async move {
-                job_binding::consume_workflow_draft_replay(&client, &ns, event_id, expires_at).await
-            })
-            .await
-            .map_err(|err| ApiError::from_value(StatusCode::CONFLICT, err))?;
-        let env_json = consumed.into_env_json().map_err(|_| {
-            ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
-        })?;
-        target_env.insert(JOB_WORKFLOW_DRAFT_ENV.into(), env_json);
-    } else if !req.job_events.read_only
-        && req
-            .job_events
-            .allow_open_revision
-            .unwrap_or(parent_pr.is_none())
-    {
-        target_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
+    match workflow_mode {
+        DirectJobWorkflowMode::WorkflowDraft(verified) => {
+            let client = state.manager.client().clone();
+            let ns = developer.namespace.clone();
+            let consumed = verified
+                .consume_with(|event_id, expires_at| async move {
+                    job_binding::consume_workflow_draft_replay(&client, &ns, event_id, expires_at)
+                        .await
+                })
+                .await
+                .map_err(|err| ApiError::from_value(StatusCode::CONFLICT, err))?;
+            let env_json = consumed.into_env_json().map_err(|_| {
+                ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
+            })?;
+            target_env.insert(JOB_WORKFLOW_DRAFT_ENV.into(), env_json);
+        }
+        DirectJobWorkflowMode::WorkflowProposal(validated) => {
+            let env_json = validated.into_env_json().map_err(|_| {
+                ApiError::bad_request(
+                    "invalid_workflow_proposal",
+                    "could not encode workflow proposal",
+                )
+            })?;
+            target_env.insert(JOB_WORKFLOW_PROPOSAL_ENV.into(), env_json);
+        }
+        DirectJobWorkflowMode::Standard => {
+            if !req.job_events.read_only
+                && req
+                    .job_events
+                    .allow_open_revision
+                    .unwrap_or(parent_pr.is_none())
+            {
+                target_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
+            }
+        }
     }
     if let Some(pin) = parent_pr {
         target_env.insert("BUZZ_JOB_EVENT_PARENT_PR".into(), pin);
@@ -1061,6 +1173,7 @@ async fn handle_start(
                 sandbox_name,
                 namespace: developer.namespace,
                 pod_uid,
+                workflow_proposal_only: is_workflow_proposal_only.then_some(true),
             }))
         }
         ProviderResponse::Error(err) => {
@@ -2855,5 +2968,202 @@ mod tests {
         let (status_replay, body_replay) = f.post("/v1/jobs/start", Some(&f.token), body_ok).await;
         assert_eq!(status_replay, StatusCode::CONFLICT, "body={body_replay}");
         assert_eq!(body_replay["code"], "workflow_draft_replay");
+    }
+
+    #[tokio::test]
+    async fn direct_job_workflow_proposal_only_enforces_402_contract_and_denies_mixed_or_invalid() {
+        let f = TestFixture::new().await;
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0x66; 32]).to_hex();
+        let run = "d37c716d-e5dc-4178-8bb1-1cddaaa3e383";
+        let base_oid = "47e023a88d035bd9bf4f27ce70b028a05bcb6451";
+        let now = Timestamp::now().as_secs();
+        let expires_at = now + 1800;
+        let auth_tag =
+            buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &f.agent.public_key(), "").unwrap();
+
+        let base_body = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "owner_pubkey": f.owner.public_key().to_hex(),
+            "auth_tag": auth_tag,
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": run,
+                    "session": "session-1",
+                    "attempt": "attempt-1",
+                    "project": "ghost-kitchen"
+                },
+                "repository": "voltagecloud/ghost-kitchen",
+                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                "ingest_token": "scoped-http-ingest-token",
+                "isolated": true,
+                "allow_open_revision": false,
+                "read_only": false,
+                "workflow_proposal": {
+                    "base": base_oid,
+                    "paths": ["ci/tests/smoke.py", ".github/workflows/ci.yml"],
+                    "expires_at": expires_at
+                }
+            },
+            "env": {
+                "BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL": "{\"base\":\"0000000000000000000000000000000000000000\"}",
+                "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION": "1"
+            }
+        });
+
+        // Negative matrix: expired, too long, malformed base/paths/unknown field,
+        // non-isolated, missing repo, non-UUID run, mixed modes & ORDER_UP_PUBLISH_POLICY.
+        let mut expired = base_body.clone();
+        expired["job_events"]["workflow_proposal"]["expires_at"] = json!(now);
+        let mut too_long = base_body.clone();
+        too_long["job_events"]["workflow_proposal"]["expires_at"] = json!(now + 5 * 3600);
+        let mut bad_base = base_body.clone();
+        bad_base["job_events"]["workflow_proposal"]["base"] = json!(base_oid.to_uppercase());
+        let mut empty_paths = base_body.clone();
+        empty_paths["job_events"]["workflow_proposal"]["paths"] = json!([]);
+        let mut bad_path = base_body.clone();
+        bad_path["job_events"]["workflow_proposal"]["paths"] = json!([".github/CODEOWNERS"]);
+        let mut dup_paths = base_body.clone();
+        dup_paths["job_events"]["workflow_proposal"]["paths"] =
+            json!([".github/workflows/ci.yml", ".github/workflows/CI.yml"]);
+        let mut unknown_field = base_body.clone();
+        unknown_field["job_events"]["workflow_proposal"]["extra"] = json!(true);
+        let mut non_isolated = base_body.clone();
+        non_isolated["job_events"]["isolated"] = json!(false);
+        let mut no_repo = base_body.clone();
+        no_repo["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repository");
+        let mut bad_run = base_body.clone();
+        bad_run["job_events"]["scope"]["run"] = json!("not-a-uuid");
+        let mut with_open_rev = base_body.clone();
+        with_open_rev["job_events"]["allow_open_revision"] = json!(true);
+        let mut with_read_only = base_body.clone();
+        with_read_only["job_events"]["read_only"] = json!(true);
+        let mut with_revision = base_body.clone();
+        with_revision["job_events"]["allow_open_revision"] = json!(true);
+        with_revision["job_events"]["revision"] = json!({
+            "number": 311,
+            "branch": "order-up/pa-d37c716d-d37c716d",
+            "head": base_oid
+        });
+        let mut with_parent = base_body.clone();
+        with_parent["job_events"]["parent_pr"] = json!({
+            "number": 280,
+            "expected_sha": base_oid
+        });
+        let mut with_publish_policy = base_body.clone();
+        with_publish_policy["env"]["ORDER_UP_PUBLISH_POLICY"] =
+            json!("{\"base\":\"47e023a88d035bd9bf4f27ce70b028a05bcb6451\",\"protected_paths\":[\".github/\"]}");
+
+        for rejected in [
+            expired,
+            too_long,
+            bad_base,
+            empty_paths,
+            bad_path,
+            dup_paths,
+            unknown_field,
+            non_isolated,
+            no_repo,
+            bad_run,
+            with_open_rev,
+            with_read_only,
+            with_revision,
+            with_parent,
+            with_publish_policy,
+        ] {
+            let (status, body) = f.post("/v1/jobs/start", Some(&f.token), rejected).await;
+            assert!(
+                status.is_client_error(),
+                "expected 4xx for invalid/mixed workflow_proposal, got {status}: {body}"
+            );
+            assert!(
+                body.get("workflow_proposal_only").is_none(),
+                "refused launch must never ack workflow_proposal_only: {body}"
+            );
+        }
+
+        // Positive #402-shaped launch returns workflow_proposal_only: true and enforces
+        // normalized provider-only scope with no synthesized Nostr grant.
+        let (status, reply) = f
+            .post("/v1/jobs/start", Some(&f.token), base_body.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["workflow_proposal_only"], true);
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap().to_owned();
+
+        {
+            let state = f.state.lock().unwrap();
+            let sandbox = state.sandboxes.get(&sandbox_name).expect("sandbox created");
+            let pod_spec = &sandbox["spec"]["podTemplate"]["spec"];
+            let init_containers = pod_spec["initContainers"].as_array().unwrap();
+            assert_eq!(init_containers.len(), 1);
+            assert_eq!(init_containers[0]["name"], "tools");
+            assert!(init_containers[0]["envFrom"].is_null());
+
+            let launch_secret_name = pod_spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+                .as_str()
+                .unwrap();
+            let data = &state.secrets.get(launch_secret_name).unwrap()["data"];
+            assert!(data.get("BUZZ_JOB_EVENT_OWNER").is_none());
+            assert!(data.get("BUZZ_JOB_EVENT_GRANT").is_none());
+            assert!(data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none());
+            assert!(data.get("BUZZ_JOB_EVENT_WORKFLOW_DRAFT").is_none());
+            let normalized: Value =
+                serde_json::from_str(&decode_secret_val(&data[JOB_WORKFLOW_PROPOSAL_ENV])).unwrap();
+            assert_eq!(normalized["developer"], "dev");
+            assert_eq!(normalized["owner"], f.owner.public_key().to_hex());
+            assert_eq!(normalized["agent"], f.agent.public_key().to_hex());
+            assert_eq!(normalized["channel_id"], channel_id.to_string());
+            assert_eq!(normalized["thread_root"], thread_root);
+            assert_eq!(normalized["repository"], "voltagecloud/ghost-kitchen");
+            assert_eq!(normalized["branch"], "order-up/pa-d37c716d-d37c716d");
+            assert_eq!(normalized["base"], base_oid);
+            assert_eq!(
+                normalized["paths"],
+                json!([".github/workflows/ci.yml", "ci/tests/smoke.py"])
+            );
+            assert_eq!(normalized["expires_at"], expires_at);
+        }
+
+        // Conflicting reuse on the same thread with changed base or without workflow_proposal fails closed.
+        let mut changed_base = base_body.clone();
+        changed_base["job_events"]["workflow_proposal"]["base"] =
+            json!("1111111111111111111111111111111111111111");
+        let (status, body) = f.post("/v1/jobs/start", Some(&f.token), changed_base).await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+
+        let mut ordinary_reuse = base_body.clone();
+        ordinary_reuse["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("workflow_proposal");
+        let (status, body) = f
+            .post("/v1/jobs/start", Some(&f.token), ordinary_reuse)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+
+        // Ordinary launch on a fresh thread omits workflow_proposal_only and strips untrusted env.
+        let mut ordinary_fresh = base_body;
+        ordinary_fresh["thread_root"] = json!(EventId::from_byte_array([0x67; 32]).to_hex());
+        ordinary_fresh["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("workflow_proposal");
+        let (status, reply) = f
+            .post("/v1/jobs/start", Some(&f.token), ordinary_fresh)
+            .await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert!(
+            reply.get("workflow_proposal_only").is_none(),
+            "ordinary launch must omit workflow_proposal_only: {reply}"
+        );
     }
 }

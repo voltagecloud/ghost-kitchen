@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use buzz_sdk::job_events::{ScopeGrant, ScopeIds, MAX_GRANT_LIFETIME_SECS};
-use buzz_sdk::workflow_draft::NormalizedWorkflowDraftScope;
+use buzz_sdk::workflow_draft::{
+    ExpectedLaunch, NormalizedWorkflowDraftScope, NormalizedWorkflowProposal,
+};
 use k8s_openapi::api::core::v1::{
     Container, EmptyDirVolumeSource, KeyToPath, PodSpec, Secret, SecretVolumeSource, Volume,
     VolumeMount,
@@ -12,8 +14,9 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use kube::ResourceExt;
-use nostr::Timestamp;
+use nostr::{EventId, Timestamp};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::{
     config::ProviderConfig,
@@ -33,10 +36,12 @@ pub(crate) const INGEST_TOKEN: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN";
 /// token Secret; always stripped in `Target::confine` before `envFrom`.
 pub(crate) const INGEST_TOKEN_DATA: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN_DATA";
 pub(crate) const WORKFLOW_DRAFT: &str = buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV;
+pub(crate) const WORKFLOW_PROPOSAL: &str = buzz_sdk::isolation::JOB_WORKFLOW_PROPOSAL_ENV;
 const REPORTS: &str = "job-observations";
 const INGEST_VOLUME: &str = "job-ingest-token";
 const ISOLATED_SUFFIX: &str = ":isolated-v1";
 const HTTP_INGEST_SUFFIX: &str = ":http-ingest-v1";
+const WORKFLOW_PROPOSAL_SUFFIX: &str = ":workflow-proposal-v1";
 const INTENT_V2_PREFIX: &str = "job-journal-v2:";
 const INTENT_V1_PREFIX: &str = "job-journal-v1:";
 const SOCKET: &str = buzz_sdk::isolation::JOB_JOURNAL_SOCKET;
@@ -95,6 +100,7 @@ fn validate_journal_workflow_draft(
         || env.contains_key("BUZZ_JOB_EVENT_PARENT_PR")
         || env.contains_key("BUZZ_JOB_EVENT_READ_ONLY")
         || env.contains_key("BUZZ_JOB_EVENT_REVIEW_PR")
+        || env.contains_key(WORKFLOW_PROPOSAL)
     {
         return Err(REFUSED);
     }
@@ -102,6 +108,56 @@ fn validate_journal_workflow_draft(
     let parsed: NormalizedWorkflowDraftScope = serde_json::from_str(raw_wf).map_err(|_| REFUSED)?;
     parsed
         .validate(owner, &ids.run, repo, max_expires, now)
+        .map_err(|_| REFUSED)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_journal_workflow_proposal(
+    raw_prop: &str,
+    isolated: bool,
+    env: &BTreeMap<String, String>,
+    owner: &nostr::PublicKey,
+    agent: &nostr::PublicKey,
+    channel_id: &str,
+    thread_root: &str,
+    ids: &ScopeIds,
+    max_expires: Option<u64>,
+    now: u64,
+) -> Result<(), &'static str> {
+    if !isolated
+        || env.contains_key("BUZZ_JOB_EVENT_REVISION")
+        || env.contains_key("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION")
+        || env.contains_key("BUZZ_JOB_EVENT_PARENT_PR")
+        || env.contains_key("BUZZ_JOB_EVENT_READ_ONLY")
+        || env.contains_key("BUZZ_JOB_EVENT_REVIEW_PR")
+        || env.contains_key(WORKFLOW_DRAFT)
+        || env
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("ORDER_UP_PUBLISH_POLICY"))
+    {
+        return Err(REFUSED);
+    }
+    let developer = env
+        .get("BUZZ_DEVELOPER_ID")
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(REFUSED)?;
+    let repo = env.get("BUZZ_JOB_EVENT_REPOSITORY").ok_or(REFUSED)?;
+    let channel_uuid = Uuid::parse_str(channel_id).map_err(|_| REFUSED)?;
+    let thread_root_id = EventId::from_hex(thread_root).map_err(|_| REFUSED)?;
+    let parsed: NormalizedWorkflowProposal = serde_json::from_str(raw_prop).map_err(|_| REFUSED)?;
+    parsed
+        .validate(&ExpectedLaunch {
+            developer,
+            owner: *owner,
+            agent: *agent,
+            channel_id: channel_uuid,
+            thread_root: thread_root_id,
+            scope: ids,
+            repository: repo,
+            max_expires,
+            now,
+        })
         .map_err(|_| REFUSED)
 }
 
@@ -115,6 +171,7 @@ pub(crate) struct TrustedJournalEnv {
     has_job_socket: bool,
     has_developer_id: bool,
     has_workflow_draft: bool,
+    has_workflow_proposal: bool,
 }
 
 impl TrustedJournalEnv {
@@ -131,6 +188,7 @@ impl TrustedJournalEnv {
                 .get("BUZZ_DEVELOPER_ID")
                 .is_some_and(|id| !id.trim().is_empty()),
             has_workflow_draft: env.contains_key(WORKFLOW_DRAFT),
+            has_workflow_proposal: env.contains_key(WORKFLOW_PROPOSAL),
         }
     }
 
@@ -147,6 +205,7 @@ impl TrustedJournalEnv {
                 .get("BUZZ_DEVELOPER_ID")
                 .is_some_and(|id| !id.trim().is_empty()),
             has_workflow_draft: env.contains_key(WORKFLOW_DRAFT),
+            has_workflow_proposal: env.contains_key(WORKFLOW_PROPOSAL),
         }
     }
 }
@@ -155,6 +214,7 @@ pub(crate) struct Journal {
     pin: String,
     isolated: bool,
     ingest_token: Option<String>,
+    workflow_proposal_only: bool,
 }
 
 impl Journal {
@@ -266,6 +326,7 @@ impl Journal {
                 || trusted.ingest_token_data.is_some()
                 || trusted.has_ingest_token
                 || trusted.has_workflow_draft
+                || trusted.has_workflow_proposal
             {
                 return Err(REFUSED);
             }
@@ -321,6 +382,10 @@ impl Journal {
         };
 
         let workflow_draft = env.get(WORKFLOW_DRAFT).map(String::as_str);
+        let workflow_proposal = env.get(WORKFLOW_PROPOSAL).map(String::as_str);
+        if workflow_draft.is_some() && workflow_proposal.is_some() {
+            return Err(REFUSED);
+        }
         let now = Timestamp::now().as_secs();
         let has_grant_env =
             env.contains_key("BUZZ_JOB_EVENT_GRANT") || env.contains_key("BUZZ_JOB_EVENT_OWNER");
@@ -349,6 +414,21 @@ impl Journal {
                 )?;
                 serde_json::to_vec(&("grant-wf-v1", grant.owner, agent, &ids, raw_wf))
                     .map_err(|_| REFUSED)?
+            } else if let Some(raw_prop) = workflow_proposal {
+                validate_journal_workflow_proposal(
+                    raw_prop,
+                    isolated,
+                    env,
+                    owner,
+                    agent,
+                    channel_id,
+                    thread_root,
+                    &ids,
+                    Some(grant.expires_at),
+                    now,
+                )?;
+                serde_json::to_vec(&("grant-wf-proposal-v1", grant.owner, agent, &ids, raw_prop))
+                    .map_err(|_| REFUSED)?
             } else {
                 serde_json::to_vec(&(grant.owner, agent, &ids)).map_err(|_| REFUSED)?
             }
@@ -357,6 +437,21 @@ impl Journal {
             if let Some(raw_wf) = workflow_draft {
                 validate_journal_workflow_draft(raw_wf, isolated, env, owner, &ids, None, now)?;
                 serde_json::to_vec(&("http-ingest-wf-v1", agent, &ids, url, raw_wf))
+                    .map_err(|_| REFUSED)?
+            } else if let Some(raw_prop) = workflow_proposal {
+                validate_journal_workflow_proposal(
+                    raw_prop,
+                    isolated,
+                    env,
+                    owner,
+                    agent,
+                    channel_id,
+                    thread_root,
+                    &ids,
+                    None,
+                    now,
+                )?;
+                serde_json::to_vec(&("http-ingest-wf-proposal-v1", agent, &ids, url, raw_prop))
                     .map_err(|_| REFUSED)?
             } else {
                 serde_json::to_vec(&("http-ingest-v1", agent, &ids, url)).map_err(|_| REFUSED)?
@@ -383,6 +478,7 @@ impl Journal {
             pin: expected_pin,
             isolated,
             ingest_token,
+            workflow_proposal_only: workflow_proposal.is_some(),
         }))
     }
 
@@ -483,7 +579,10 @@ impl Journal {
     pub(crate) fn check_previous(pin: &str, next: Option<&Self>) -> Result<(), &'static str> {
         // The previous launch owns the isolation requirement. A manager that
         // lost its settings must not restore this workspace with relay keys.
-        let without_ingest = pin.strip_suffix(HTTP_INGEST_SUFFIX).unwrap_or(pin);
+        let without_proposal = pin.strip_suffix(WORKFLOW_PROPOSAL_SUFFIX).unwrap_or(pin);
+        let without_ingest = without_proposal
+            .strip_suffix(HTTP_INGEST_SUFFIX)
+            .unwrap_or(without_proposal);
         let stripped = without_ingest
             .strip_suffix(ISOLATED_SUFFIX)
             .unwrap_or(without_ingest);
@@ -498,8 +597,9 @@ impl Journal {
                     .split_once('@')
                     .is_some_and(|(claim, _)| claim == format!("{INTENT_V1_PREFIX}{}", journal.pin))
         });
-        let had_protected_mode =
-            without_ingest.ends_with(ISOLATED_SUFFIX) || pin.ends_with(HTTP_INGEST_SUFFIX);
+        let had_protected_mode = without_ingest.ends_with(ISOLATED_SUFFIX)
+            || without_proposal.ends_with(HTTP_INGEST_SUFFIX)
+            || pin.ends_with(WORKFLOW_PROPOSAL_SUFFIX);
         if (had_protected_mode || same_pin) && next.is_none_or(|journal| pin != journal.intent()) {
             return Err(REFUSED);
         }
@@ -513,7 +613,12 @@ impl Journal {
         } else {
             ""
         };
-        format!("{INTENT_V2_PREFIX}{}{mode}{ingest}", self.pin)
+        let proposal = if self.workflow_proposal_only {
+            WORKFLOW_PROPOSAL_SUFFIX
+        } else {
+            ""
+        };
+        format!("{INTENT_V2_PREFIX}{}{mode}{ingest}{proposal}", self.pin)
     }
 }
 

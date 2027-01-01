@@ -300,6 +300,7 @@ impl Target {
             crate::CLAUDE_LAUNCH_TOKEN,
             crate::CLAUDE_RUNNER,
             buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV,
+            buzz_sdk::isolation::JOB_WORKFLOW_PROPOSAL_ENV,
         ] {
             if let Some(launch) = &mut request.agent.launch {
                 launch.env.remove(name);
@@ -951,6 +952,7 @@ mod tests {
             "BUZZ_JOB_EVENT_REVIEW_PR",
             "BUZZ_JOB_EVENT_REPOSITORY",
             crate::job_journal::WORKFLOW_DRAFT,
+            crate::job_journal::WORKFLOW_PROPOSAL,
         ];
         if let Target::Managed { env, .. } = &mut configured {
             for key in keys {
@@ -1001,7 +1003,11 @@ mod tests {
                                 | crate::job_journal::INGEST_TOKEN_DATA
                                 | crate::job_journal::INGEST_TOKEN
                         ),
-                        Target::Kubeconfig => key == crate::job_journal::WORKFLOW_DRAFT,
+                        Target::Kubeconfig => matches!(
+                            key,
+                            crate::job_journal::WORKFLOW_DRAFT
+                                | crate::job_journal::WORKFLOW_PROPOSAL
+                        ),
                     };
                     let forwarded = if withheld { None } else { expected };
                     assert_eq!(rendered.get(key).map(String::as_str), forwarded, "{key}");

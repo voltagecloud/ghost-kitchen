@@ -144,33 +144,61 @@ def stage_and_diff(work: Path, updates: dict[str, str | bytes | None], *, modes=
 def make_bare_git_fn(bare: Path):
     index_file = bare / 'tmp-proposal.index'
 
-    def git_fn(*args, data=None):
+    def git_fn(*args, data=None, output=None):
         env = {'GIT_DIR': str(bare), 'GIT_INDEX_FILE': str(index_file)}
-        return run_git(bare, *args, data=data, env=env)
+        out = run_git(bare, *args, data=data, env=env)
+        if output is not None:
+            output.write(out)
+            return b''
+        return out
 
     return git_fn
 
 
-def make_forge(bare: Path, base_oid: str, *, proposal_opt_in=None, proposal_dir=None):
-    settings = {
-        'repository': REPO,
-        'base': BASE_REF,
-        'branch': BRANCH,
-        'expires': int(time.time()) + 3600,
-        'identity': {'name': 'Test', 'email': 'test@example.invalid', 'ssh_signing_key': 'unused'},
-        'token': '',  # No GitHub credentials needed for Phase 1 proposal!
-        'allow_open_revision': False,
-        'publish_policy': {
-            'base': base_oid,
-            'protected_paths': ['.github', '.order-up.toml', 'scripts'],
-        },
-        'run': RUN_ID,
-    }
+def make_forge(bare: Path, base_oid: str, *, proposal_opt_in=None, proposal_dir=None, expires_at=None):
+    exp = int(time.time()) + 3600 if expires_at is None else expires_at
     if proposal_opt_in is not None:
-        opt = dict(proposal_opt_in)
+        wf = sorted(proposal_opt_in.get('approved_workflows', []))
+        ci = sorted(proposal_opt_in.get('approved_ci_tests', []))
+        paths = sorted(set(wf) | set(ci))
+        prop = {
+            'enabled': proposal_opt_in.get('enabled', True),
+            'proposal_only': True,
+            'base': base_oid,
+            'paths': paths,
+            'approved_workflows': wf,
+            'approved_ci_tests': ci,
+            'expires_at': exp,
+        }
         if proposal_dir is not None:
-            opt['proposal_dir'] = str(proposal_dir)
-        settings['workflow_proposal'] = opt
+            prop['proposal_dir'] = str(proposal_dir)
+        settings = {
+            'repository': REPO,
+            'base': BASE_REF,
+            'branch': BRANCH,
+            'expires': exp,
+            'token': '',  # No GitHub credentials needed for Phase 1 proposal!
+            'allow_open_revision': False,
+            'read_only': False,
+            'workflow_proposal_only': True,
+            'workflow_proposal': prop,
+            'run': RUN_ID,
+        }
+    else:
+        settings = {
+            'repository': REPO,
+            'base': BASE_REF,
+            'branch': BRANCH,
+            'expires': exp,
+            'identity': {'name': 'Test', 'email': 'test@example.invalid', 'ssh_signing_key': 'unused'},
+            'token': '',
+            'allow_open_revision': False,
+            'publish_policy': {
+                'base': base_oid,
+                'protected_paths': ['.github', '.order-up.toml', 'scripts'],
+            },
+            'run': RUN_ID,
+        }
     forge = JG.Forge(bare, settings)
     forge.git = make_bare_git_fn(bare)
     return forge
@@ -238,18 +266,70 @@ def test_phase1_and_ordinary_worker_denials():
         except PROFILE.Refused:
             pass
 
-        # 3. Ordinary publish still denies .github/workflows/ even when workflow_proposal opt-in is enabled.
+        # 3. Ordinary publish still denies .github/workflows/ on ordinary jobs, AND
+        # proposal-only jobs refuse publish/commit even for unrelated files (README.md),
+        # while permitting only status, pinned checkout, and propose-workflow.
+        try:
+            forge_default.commit(base_oid, {'message': 'ci: edit workflow', 'body': 'body', 'tree': tree}, patch)
+            raise AssertionError('ordinary publish must still deny .github/workflows/')
+        except JG.Refused as err:
+            assert err.code == 'protected_path', err.code
+
         opt_in = {
             'enabled': True,
             'approved_workflows': ['.github/workflows/ci.yml'],
             'approved_ci_tests': ['ci/tests/smoke.py'],
         }
         forge = make_forge(bare, base_oid, proposal_opt_in=opt_in, proposal_dir=proposal_dir)
+
+        status_info = forge.dispatch({'action': 'status'}, b'', None)
+        assert status_info['write_lease']['mode'] == 'workflow_proposal_only'
+        assert status_info['write_lease']['active'] is False
+        assert status_info['permitted_actions'] == ['checkout', 'propose_workflow', 'status']
+        assert status_info['denied_actions']['publish']['code'] == 'proposal_only'
+        assert status_info['pinned_base'] == base_oid
+
+        # Pinned checkout succeeds offline against the exact base commit (and refuses --pr).
+        with tempfile.TemporaryFile() as pack:
+            checkout_info = forge.dispatch({'action': 'checkout'}, b'', pack)
+            assert checkout_info['head'] == base_oid
+            assert checkout_info['size'] > 0
         try:
-            forge.commit(base_oid, {'message': 'ci: edit workflow', 'body': 'body', 'tree': tree}, patch)
-            raise AssertionError('ordinary publish must still deny .github/workflows/')
+            forge.dispatch({'action': 'checkout', 'pr': 311}, b'', None)
+            raise AssertionError('expected --pr refusal on proposal-only checkout')
         except JG.Refused as err:
-            assert err.code == 'protected_path', err.code
+            assert err.code == 'proposal_only', err.code
+
+        # Proposal-only publish/commit is refused even for unrelated non-workflow files!
+        patch_readme, tree_readme = stage_and_diff(work, {'README.md': 'unrelated edit\n'})
+        for action_req in (
+            {'action': 'publish', 'parent': base_oid, 'tree': tree_readme, 'length': len(patch_readme),
+             'message': 'docs: update readme', 'body': 'body'},
+            {'action': 'source', 'id': 'ref'},
+            {'action': 'source_pr', 'number': 311},
+            {'action': 'tooling', 'id': 'terraform-helm'},
+        ):
+            try:
+                forge.dispatch(action_req, patch_readme if action_req['action'] == 'publish' else b'', None)
+                raise AssertionError(f"expected proposal_only refusal for {action_req['action']}")
+            except JG.Refused as err:
+                assert err.code == 'proposal_only', (action_req['action'], err.code)
+        try:
+            forge.commit(base_oid, {'message': 'docs: update', 'body': 'body', 'tree': tree_readme}, patch_readme)
+            raise AssertionError('proposal-only commit must be refused')
+        except JG.Refused as err:
+            assert err.code == 'proposal_only', err.code
+
+        # Changed base fails closed with base_drift.
+        try:
+            forge.dispatch(
+                {'action': 'propose_workflow', 'parent': '0' * 40, 'tree': tree, 'length': len(patch)},
+                patch,
+                None,
+            )
+            raise AssertionError('expected base_drift refusal')
+        except JG.Refused as err:
+            assert err.code == 'base_drift', err.code
 
         # 4. Positive Phase 1 submission (approved existing workflow + named CI test, NO GitHub credentials).
         patch_ok, tree_ok = stage_and_diff(

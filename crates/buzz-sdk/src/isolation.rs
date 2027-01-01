@@ -50,6 +50,11 @@ pub const JOB_EVENT_ENV_PREFIX: &str = "BUZZ_JOB_EVENT_";
 /// scope (delivered exclusively to the `agent` provider container, never `tools`).
 pub const JOB_WORKFLOW_DRAFT_ENV: &str = "BUZZ_JOB_EVENT_WORKFLOW_DRAFT";
 
+/// Environment variable carrying the manager-verified, normalized proposal-only
+/// workflow launch scope (delivered exclusively to the `agent` provider container,
+/// never `tools` or harness/MCP children).
+pub const JOB_WORKFLOW_PROPOSAL_ENV: &str = "BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL";
+
 /// Provider-only read-only mount path for a projected developer profile Secret
 /// (mounted with mode `0400` exclusively on `agent`, never on `tools`).
 pub const PROFILE_MOUNT_PATH: &str = "/run/buzz-profile";

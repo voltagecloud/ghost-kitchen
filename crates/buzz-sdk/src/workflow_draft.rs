@@ -429,6 +429,187 @@ impl NormalizedWorkflowDraftScope {
     }
 }
 
+/// Wire request payload for `job_events.workflow_proposal` on `POST /v1/jobs/start`
+/// (Order Up `#402` proposal-only launch contract; no owner approval event yet).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowProposalRequest {
+    /// Pinned full lowercase 40-hex Git base commit OID.
+    pub base: String,
+    /// Non-empty exact ASCII repo-relative paths permitted for this proposal launch.
+    pub paths: Vec<String>,
+    /// Wall-clock expiry in Unix seconds.
+    pub expires_at: u64,
+}
+
+/// Manager-verified, normalized proposal-only workflow launch scope delivered to
+/// the `agent` provider container via `BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL`
+/// (never to `tools`, harness, adapters, or MCP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalizedWorkflowProposal {
+    /// Enrolled developer ID in the manager config.
+    pub developer: String,
+    /// Lowercase 64-hex public key of the enrolled `developer.owner`.
+    pub owner: String,
+    /// Lowercase 64-hex public key of the assigned agent.
+    pub agent: String,
+    /// Non-nil channel UUID of the direct job thread.
+    pub channel_id: Uuid,
+    /// Lowercase 64-hex event ID of the direct job thread root.
+    pub thread_root: String,
+    /// Exact job scope (`kitchen`, `run`, `session`, `attempt`, `project`).
+    pub scope: ScopeIds,
+    /// Target `OWNER/REPO` repository.
+    pub repository: String,
+    /// Assigned Order Up branch (`order-up/pa-<run[:8]>-<run[:8]>`).
+    pub branch: String,
+    /// Pinned full lowercase 40-hex Git base commit OID.
+    pub base: String,
+    /// Strictly sorted, unique, case-collision-free exact ASCII repo-relative paths.
+    pub paths: Vec<String>,
+    /// Wall-clock expiry in Unix seconds.
+    pub expires_at: u64,
+}
+
+impl NormalizedWorkflowProposal {
+    /// Re-validate every field of a normalized proposal-only launch scope against
+    /// the expected launch context (used fail-closed by `buzz-backend-kubernetes::job_journal`).
+    pub fn validate(&self, expected: &ExpectedLaunch<'_>) -> Result<(), WorkflowDraftError> {
+        if expected.developer.trim().is_empty()
+            || expected.channel_id.is_nil()
+            || expected.agent == expected.owner
+            || expected.scope.validate().is_err()
+            || !is_valid_run_id(&expected.scope.run)
+            || !is_valid_repository(expected.repository)
+        {
+            return Err(WorkflowDraftError::ScopeMismatch);
+        }
+        if self.developer != expected.developer
+            || self.owner != expected.owner.to_hex()
+            || self.agent != expected.agent.to_hex()
+            || self.channel_id != expected.channel_id
+            || self.thread_root != expected.thread_root.to_hex()
+            || self.scope != *expected.scope
+            || self.repository != expected.repository
+        {
+            return Err(WorkflowDraftError::ScopeMismatch);
+        }
+        let expected_branch = expected_branch_for_run(&expected.scope.run);
+        if !is_valid_branch(&expected_branch) || self.branch != expected_branch {
+            return Err(WorkflowDraftError::InvalidField("branch"));
+        }
+        if !is_valid_oid(&self.base) {
+            return Err(WorkflowDraftError::InvalidField("base"));
+        }
+        validate_v2_paths(&self.paths)?;
+        if self.expires_at <= expected.now {
+            return Err(WorkflowDraftError::Expired);
+        }
+        if self.expires_at.saturating_sub(expected.now) > MAX_LIFETIME_SECS {
+            return Err(WorkflowDraftError::ExpiryTooLong);
+        }
+        if let Some(max) = expected.max_expires {
+            if self.expires_at > max {
+                return Err(WorkflowDraftError::ExpiryTooLong);
+            }
+        }
+        Ok(())
+    }
+
+    /// Serialize into canonical JSON for `BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL`.
+    pub fn to_env_json(&self) -> Result<String, WorkflowDraftError> {
+        serde_json::to_string(self).map_err(|_| WorkflowDraftError::Build)
+    }
+}
+
+/// Validator-issued proof that a `job_events.workflow_proposal` launch request
+/// passed all scope, path, OID, and expiry checks.
+///
+/// Intentionally non-`Clone` and non-`Copy` so it is consumed once when emitting
+/// `BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL`.
+#[derive(Debug)]
+pub struct ValidatedWorkflowProposal {
+    normalized: NormalizedWorkflowProposal,
+}
+
+impl ValidatedWorkflowProposal {
+    /// Inspect the normalized proposal scope (e.g., to bind into the journal pin).
+    pub fn normalized(&self) -> &NormalizedWorkflowProposal {
+        &self.normalized
+    }
+
+    /// Consume the proof and emit the canonical JSON for `BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL`.
+    pub fn into_env_json(self) -> Result<String, WorkflowDraftError> {
+        self.normalized.to_env_json()
+    }
+}
+
+/// Validate a `job_events.workflow_proposal` request against the trusted direct-job
+/// launch context and return a single-use [`ValidatedWorkflowProposal`] proof.
+pub fn validate_workflow_proposal(
+    request: &WorkflowProposalRequest,
+    expected: &ExpectedLaunch<'_>,
+) -> Result<ValidatedWorkflowProposal, WorkflowDraftError> {
+    if expected.developer.trim().is_empty()
+        || expected.channel_id.is_nil()
+        || expected.agent == expected.owner
+        || expected.scope.validate().is_err()
+        || !is_valid_run_id(&expected.scope.run)
+        || !is_valid_repository(expected.repository)
+    {
+        return Err(WorkflowDraftError::ScopeMismatch);
+    }
+    if !is_valid_oid(&request.base) {
+        return Err(WorkflowDraftError::InvalidField("base"));
+    }
+    if request.paths.is_empty() || request.paths.len() > MAX_V2_PATHS {
+        return Err(WorkflowDraftError::InvalidField("paths"));
+    }
+    let mut lower_seen: HashSet<String> = HashSet::with_capacity(request.paths.len());
+    for path in &request.paths {
+        if !is_valid_v2_repo_path(path) {
+            return Err(WorkflowDraftError::InvalidField("paths"));
+        }
+        if !lower_seen.insert(path.to_ascii_lowercase()) {
+            return Err(WorkflowDraftError::InvalidField("paths"));
+        }
+    }
+    let mut sorted_paths = request.paths.clone();
+    sorted_paths.sort();
+
+    if request.expires_at <= expected.now {
+        return Err(WorkflowDraftError::Expired);
+    }
+    if request.expires_at.saturating_sub(expected.now) > MAX_LIFETIME_SECS {
+        return Err(WorkflowDraftError::ExpiryTooLong);
+    }
+    if let Some(max) = expected.max_expires {
+        if request.expires_at > max {
+            return Err(WorkflowDraftError::ExpiryTooLong);
+        }
+    }
+    let branch = expected_branch_for_run(&expected.scope.run);
+    if !is_valid_branch(&branch) {
+        return Err(WorkflowDraftError::InvalidField("branch"));
+    }
+    let normalized = NormalizedWorkflowProposal {
+        developer: expected.developer.to_owned(),
+        owner: expected.owner.to_hex(),
+        agent: expected.agent.to_hex(),
+        channel_id: expected.channel_id,
+        thread_root: expected.thread_root.to_hex(),
+        scope: expected.scope.clone(),
+        repository: expected.repository.to_owned(),
+        branch,
+        base: request.base.clone(),
+        paths: sorted_paths,
+        expires_at: request.expires_at,
+    };
+    normalized.validate(expected)?;
+    Ok(ValidatedWorkflowProposal { normalized })
+}
+
 /// Trusted launch context against which a signed workflow draft event is verified.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpectedLaunch<'a> {
