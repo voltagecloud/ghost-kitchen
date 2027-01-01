@@ -632,6 +632,69 @@ with tempfile.TemporaryDirectory() as temp:
         git(repo,'worktree','remove','--force',str(wt))
         git(repo,'branch','-D','feature-wt')
     print('PASS: untrusted .git/config and .git/commondir directives never execute, and linked branch worktrees checkpoint cleanly')
+
+# A quarantine leaves out what it cannot store and keeps the rest; a verified
+# save still refuses the workspace. Mutation: raise in the quarantine -> every
+# row fails to pack.
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    workspace = root/'workspace'
+    def make(name):
+        repo = workspace/name
+        repo.mkdir(parents=True)
+        git(repo,'init')
+        git(repo,'config','user.name','Checkpoint Fixture')
+        git(repo,'config','user.email','fixture@example.invalid')
+        git(repo,'remote','add','origin','ssh://git@example.invalid/fixture.git')
+        (repo/'tracked.txt').write_text('committed\n')
+        git(repo,'add','.')
+        git(repo,'commit','-m','feat: create fixture')
+        (repo/'work.txt').write_text('unsaved work in '+name+'\n')
+        return repo
+    def oversized(path):
+        with open(path,'wb') as stream:
+            stream.truncate(checkpoint.MAX_BYTES+1)
+    links, unreadable, large, history, broken = map(make, ['a-links','b-unreadable','c-large','d-history','e-broken'])
+    (links/'SingletonSocket').symlink_to('/tmp/elsewhere/SingletonSocket')
+    (unreadable/'private').write_text('unreadable\n')
+    (unreadable/'private').chmod(0)
+    # A tracked file that cannot be stored keeps its committed content.
+    oversized(large/'tracked.txt')
+    # A missing object makes the history impossible to bundle, not the files.
+    blob = git(history,'rev-parse','HEAD:tracked.txt')
+    (history/'.git/objects'/blob[:2]/blob[2:]).unlink()
+    # Nothing in this repository can be read, so only the others are stored.
+    (broken/'.git/HEAD').write_text('not a head\n')
+    last = make('f-last')
+    try:
+        checkpoint.pack(workspace,root/'verified.tar.gz')
+        raise AssertionError('a verified save admitted an unstorable workspace')
+    except ValueError:
+        pass
+    artifact = root/'quarantine.tar.gz'
+    packed = checkpoint.pack(workspace,artifact,scanned=False)
+    lost = {record['path']: record['not_saved'] for record in packed['repositories']}
+    assert lost == {'a-links': ['SingletonSocket'], 'b-unreadable': ['private'], 'c-large': ['tracked.txt'],
+                    'd-history': ['.git'], 'f-last': []}, lost
+    assert packed['not_saved'] == ['e-broken'], packed
+    restored = root/'restored'
+    checkpoint.restore(artifact,restored,scanned=False)
+    for name in lost:
+        assert (restored/name/'work.txt').read_text() == 'unsaved work in '+name+'\n', name
+        assert (restored/name/'tracked.txt').read_text() == 'committed\n', name
+        note = restored/name/'.git/quarantine-not-saved'
+        assert [json.loads(line) for line in note.read_text().splitlines()] == lost[name] if lost[name] else not note.exists(), name
+    assert git(restored/'c-large','rev-parse','HEAD') == git(large,'rev-parse','HEAD')
+    assert not (restored/'e-broken').exists()
+    # With no repository stored, the quarantine fails and the session holds.
+    for repo in (links, unreadable, large, history, last):
+        shutil.rmtree(repo)
+    try:
+        checkpoint.pack(workspace,root/'empty.tar.gz',scanned=False)
+        raise AssertionError('an empty quarantine was reported as stored')
+    except ValueError:
+        pass
+print('PASS: a quarantine keeps the work beside files, history, and repositories it cannot store, and restore names what is missing')
 '''
 
 result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',

@@ -618,6 +618,156 @@ def place_harness_state(source, manifest, workspace):
         os.unlink(stream.name)
 
 
+class Usage:
+    """What an archive holds so far, against MAX_BYTES and MAX_FILES."""
+    def __init__(self):
+        self.bytes = 0
+        self.files = 0
+
+
+def pack_file(repo, source, target, used):
+    """Copy one file or symlink into the archive's stage, or refuse it whole."""
+    if used.files >= MAX_FILES:
+        raise ValueError('Checkpoint exceeds the file-count budget')
+    info = source.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        link = os.readlink(source)
+        resolved = (source.parent / link).resolve()
+        if not resolved.is_relative_to(repo) or Path(link).is_absolute():
+            raise ValueError('Checkpoint refused an external repository symlink')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(link)
+    elif stat.S_ISREG(info.st_mode):
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            content = stream.read(MAX_BYTES - used.bytes + 1)
+        if used.bytes + len(content) > MAX_BYTES:
+            raise ValueError('Checkpoint exceeds the 256 MiB source budget')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        target.chmod(0o755 if info.st_mode & 0o111 else 0o644)
+        used.bytes += len(content)
+    else:
+        raise ValueError('Checkpoint refused a special file')
+    used.files += 1
+
+
+def pack_repository(repo, origin, listing, workspace, destination, review, git_dir, used, *, scanned):
+    """Pack one repository into `destination` and return its manifest record."""
+    relative = repo.relative_to(workspace).as_posix()
+    # Never let UID 10001 parse workspace `.git/config`, hooks, or
+    # attributes (which tools UID 10002 can write).
+    safe_env = _safe_git_env(repo, workspace, git_dir)
+    tips, origin_refs = origin_base(repo, listing, env=safe_env)
+    # A verified save refuses an unborn HEAD at rev-parse below.
+    unborn = not scanned and not has_commit(repo, env=safe_env)
+    base = 'unborn' if unborn else 'origin' if tips else 'bundle'
+    record = {'path': relative, 'origin': origin, 'base': base,
+              'head': None if unborn else git(repo, 'rev-parse', 'HEAD', env=safe_env).decode().strip(),
+              'branch': git(repo, 'branch', '--show-current', env=safe_env).decode().strip(),
+              'shallow': shallow_commits(repo, env=safe_env),
+              'excluded': [], 'files': [], 'deleted': []}
+    if not scanned:
+        record['not_saved'] = []
+    if unborn:
+        record['object_format'] = git(repo, 'rev-parse', '--show-object-format', env=safe_env).decode().strip()
+    if base == 'origin':
+        record['refs'], record['tags'] = local_refs(repo, origin_refs, env=safe_env)
+        used.bytes += sum(len(content) for content in record['tags'].values())
+    (destination / 'files').mkdir(parents=True)
+    beyond = []
+    if base == 'origin':
+        # Only what the agent owns, beyond origin's branches: never
+        # origin's remote-tracking refs or tags, whose boundaries would
+        # sit on branches origin may delete before the restore. A ref at
+        # or behind an origin tip adds no commit.
+        owned = ['HEAD'] + [ref for ref, _ in record['refs']]
+        if git(repo, 'for-each-ref', '--format=%(refname)', 'refs/stash', env=safe_env).strip():
+            owned.append('refs/stash')
+        beyond = [name for name in owned if git(
+            repo, 'rev-list', '--max-count=1', '--stdin', input=(name + '\n').encode() + tips, env=safe_env).strip()]
+        revisions = ''.join(name + '\n' for name in beyond).encode() + tips
+        if beyond and scanned:
+            # The same commits as the bundle, bounded by their boundary
+            # rather than by every origin tip, which can exceed one
+            # argument's size limit.
+            boundary = [line[1:] for line in git(repo, 'rev-list', '--boundary', '--stdin',
+                                                 input=revisions, env=safe_env).decode().splitlines()
+                        if line.startswith('-')]
+            scan(repo, history=True, revisions=beyond + ['^' + value for value in boundary], env_override=safe_env)
+    elif scanned:
+        scan(repo, history=True, env_override=safe_env)
+    if scanned:
+        review_changes(repo, review, env=safe_env)
+    bundle = destination / 'history.bundle'
+    try:
+        if base == 'bundle':
+            # The whole history, and every file: restore needs nothing else.
+            git(repo, 'bundle', 'create', str(bundle), '--all', 'HEAD', env=safe_env)
+        elif base == 'unborn':
+            # Branches other than the unborn HEAD, if any, and every file.
+            if git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', env=safe_env).strip():
+                git(repo, 'bundle', 'create', str(bundle), '--all', env=safe_env)
+        elif beyond:
+            # Only commits origin lacks, and only files that differ from HEAD.
+            # git refuses an empty bundle, so a fully pushed repository has none.
+            git(repo, 'bundle', 'create', str(bundle), '--stdin', input=revisions, env=safe_env)
+        history = bundle.stat().st_size if bundle.exists() else 0
+        if used.bytes + history > MAX_BYTES:
+            raise ValueError('Checkpoint history exceeds the 256 MiB source budget')
+        used.bytes += history
+    except (ValueError, OSError):
+        if scanned:
+            raise
+        # Keep every file: restore returns a `bundle` record without its
+        # history as a working tree with no commits.
+        bundle.unlink(missing_ok=True)
+        base = record['base'] = 'unborn' if unborn else 'bundle'
+        record['not_saved'].append('.git')
+    if base == 'origin':
+        names = (git(repo, 'ls-files', '-z', '--others', '--exclude-standard', env=safe_env) + b'\0'
+                 + git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD', env=safe_env))
+    else:
+        names = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', env=safe_env)
+    if base == 'bundle' and scanned:
+        # Preserve independent validation of self-contained bundles.
+        # Origin deltas depend on prerequisites supplied by the forge.
+        # A quarantine skips it to stay inside its deadline. Restore
+        # validates the bundle again; for a quarantine, a bundle it
+        # refuses falls back to this repository's files (every file,
+        # for base `bundle`), so one bad history never voids the archive.
+        with tempfile.TemporaryDirectory(prefix='agent-checkpoint-history-') as history_temp:
+            restore_history(bundle, record, Path(history_temp) / 'repo')
+    for raw in sorted(set(names.split(b'\0')) - {b''}):
+        path = safe_path(os.fsdecode(raw))
+        if excluded(path):
+            record['excluded'].append(str(path))
+            continue
+        source = repo / path
+        if any((repo / PurePosixPath(*path.parts[:depth])).is_symlink()
+               for depth in range(1, len(path.parts))):
+            # A directory replaced by a symlink: the symlink is its own
+            # entry, and nothing is read through it.
+            if base == 'origin':
+                record['deleted'].append(str(path))
+            continue
+        if not source.exists() and not source.is_symlink():
+            if base == 'origin':
+                record['deleted'].append(str(path))
+            continue  # A bundle snapshot represents a deletion by absence.
+        if source.is_dir() and not source.is_symlink():
+            continue  # Submodule repositories are discovered separately.
+        try:
+            pack_file(repo, source, destination / 'files' / path, used)
+        except (ValueError, OSError):
+            if scanned:
+                raise
+            record['not_saved'].append(str(path))
+            continue
+        record['files'].append(str(path))
+    return record
+
+
 def pack(workspace, output, *, scanned=True):
     """Pack the workspace's repositories into a checkpoint archive.
 
@@ -627,11 +777,14 @@ def pack(workspace, output, *, scanned=True):
     runtime files and credential files are never packed. A repository with no
     usable origin is bundled whole. One whose HEAD has no commit (a new
     `git init`, an orphan checkout) keeps its branches and every file as
-    base `unborn`, so a quarantine never drops a repository."""
+    base `unborn`.
+
+    A quarantine is often the only copy that outlives the Pod, so it leaves out
+    what it cannot store and keeps the rest: `not_saved` names such files in each
+    record, and such repositories in the manifest. It fails only when it could
+    store no repository at all."""
     workspace = workspace.resolve(strict=True)
     manifest = {'version': 1, 'repositories': []}
-    total = 0
-    count = 0
     with tempfile.TemporaryDirectory(prefix='agent-checkpoint-') as temp, \
             tempfile.TemporaryDirectory(prefix='agent-checkpoint-review-') as review_temp, \
             tempfile.TemporaryDirectory(prefix='agent-checkpoint-git-') as git_temp:
@@ -644,130 +797,39 @@ def pack(workspace, output, *, scanned=True):
             raise ValueError('Use a workspace directory containing repositories')
         origins = [public_origin(repo, workspace=workspace) if scanned else quarantine_origin(repo, workspace=workspace) for repo in repos]
         listings = origin_listings(origins)
-        for index, (repo, origin, listing) in enumerate(zip(repos, origins, listings)):
-            relative = repo.relative_to(workspace).as_posix()
-            # Never let UID 10001 parse workspace `.git/config`, hooks, or
-            # attributes (which tools UID 10002 can write).
-            safe_env = _safe_git_env(repo, workspace, git_stage / str(index))
-            tips, origin_refs = origin_base(repo, listing, env=safe_env)
-            # A verified save refuses an unborn HEAD at rev-parse below.
-            unborn = not scanned and not has_commit(repo, env=safe_env)
-            base = 'unborn' if unborn else 'origin' if tips else 'bundle'
-            record = {'path': relative, 'origin': origin, 'base': base,
-                      'head': None if unborn else git(repo, 'rev-parse', 'HEAD', env=safe_env).decode().strip(),
-                      'branch': git(repo, 'branch', '--show-current', env=safe_env).decode().strip(),
-                      'shallow': shallow_commits(repo, env=safe_env),
-                      'excluded': [], 'files': [], 'deleted': []}
-            if unborn:
-                record['object_format'] = git(repo, 'rev-parse', '--show-object-format', env=safe_env).decode().strip()
-            if base == 'origin':
+        used = Usage()
+        not_saved = []
+        for number, (repo, origin, listing) in enumerate(zip(repos, origins, listings)):
+            # Restore finds a repository's files by its place in the manifest.
+            destination = stage / 'repositories' / str(len(manifest['repositories']))
+            before = (used.bytes, used.files)
+            try:
+                record = pack_repository(repo, origin, listing, workspace, destination,
+                                         review / str(number), git_stage / str(number), used, scanned=scanned)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                if scanned:
+                    raise
+                used.bytes, used.files = before
+                shutil.rmtree(destination, ignore_errors=True)
+                not_saved.append(repo.relative_to(workspace).as_posix())
+                continue
+            if record['base'] == 'origin':
                 # Older images refuse version 2, so it marks only what needs it.
                 manifest['version'] = 2
-                record['refs'], record['tags'] = local_refs(repo, origin_refs, env=safe_env)
-                total += sum(len(content) for content in record['tags'].values())
-            destination = stage / 'repositories' / str(index)
-            (destination / 'files').mkdir(parents=True)
-            beyond = []
-            if base == 'origin':
-                # Only what the agent owns, beyond origin's branches: never
-                # origin's remote-tracking refs or tags, whose boundaries would
-                # sit on branches origin may delete before the restore. A ref at
-                # or behind an origin tip adds no commit.
-                owned = ['HEAD'] + [ref for ref, _ in record['refs']]
-                if git(repo, 'for-each-ref', '--format=%(refname)', 'refs/stash', env=safe_env).strip():
-                    owned.append('refs/stash')
-                beyond = [name for name in owned if git(
-                    repo, 'rev-list', '--max-count=1', '--stdin', input=(name + '\n').encode() + tips, env=safe_env).strip()]
-                revisions = ''.join(name + '\n' for name in beyond).encode() + tips
-                if beyond and scanned:
-                    # The same commits as the bundle, bounded by their boundary
-                    # rather than by every origin tip, which can exceed one
-                    # argument's size limit.
-                    boundary = [line[1:] for line in git(repo, 'rev-list', '--boundary', '--stdin',
-                                                         input=revisions, env=safe_env).decode().splitlines()
-                                if line.startswith('-')]
-                    scan(repo, history=True, revisions=beyond + ['^' + value for value in boundary], env_override=safe_env)
-            elif scanned:
-                scan(repo, history=True, env_override=safe_env)
-            if scanned:
-                review_changes(repo, review / str(index), env=safe_env)
-            bundle = destination / 'history.bundle'
-            if base == 'bundle':
-                # The whole history, and every file: restore needs nothing else.
-                git(repo, 'bundle', 'create', str(bundle), '--all', 'HEAD', env=safe_env)
-                names = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', env=safe_env)
-            elif base == 'unborn':
-                # Branches other than the unborn HEAD, if any, and every file.
-                if git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', env=safe_env).strip():
-                    git(repo, 'bundle', 'create', str(bundle), '--all', env=safe_env)
-                names = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', env=safe_env)
-            else:
-                # Only commits origin lacks, and only files that differ from HEAD.
-                # git refuses an empty bundle, so a fully pushed repository has none.
-                if beyond:
-                    git(repo, 'bundle', 'create', str(bundle), '--stdin', input=revisions, env=safe_env)
-                names = (git(repo, 'ls-files', '-z', '--others', '--exclude-standard', env=safe_env) + b'\0'
-                         + git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD', env=safe_env))
-            if bundle.exists():
-                total += bundle.stat().st_size
-            if total > MAX_BYTES:
-                raise ValueError('Checkpoint history exceeds the 256 MiB source budget')
-            if base == 'bundle' and scanned:
-                # Preserve independent validation of self-contained bundles.
-                # Origin deltas depend on prerequisites supplied by the forge.
-                # A quarantine skips it to stay inside its deadline. Restore
-                # validates the bundle again; for a quarantine, a bundle it
-                # refuses falls back to this repository's files (every file,
-                # for base `bundle`), so one bad history never voids the archive.
-                with tempfile.TemporaryDirectory(prefix='agent-checkpoint-history-') as history_temp:
-                    restore_history(bundle, record, Path(history_temp) / 'repo')
-            for raw in sorted(set(names.split(b'\0')) - {b''}):
-                path = safe_path(os.fsdecode(raw))
-                if excluded(path):
-                    record['excluded'].append(str(path))
-                    continue
-                source = repo / path
-                if any((repo / PurePosixPath(*path.parts[:depth])).is_symlink()
-                       for depth in range(1, len(path.parts))):
-                    # A directory replaced by a symlink: the symlink is its own
-                    # entry, and nothing is read through it.
-                    if base == 'origin':
-                        record['deleted'].append(str(path))
-                    continue
-                if not source.exists() and not source.is_symlink():
-                    if base == 'origin':
-                        record['deleted'].append(str(path))
-                    continue  # A bundle snapshot represents a deletion by absence.
-                if source.is_dir() and not source.is_symlink():
-                    continue  # Submodule repositories are discovered separately.
-                info = source.lstat()
-                target = destination / 'files' / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if stat.S_ISLNK(info.st_mode):
-                    link = os.readlink(source)
-                    resolved = (source.parent / link).resolve()
-                    if not resolved.is_relative_to(repo) or Path(link).is_absolute():
-                        raise ValueError('Checkpoint refused an external repository symlink')
-                    target.symlink_to(link)
-                elif stat.S_ISREG(info.st_mode):
-                    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
-                    with os.fdopen(fd, 'rb') as stream:
-                        content = stream.read(MAX_BYTES + 1)
-                    total += len(content)
-                    if total > MAX_BYTES:
-                        raise ValueError('Checkpoint exceeds the 256 MiB source budget')
-                    target.write_bytes(content)
-                    target.chmod(0o755 if info.st_mode & 0o111 else 0o644)
-                else:
-                    raise ValueError('Checkpoint refused a special file')
-                count += 1
-                if count > MAX_FILES:
-                    raise ValueError('Checkpoint exceeds the file-count budget')
-                record['files'].append(str(path))
             manifest['repositories'].append(record)
-        if total > MAX_BYTES:
+        if not_saved:
+            if not manifest['repositories']:
+                raise ValueError('Quarantine could store no repository')
+            manifest['not_saved'] = not_saved
+        if used.bytes > MAX_BYTES:
             raise ValueError('Checkpoint history exceeds the 256 MiB source budget')
-        state = harness_state(workspace)
+        try:
+            state = harness_state(workspace)
+        except (ValueError, OSError):
+            if scanned:
+                raise
+            # A harness without its store fails closed.
+            state = []
         for path in state:
             # One read: the archive and the scan get the same bytes.
             content = read_state(workspace / path)
@@ -816,6 +878,11 @@ def restore(archive_path, destination, *, scanned=True):
         destination.mkdir(mode=0o700, parents=True)
         try:
             restore_repositories(stage, manifest, destination, scanned=scanned)
+            for record in manifest['repositories']:
+                if record.get('not_saved'):
+                    # One JSON path per line, for the agent to find what is gone.
+                    (destination / safe_path(record['path']) / '.git' / 'quarantine-not-saved').write_text(
+                        ''.join(json.dumps(str(path)) + '\n' for path in record['not_saved']))
             place_harness_state(stage / 'harness', manifest, destination)
         except BaseException:
             # The destination is new, so a refused restore leaves nothing behind.
@@ -882,7 +949,10 @@ def restore_repositories(stage, manifest, destination, *, scanned=True):
             if base == 'bundle':
                 # Absence from the snapshot means deletion, except for excluded
                 # paths: they were never saved, so they keep their committed content.
-                deleted = [os.fsdecode(raw) for raw in git(repo, 'ls-files', '-z').split(b'\0') if raw]
+                # So do files a quarantine could not store.
+                kept = set(record.get('not_saved', []))
+                deleted = [os.fsdecode(raw) for raw in git(repo, 'ls-files', '-z').split(b'\0')
+                           if raw and os.fsdecode(raw) not in kept]
             else:
                 deleted = record.get('deleted', [])
             for value in deleted:
@@ -909,12 +979,15 @@ def restore_without_history(source, record, repo):
 
     A `bundle` record lists every file, so the working tree returns in full on
     the saved branch, with no commits. The refused bundle is kept unchanged at
-    `.git/quarantined-history.bundle` for manual inspection."""
+    `.git/quarantined-history.bundle` for manual inspection; a history too large
+    for the quarantine has none."""
     shutil.rmtree(repo, ignore_errors=True)
     record['object_format'] = 'sha256' if len(record['head']) == 64 else 'sha1'
     restore_unborn(source, record, repo, history=False)
-    shutil.copyfile(source / 'history.bundle', repo / '.git' / 'quarantined-history.bundle')
-    record['history'] = 'refused'
+    bundle = source / 'history.bundle'
+    if bundle.exists():
+        shutil.copyfile(bundle, repo / '.git' / 'quarantined-history.bundle')
+    record['history'] = 'refused' if bundle.exists() else 'not_saved'
 
 
 def restore_unborn(source, record, repo, *, history=True):
@@ -1264,7 +1337,9 @@ def restore_once(key, workspace):
     # The manifest lists file names; report only counts.
     return {'version': 1, 'restored': key, 'repositories': len(manifest['repositories']),
             'harness_state': len(manifest.get('harness_state', [])),
-            'history_refused': sum(record.get('history') == 'refused' for record in manifest['repositories'])}
+            'history_refused': sum(record.get('history') == 'refused' for record in manifest['repositories']),
+            'files_not_saved': sum(len(record.get('not_saved', [])) for record in manifest['repositories']),
+            'repositories_not_saved': len(manifest.get('not_saved', []))}
 
 
 def main():
