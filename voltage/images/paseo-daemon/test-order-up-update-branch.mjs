@@ -396,6 +396,8 @@ test("updateBranchResult rejects malformed, mismatched, and contradictory bodies
 
 test("tools.mjs end-to-end validates update_branch and close_pr over stubbed transport without retries or leaking errors, preserving other actions", async () => {
   const requests = [];
+  const redirectedRequests = [];
+  const redirectSentinelPath = "/api/v1/close-pr-redirect-sentinel";
   let runStage = "pr_open";
   let nextReply = { status: 200, body: JSON.stringify(validUpdated()) };
 
@@ -411,6 +413,12 @@ test("tools.mjs end-to-end validates update_branch and close_pr over stubbed tra
         headers: req.headers,
         body,
       });
+      if (req.url === redirectSentinelPath) {
+        redirectedRequests.push({ method: req.method, url: req.url, headers: req.headers, body });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, sentinel: true }));
+        return;
+      }
       if (req.method === "GET" && req.url === `/api/v1/runs/${runId}/pr-status`) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ id: runId, head, stage: runStage }));
@@ -424,7 +432,23 @@ test("tools.mjs end-to-end validates update_branch and close_pr over stubbed tra
       if (req.method === "POST" && req.url === "/api/v1/rpc") {
         if (body?.action === "update_branch" || body?.action === "close_pr") {
           if (nextReply.disconnect) return res.destroy();
-          res.writeHead(nextReply.status, { "Content-Type": "application/json" });
+          if (nextReply.partialBody !== undefined) {
+            const { socket } = req;
+            const partial = nextReply.partialBody;
+            const headers = { "Content-Type": "application/json" };
+            if (nextReply.chunked) {
+              headers["Transfer-Encoding"] = "chunked";
+            } else {
+              headers["Content-Length"] = String(Buffer.byteLength(partial) + 64);
+            }
+            res.writeHead(nextReply.status ?? 200, headers);
+            res.write(partial, () => socket.end());
+            return;
+          }
+          res.writeHead(nextReply.status, {
+            "Content-Type": "application/json",
+            ...(nextReply.headers ?? {}),
+          });
           res.end(nextReply.body);
           return;
         }
@@ -594,6 +618,51 @@ test("tools.mjs end-to-end validates update_branch and close_pr over stubbed tra
           assert.match(failed.content[0].text, /unconfirmed.*run_pr/);
           assert.doesNotMatch(failed.content[0].text, /RAW_BODY_LEAK|order-up-secret-token-test/);
           assert.equal(requests.length, before + 1);
+        }
+
+        // HTTP 200 headers followed by a partial body and premature EOF must
+        // fail closed through boundedText's catch without retrying or leaking.
+        const partialLeak = `{"ok":true,"action":"close_pr","secret":"RAW_BODY_LEAK_PARTIAL","token":"${apiToken}"`;
+        for (const reply of [
+          { status: 200, partialBody: partialLeak, chunked: false },
+          { status: 200, partialBody: partialLeak, chunked: true },
+        ]) {
+          nextReply = reply;
+          const before = requests.length;
+          const failed = await close([runId, head]);
+          assert.equal(failed.isError, true);
+          assert.match(failed.content[0].text, /unconfirmed.*run_pr.*Do not repeat the write/);
+          assert.doesNotMatch(
+            failed.content[0].text,
+            /RAW_BODY_LEAK|order-up-secret-token-test|terminated|UND_ERR_SOCKET/,
+          );
+          assert.deepEqual(
+            requests.slice(before).map(req => [req.method, req.url, req.body]),
+            [["POST", "/api/v1/rpc", { action: "close_pr", run_id: runId, head }]],
+          );
+          assert.equal(redirectedRequests.length, 0);
+        }
+
+        // HTTP 307/308 redirects must fail closed without replaying POST to Location.
+        for (const status of [307, 308]) {
+          nextReply = {
+            status,
+            headers: { Location: redirectSentinelPath },
+            body: JSON.stringify({ error: `RAW_BODY_LEAK_REDIRECT_${status}`, token: apiToken }),
+          };
+          const before = requests.length;
+          const failed = await close([runId, head]);
+          assert.equal(failed.isError, true);
+          assert.match(failed.content[0].text, /unconfirmed.*run_pr.*Do not repeat the write/);
+          assert.doesNotMatch(
+            failed.content[0].text,
+            /RAW_BODY_LEAK|order-up-secret-token-test|close-pr-redirect-sentinel|redirect/i,
+          );
+          assert.deepEqual(
+            requests.slice(before).map(req => [req.method, req.url, req.body]),
+            [["POST", "/api/v1/rpc", { action: "close_pr", run_id: runId, head }]],
+          );
+          assert.equal(redirectedRequests.length, 0);
         }
 
         // A lost response can leave reconciliation pending. A read of the same
