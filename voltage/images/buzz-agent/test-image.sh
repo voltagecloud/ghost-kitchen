@@ -16,6 +16,23 @@ docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/te
 docker run --rm -i --network none --user 0:0 --tmpfs /run --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-bridge.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-source.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-workflow.py"
+# Verify the installed buzz-job-git can load the packaged workflow_publisher.py
+# helper under isolated Python (-I) with no network, credentials, or publishing.
+docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - <<'PY'
+import runpy
+from pathlib import Path
+
+job_git_path = Path("/usr/local/bin/buzz-job-git")
+helper_path = Path("/usr/local/bin/workflow_publisher.py")
+assert job_git_path.is_file(), f"missing {job_git_path}"
+assert helper_path.is_file(), f"missing {helper_path}"
+lib = runpy.run_path(str(job_git_path))
+wp = lib["_load_workflow_publisher"]()
+assert Path(wp.__file__).resolve() == helper_path.resolve(), wp.__file__
+assert wp.PURPOSE_V2 == "buzz:workflow-draft:v2"
+assert callable(wp.validate_v2_authorization)
+assert callable(wp.TrustedWorkflowPublisher)
+PY
 python3 -I "$HERE/test-workflow-proposals.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-parent-pr.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-reliability.py"

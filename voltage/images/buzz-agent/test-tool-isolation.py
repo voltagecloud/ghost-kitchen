@@ -236,6 +236,81 @@ class ToolIsolation(unittest.TestCase):
                         profile.start_job_git(record, events(run_a), policy)
                     spawn.assert_not_called()
 
+    def test_workflow_draft_stays_disabled_until_trusted_integration(self):
+        profile = load('agent_profile', 'profile.py')
+        controller = 'c' * 64
+        dev_owner = 'a' * 64
+        run = '12345678-abcd-1234-abcd-123456789012'
+        now = int(__import__('time').time())
+        grant_exp = now + 3600
+        fields = f'v=1&kitchen=k&run={run}&session=s&attempt=1&projects=p&exp={grant_exp}'
+        events = dict(BUZZ_JOB_EVENT_OWNER=controller,
+                      BUZZ_JOB_EVENT_SCOPE=json.dumps(dict(project='p', kitchen='k', run=run, session='s', attempt='1')),
+                      BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+                      BUZZ_JOB_EVENT_GRANT=json.dumps(['scope', controller, fields, 'sig']))
+        record = dict(developer='fixture', owner_pubkey=dev_owner, git={},
+                      github={'token': 'fixture-value'}, models={'other': 'private'})
+        policy = Path(self.dir.name) / 'workflow-disabled-pin.json'
+        base_project = dict(repository='org/project', base='main')
+        publish_policy = dict(base='d' * 40, protected_paths=['.github/', 'AGENTS.md'])
+        candidate_scope = dict(
+            repository='org/project', base_ref='main', base='d' * 40,
+            path='.github/workflows/ci.yml', content_sha256='e' * 64,
+            run=run, branch='order-up/pa-12345678-12345678',
+            owner=dev_owner, expires=now + 1800, merge_mode='human_manual',
+        )
+
+        def write_policy(project_entry):
+            policy.write_text(json.dumps({'fixture': dict(controller=controller, projects={'p': project_entry})}))
+
+        write_policy(base_project)
+        with patch.object(profile.os.path, 'ismount', return_value=True), \
+                patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock',
+                                        'ORDER_UP_PUBLISH_POLICY': json.dumps(publish_policy),
+                                        'ORDER_UP_WORKFLOW_DRAFT': json.dumps(candidate_scope),
+                                        'BUZZ_JOB_WORKFLOW_DRAFT': json.dumps(candidate_scope),
+                                        'ORDER_UP_WORKFLOW_PROPOSAL': json.dumps({'enabled': True}),
+                                        'BUZZ_JOB_WORKFLOW_PROPOSAL': json.dumps({'enabled': True})}):
+            # Default project policy keeps both workflow_draft and workflow_proposal off
+            # even when untrusted environment variables attempt to enable them.
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertNotIn('workflow_draft', launch)
+                self.assertNotIn('workflow_proposal', launch)
+
+            # Explicit disabled opt-in keeps both off on ordinary jobs.
+            write_policy(dict(base_project, workflow_draft={'enabled': False},
+                              workflow_proposal={'enabled': False}))
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertNotIn('workflow_draft', launch)
+                self.assertNotIn('workflow_proposal', launch)
+
+            # Without trusted operator opt-in, a workflow draft event fails closed before spawning.
+            wf_events = dict(events, BUZZ_JOB_EVENT_WORKFLOW_DRAFT=json.dumps(candidate_scope))
+            for denied_project in (base_project, dict(base_project, workflow_draft={'enabled': False})):
+                write_policy(denied_project)
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, wf_events, policy)
+                    spawn.assert_not_called()
+
+            # Smuggling workflow_draft or workflow_proposal through ORDER_UP_PUBLISH_POLICY fails closed.
+            write_policy(base_project)
+            for smuggled in (
+                dict(publish_policy, workflow_draft=candidate_scope),
+                dict(publish_policy, workflow_proposal={'enabled': True}),
+            ):
+                with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps(smuggled)}), \
+                        patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, events, policy)
+                    spawn.assert_not_called()
+
     def test_workflow_draft_default_deny_and_ordinary_jobs(self):
         profile = load('agent_profile', 'profile.py')
         controller = 'c' * 64
