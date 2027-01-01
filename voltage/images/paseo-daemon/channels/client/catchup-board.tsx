@@ -14,10 +14,13 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import type { ActivitySnapshot, InboxSnapshot } from "../shared/contracts";
 import {
   BUCKET_META,
+  CATCHUP_AGING_THRESHOLDS,
   type CatchupBucket as Bucket,
   EXPEDITER_SCOPE_LINE,
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
+  deriveCardTiming,
+  formatDurationCompact,
   groupCatchupCards,
   hasBlockingBlock,
   normalizedThreadKey,
@@ -139,18 +142,38 @@ function CardButton({
   );
 }
 
+function isDuplicateSourceTimestamp(
+  sourceTimestamp: string | null | undefined,
+  visibleTimingLabel: string | null | undefined,
+): boolean {
+  const src = (sourceTimestamp ?? "").trim().toLowerCase();
+  const vis = (visibleTimingLabel ?? "").trim().toLowerCase();
+  if (!src || !vis) return false;
+  if (src === vis) return true;
+  const waitMatch = /(?:^|·\s*)waiting\s+(now|<1m|\d+[mhd])$/.exec(vis);
+  if (!waitMatch) return false;
+  const waitDur = waitMatch[1];
+  return waitDur === "now" || waitDur === "<1m" ? src === "now" : src === `${waitDur} ago`;
+}
+
 function SourceOfTruthBox({
   source,
   cardPrUrl,
+  visibleTimingLabel,
   c,
   onOpenUrl,
 }: {
   source: CatchupSourceContext;
   cardPrUrl: string | null;
+  visibleTimingLabel?: string | null;
   c: Colors;
   onOpenUrl: (url: string) => void;
 }) {
-  const meta = [source.label, source.author, source.timestamp].filter(Boolean).join(" · ");
+  const dedupedTimestamp =
+    source.timestamp && !isDuplicateSourceTimestamp(source.timestamp, visibleTimingLabel)
+      ? source.timestamp
+      : null;
+  const meta = [source.label, source.author, dedupedTimestamp].filter(Boolean).join(" · ");
   const showSourceLink = Boolean(source.url && source.url !== cardPrUrl);
   return (
     <View
@@ -412,9 +435,11 @@ function CatchupBlockList({
 
 function CatchupCardView({
   card,
+  nowMs,
   compact,
   showContainer,
   busyKeys,
+  catchupUnavailable,
   runOpener,
   c,
   onOpen,
@@ -424,9 +449,11 @@ function CatchupCardView({
   onOpenUrl,
 }: {
   card: Card;
+  nowMs: number;
   compact: boolean;
   showContainer: boolean;
   busyKeys: ReadonlySet<string>;
+  catchupUnavailable: boolean;
   runOpener?: BoardRunOpener | null;
   c: Colors;
   onOpen: (card: Card) => void;
@@ -436,13 +463,29 @@ function CatchupCardView({
   onOpenUrl: (url: string) => void;
 }) {
   const accent = toneColor(card.statusTone, c);
+  const timing = deriveCardTiming(card, nowMs);
+  const timingLabel = timing.label ?? card.ageText;
+  const timingColor =
+    timing.agingTier === "overdue"
+      ? c.statusDanger
+      : timing.agingTier === "warming" || timing.agingTier === "stalled"
+        ? c.statusWarning
+        : c.foregroundMuted;
+  const cardBorderColor =
+    timing.agingTier === "overdue"
+      ? c.statusDanger
+      : timing.agingTier === "warming" || timing.agingTier === "stalled"
+        ? c.statusWarning
+        : c.border;
   const borderLeftColor =
     card.bucket === "needs_you"
       ? accent
       : card.bucket === "ready_to_check"
         ? c.statusWarning
         : card.bucket === "in_progress"
-          ? c.accent
+          ? timing.isStalled
+            ? c.statusWarning
+            : c.accent
           : c.statusSuccess;
   const busy = busyKeys.has(card.key);
   const actorColor =
@@ -469,14 +512,14 @@ function CatchupCardView({
         backgroundColor: c.surface1,
         borderRadius: 10,
         borderWidth: 1,
-        borderColor: c.border,
+        borderColor: cardBorderColor,
         borderLeftWidth: 4,
         borderLeftColor,
         padding: compact ? 12 : 11,
         marginBottom: 8,
       }}
     >
-      {/* Row 1: Unseen dot + Persona/Station + Channel/Project + Age */}
+      {/* Row 1: Unseen dot + Persona/Station + Channel/Project + Process-vs-Wait Timing */}
       <View
         style={{
           flexDirection: "row",
@@ -541,9 +584,22 @@ function CatchupCardView({
             </Text>
           )}
         </View>
-        {!!card.ageText && (
-          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-            {card.ageText}
+        {!!timingLabel && (
+          <Text
+            testID="gk-catchup-card-timing"
+            style={{
+              color: timingColor,
+              fontSize: 11,
+              fontWeight:
+                timing.agingTier === "overdue" ||
+                timing.agingTier === "warming" ||
+                timing.agingTier === "stalled"
+                  ? "700"
+                  : "500",
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {timingLabel}
           </Text>
         )}
       </View>
@@ -569,11 +625,41 @@ function CatchupCardView({
         {card.newResult ? "New result · " : ""}{card.statusLine}
       </Text>
 
+      {/* Optional 2px Value-Stream hairline bar only when human wait exceeds explicit work duration */}
+      {timing.waitRatio !== null && (
+        <View
+          testID="gk-catchup-timing-bar"
+          accessible={false}
+          style={{
+            flexDirection: "row",
+            height: 2,
+            borderRadius: 1,
+            overflow: "hidden",
+            backgroundColor: c.surface2,
+            marginTop: 5,
+          }}
+        >
+          <View
+            style={{
+              flex: Math.max(0.05, 1 - timing.waitRatio),
+              backgroundColor: c.accent,
+            }}
+          />
+          <View
+            style={{
+              flex: Math.max(0.05, timing.waitRatio),
+              backgroundColor: timing.agingTier === "overdue" ? c.statusDanger : c.statusWarning,
+            }}
+          />
+        </View>
+      )}
+
       {/* Row 4: Inline Source of Truth OR 1-2 line delta / receipt */}
       {sourceOfTruth ? (
         <SourceOfTruthBox
           source={sourceOfTruth}
           cardPrUrl={card.prUrl}
+          visibleTimingLabel={timingLabel}
           c={c}
           onOpenUrl={onOpenUrl}
         />
@@ -632,7 +718,7 @@ function CatchupCardView({
           <CardButton
             label={busy ? "Saving…" : "✓ Checked"}
             tone="success"
-            disabled={busy}
+            disabled={busy || catchupUnavailable}
             c={c}
             a11y={`Mark ${card.title} checked`}
             onPress={() => onCheck(card)}
@@ -642,7 +728,7 @@ function CatchupCardView({
           <CardButton
             label={busy ? "Saving…" : "Reopen"}
             tone="subtle"
-            disabled={busy}
+            disabled={busy || catchupUnavailable}
             c={c}
             a11y={`Move ${card.title} back to Ready to check`}
             onPress={() => onUncheck(card)}
@@ -707,8 +793,10 @@ function CardList({ cards, c, render }: {
 function DesktopColumns({
   buckets,
   lane,
+  nowMs,
   showContainer,
   busyKeys,
+  catchupUnavailable,
   runOpeners,
   c,
   onOpen,
@@ -719,8 +807,10 @@ function DesktopColumns({
 }: {
   buckets: readonly Bucket[];
   lane: Lane;
+  nowMs: number;
   showContainer: boolean;
   busyKeys: ReadonlySet<string>;
+  catchupUnavailable: boolean;
   runOpeners: ReadonlyMap<string, BoardRunOpener>;
   c: Colors;
   onOpen: (card: Card) => void;
@@ -787,9 +877,11 @@ function DesktopColumns({
                 <CatchupCardView
                   key={card.key}
                   card={card}
+                  nowMs={nowMs}
                   compact={false}
                   showContainer={showContainer}
                   busyKeys={busyKeys}
+                  catchupUnavailable={catchupUnavailable}
                   runOpener={
                     card.channel && card.root
                       ? runOpeners.get(normalizedThreadKey(card.channel, card.root)) ?? null
@@ -894,12 +986,26 @@ export function contributeCatchupBoard(
       [model.cards, effectiveGroupBy],
     );
 
-    const handleCheck = useCallback((card: Card) => {
-      void store.check(card);
-    }, []);
+    const catchupUnavailable = state.loadError !== null;
 
-    const handleUncheck = useCallback((card: Card) => {
-      void store.uncheck(card);
+    const handleCheck = useCallback(
+      (card: Card) => {
+        if (catchupUnavailable) return;
+        void store.check(card);
+      },
+      [catchupUnavailable],
+    );
+
+    const handleUncheck = useCallback(
+      (card: Card) => {
+        if (catchupUnavailable) return;
+        void store.uncheck(card);
+      },
+      [catchupUnavailable],
+    );
+
+    const handleRetryState = useCallback(() => {
+      void store.refresh();
     }, []);
 
     const handleOpen = useCallback(
@@ -954,14 +1060,92 @@ export function contributeCatchupBoard(
           ? "live"
           : "stale";
     const combinedHealth: "loading" | "error" | "stale" | "live" =
-      model.feedHealth === "error" || inboxHealth === "error" || Boolean(state.error)
+      model.feedHealth === "error" ||
+      inboxHealth === "error" ||
+      Boolean(state.error) ||
+      state.loadError !== null
         ? "error"
         : model.feedHealth === "stale" || inboxHealth === "stale"
           ? "stale"
-          : model.feedHealth === "loading" || inboxHealth === "loading"
+          : model.feedHealth === "loading" || inboxHealth === "loading" || !state.loaded
             ? "loading"
             : "live";
     const verifiedEmpty = model.cards.length === 0 && combinedHealth === "live";
+
+    const andonPulse = useMemo(() => {
+      const parts: string[] = [];
+      if (model.stoppedCount > 0) parts.push(`${model.stoppedCount} stopped`);
+      if (model.stalledActiveCount > 0) parts.push(`${model.stalledActiveCount} quiet >20m`);
+      if (model.oldestWaiting) {
+        parts.push(`oldest waiting ${formatDurationCompact(model.oldestWaiting.waitMs)}`);
+      } else if (model.waitingCount > 0 && model.stoppedCount === 0) {
+        if (model.counts.needs_you > 0 && model.counts.ready_to_check === 0) {
+          parts.push(`${model.counts.needs_you} needs you`);
+        } else if (model.counts.ready_to_check > 0 && model.counts.needs_you === 0) {
+          parts.push(`${model.counts.ready_to_check} ready to check`);
+        } else {
+          parts.push(`${model.waitingCount} waiting`);
+        }
+      }
+      if (parts.length > 0) {
+        const needsYouAged =
+          typeof model.oldestNeedsYouWaitMs === "number" &&
+          model.oldestNeedsYouWaitMs >= CATCHUP_AGING_THRESHOLDS.needsYouWarmingMs;
+        const readyAged =
+          typeof model.oldestReadyWaitMs === "number" &&
+          model.oldestReadyWaitMs >= CATCHUP_AGING_THRESHOLDS.readyWarmingMs;
+        const tone =
+          model.stoppedCount > 0
+            ? c.statusDanger
+            : model.stalledActiveCount > 0 || needsYouAged || readyAged
+              ? c.statusWarning
+              : c.foregroundMuted;
+        const abnormal =
+          model.stoppedCount > 0 ||
+          model.stalledActiveCount > 0 ||
+          needsYouAged ||
+          readyAged;
+        return { text: parts.join(" · "), color: tone, abnormal };
+      }
+      if (model.counts.in_progress > 0) {
+        return {
+          text: `${model.counts.in_progress} in progress`,
+          color: c.foregroundMuted,
+          abnormal: false,
+        };
+      }
+      if (
+        combinedHealth === "live" &&
+        state.loaded &&
+        model.waitingCount === 0 &&
+        model.counts.done_today > 0
+      ) {
+        // Neutral done count (never "All checked"): ordinary completions can be uncheckable
+        // and `New result` cards may remain unseen.
+        return {
+          text: `${model.counts.done_today} done today`,
+          color: c.foregroundMuted,
+          abnormal: false,
+        };
+      }
+      return { text: null as string | null, color: c.foregroundMuted, abnormal: false };
+    }, [
+      combinedHealth,
+      state.loaded,
+      model.stoppedCount,
+      model.waitingCount,
+      model.stalledActiveCount,
+      model.oldestWaiting,
+      model.oldestNeedsYouWaitMs,
+      model.oldestReadyWaitMs,
+      model.counts.needs_you,
+      model.counts.ready_to_check,
+      model.counts.in_progress,
+      model.counts.done_today,
+      c.statusDanger,
+      c.statusWarning,
+      c.foregroundMuted,
+    ]);
 
     return (
       <ScrollView
@@ -1168,6 +1352,57 @@ export function contributeCatchupBoard(
             </Text>
           )}
 
+          {state.loadError !== null && (
+            <View
+              testID="gk-catchup-error-banner"
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                backgroundColor: c.surface1,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: c.statusWarning,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                marginBottom: 8,
+              }}
+            >
+              <Text
+                accessibilityRole="alert"
+                style={{
+                  color: c.statusWarning,
+                  fontSize: 12.5,
+                  flexShrink: 1,
+                  marginRight: 8,
+                }}
+              >
+                {state.loadError}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Retry loading catch-up state"
+                onPress={handleRetryState}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  minWidth: 44,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: c.statusWarning,
+                  opacity: pressed ? 0.72 : 1,
+                })}
+              >
+                <Text style={{ color: c.statusWarning, fontSize: 12, fontWeight: "700" }}>
+                  Retry
+                </Text>
+              </Pressable>
+            </View>
+          )}
+
           {state.error && (
             <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, marginBottom: 8 }}>
               {state.error}
@@ -1185,50 +1420,74 @@ export function contributeCatchupBoard(
             }}
           >
             {layout.compact ? (
-              <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                {phonePills.map((pill) => {
-                  const selected = phoneFilter === pill.id;
-                  return (
-                    <Pressable
-                      key={pill.id}
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected }}
-                      accessibilityLabel={`${pill.label}, ${pill.count}`}
-                      onPress={() => setPhoneFilter(pill.id)}
-                      style={({ pressed }) => ({
-                        minHeight: 44,
-                        justifyContent: "center",
-                        paddingHorizontal: 11,
-                        borderRadius: 8,
-                        borderWidth: 1,
-                        borderColor: selected ? c.accent : c.border,
-                        backgroundColor: selected ? c.surface2 : c.surface1,
-                        marginRight: 6,
-                        marginBottom: 6,
-                        opacity: pressed ? 0.72 : 1,
-                      })}
-                    >
-                      <Text
-                        accessible={false}
-                        style={{
-                          color: selected ? c.foreground : c.foregroundMuted,
-                          fontSize: 12.5,
-                          fontWeight: selected ? "700" : "600",
-                          fontVariant: ["tabular-nums"],
-                        }}
+              <View style={{ flexShrink: 1 }}>
+                <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                  {phonePills.map((pill) => {
+                    const selected = phoneFilter === pill.id;
+                    return (
+                      <Pressable
+                        key={pill.id}
+                        accessibilityRole="tab"
+                        accessibilityState={{ selected }}
+                        accessibilityLabel={`${pill.label}, ${pill.count}`}
+                        onPress={() => setPhoneFilter(pill.id)}
+                        style={({ pressed }) => ({
+                          minHeight: 44,
+                          justifyContent: "center",
+                          paddingHorizontal: 11,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: selected ? c.accent : c.border,
+                          backgroundColor: selected ? c.surface2 : c.surface1,
+                          marginRight: 6,
+                          marginBottom: 6,
+                          opacity: pressed ? 0.72 : 1,
+                        })}
                       >
-                        {pill.label} {pill.count}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
+                        <Text
+                          accessible={false}
+                          style={{
+                            color: selected ? c.foreground : c.foregroundMuted,
+                            fontSize: 12.5,
+                            fontWeight: selected ? "700" : "600",
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {pill.label} {pill.count}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                {andonPulse.abnormal && andonPulse.text && (
+                  <Text
+                    testID="gk-catchup-mobile-pulse"
+                    style={{
+                      color: andonPulse.color,
+                      fontSize: 11.5,
+                      fontWeight: "700",
+                      fontVariant: ["tabular-nums"],
+                      marginBottom: 4,
+                    }}
+                  >
+                    {andonPulse.text}
+                  </Text>
+                )}
               </View>
-            ) : (
-              <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-                {model.buckets.map((id) =>
-                  `${model.counts[id]} ${id === "in_progress" ? "working" : BUCKET_META[id].label.toLowerCase()}`
-                ).join(" · ")}
+            ) : andonPulse.text ? (
+              <Text
+                testID="gk-catchup-andon-pulse"
+                style={{
+                  color: andonPulse.color,
+                  fontSize: 12,
+                  fontWeight: "700",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {andonPulse.text}
               </Text>
+            ) : (
+              <View />
             )}
 
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
@@ -1357,9 +1616,11 @@ export function contributeCatchupBoard(
                       <CatchupCardView
                         key={card.key}
                         card={card}
+                        nowMs={model.nowMs}
                         compact
                         showContainer={showContainer}
                         busyKeys={state.busyKeys}
+                        catchupUnavailable={catchupUnavailable}
                         runOpener={
                           card.channel && card.root
                             ? runOpeners.get(normalizedThreadKey(card.channel, card.root)) ?? null
@@ -1377,8 +1638,10 @@ export function contributeCatchupBoard(
                     <DesktopColumns
                       buckets={model.buckets}
                       lane={lane}
+                      nowMs={model.nowMs}
                       showContainer={showContainer}
                       busyKeys={state.busyKeys}
+                      catchupUnavailable={catchupUnavailable}
                       runOpeners={runOpeners}
                       c={c}
                       onOpen={handleOpen}

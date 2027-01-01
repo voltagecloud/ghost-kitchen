@@ -11,7 +11,12 @@ import { fileURLToPath } from "node:url";
 import { createActivity } from "./channels/server/activity.mjs";
 import { createLinkedRuns } from "./channels/server/linked-runs.mjs";
 import { createCatchupStore } from "./channels/server/catchup.mjs";
-import { buildGhostKitchenCatchupBoard, scopedThreadCheckKey } from "./channels/shared/catchup-board.mjs";
+import {
+  buildGhostKitchenCatchupBoard,
+  cleanReceiptText,
+  deriveCardTiming,
+  scopedThreadCheckKey,
+} from "./channels/shared/catchup-board.mjs";
 
 const prefix = process.env.PASEO_TEST_PREFIX;
 assert.ok(prefix, "Set PASEO_TEST_PREFIX to a directory with esbuild, react, react-test-renderer, and zod");
@@ -846,7 +851,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
       });
     });
     assert.match(textContent(tree2.toJSON()), /Older budget approval/);
-    assert.match(textContent(tree2.toJSON()), /1 needs you/);
+    assert.match(textContent(tree2.toJSON()), /NEEDS YOU1/);
 
     // Stale activity feed with 0 cards -> "Channel activity is stale", never "All caught up".
     await act(async () => {
@@ -949,8 +954,8 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
     await act(async () => { reopenBtnA.props.onPress(); });
     // Serialized per key: uncheck#1 must NOT fire before check#1 settles!
     assert.deepEqual(rpcOrder, ["check#1"]);
-    assert.match(textContent(treeA.toJSON()), /2 ready to check/);
-    assert.match(textContent(treeA.toJSON()), /0 done today/);
+    assert.match(textContent(treeA.toJSON()), /READY TO CHECK2/);
+    assert.match(textContent(treeA.toJSON()), /DONE TODAY0/);
 
     // check#1 resolves -> MUST NOT flip Card A back to Done, and now uncheck#1 fires!
     await act(async () => {
@@ -959,16 +964,16 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
       await Promise.resolve();
     });
     assert.deepEqual(rpcOrder, ["check#1", "uncheck#1"]);
-    assert.match(textContent(treeA.toJSON()), /2 ready to check/);
-    assert.match(textContent(treeA.toJSON()), /0 done today/);
+    assert.match(textContent(treeA.toJSON()), /READY TO CHECK2/);
+    assert.match(textContent(treeA.toJSON()), /DONE TODAY0/);
 
     // uncheck#1 resolves -> Card A stays unchecked in Ready to check!
     await act(async () => {
       uncheck1.resolve({ key: keyA, removed: true });
       await Promise.resolve();
     });
-    assert.match(textContent(treeA.toJSON()), /2 ready to check/);
-    assert.match(textContent(treeA.toJSON()), /0 done today/);
+    assert.match(textContent(treeA.toJSON()), /READY TO CHECK2/);
+    assert.match(textContent(treeA.toJSON()), /DONE TODAY0/);
 
     // Now test rollback: check#2 commits on server, then queued uncheck#2 rejects -> UI rolls back to Done 1 with error!
     const checkBtnA2 = treeA.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Mark Card A checked");
@@ -986,7 +991,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
       await Promise.resolve();
     });
     assert.match(textContent(treeA.toJSON()), /Reopen failed on server/);
-    assert.match(textContent(treeA.toJSON()), /1 done today/);
+    assert.match(textContent(treeA.toJSON()), /DONE TODAY1/);
   } finally {
     if (treeA) await act(async () => { treeA.unmount(); });
     stopA();
@@ -1063,8 +1068,8 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
     });
     assert.deepEqual(openedAgents, ["ag-B"]);
     assert.deepEqual(autoCheckedRoots, [hex(2)]);
-    assert.match(textContent(treeB.toJSON()), /1 ready to check/);
-    assert.match(textContent(treeB.toJSON()), /1 done today/);
+    assert.match(textContent(treeB.toJSON()), /READY TO CHECK1/);
+    assert.match(textContent(treeB.toJSON()), /DONE TODAY1/);
 
     // Async rejection from navigation.openAgent on Card A -> shows error, never checks Card A!
     rejectNavAsync = true;
@@ -1077,7 +1082,7 @@ test("overlapping check/uncheck serialization and openThread navigation races", 
     });
     assert.deepEqual(autoCheckedRoots, [hex(2)]);
     assert.match(textContent(treeB.toJSON()), /Async nav rejected/);
-    assert.match(textContent(treeB.toJSON()), /1 ready to check/);
+    assert.match(textContent(treeB.toJSON()), /READY TO CHECK1/);
     assert.equal(keyB !== keyA, true);
   } finally {
     if (treeB) await act(async () => { treeB.unmount(); });
@@ -1622,7 +1627,9 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     const rendered = textContent(tree.toJSON());
     // Card A (viewer's decision) folds into Needs you with its verified question; Card B (otherViewer's decision)
     // stays in In progress and NEVER leaks SECRET_OTHER_VIEWER_QUESTION!
-    assert.match(rendered, /1 needs you · 1 working · 0 done today/);
+    assert.match(rendered, /1 stopped · oldest waiting/);
+    assert.match(rendered, /NEEDS YOU1/);
+    assert.match(rendered, /IN PROGRESS1/);
     assert.match(rendered, /Approve staging DB migration\?/);
     assert.doesNotMatch(rendered, /SECRET_OTHER_VIEWER_QUESTION/);
     assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 working");
@@ -1944,7 +1951,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     };
 
     await remount();
-    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /READY TO CHECK1/);
     assert.match(textContent(realTree.toJSON()), /PR #42 awaits review/);
 
     // Check the completed linked run -> persists cleanly through real store WITHOUT bouncing back!
@@ -1959,34 +1966,34 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     const persistedAfterCheck = await realStore.state();
     const persistedWm = persistedAfterCheck.watermarks[scopedThreadCheckKey(viewer, opsChannel, hex(1))];
     assert.match(persistedWm, /^review:[0-9a-f]{32}$/);
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
-    assert.match(textContent(realTree.toJSON()), /1 done today/);
+    assert.match(textContent(realTree.toJSON()), /READY TO CHECK0/);
+    assert.match(textContent(realTree.toJSON()), /DONE TODAY1/);
 
     // Fresh remount readback -> stays in Done today!
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
-    assert.match(textContent(realTree.toJSON()), /1 done today/);
+    assert.match(textContent(realTree.toJSON()), /READY TO CHECK0/);
+    assert.match(textContent(realTree.toJSON()), /DONE TODAY1/);
 
     // Temporary linked-read outage (`linkedBindings: null`) -> MUST NOT resurrect checked card!
     linkedOutage = true;
     await remount();
     assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i);
-    assert.match(textContent(realTree.toJSON()), /1 done today/);
+    assert.match(textContent(realTree.toJSON()), /DONE TODAY1/);
 
     // Linked read recovers with the EXACT SAME linked completion -> stays in Done today!
     linkedOutage = false;
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
-    assert.match(textContent(realTree.toJSON()), /1 done today/);
+    assert.match(textContent(realTree.toJSON()), /READY TO CHECK0/);
+    assert.match(textContent(realTree.toJSON()), /DONE TODAY1/);
 
     // Incidental updates cannot restore a checked review. A new head can.
     linkedCompletedIso = new Date((nowSecs - 60) * 1000).toISOString();
     linkedOutcomeText = "Follow-up verification succeeded";
     await remount();
-    assert.match(textContent(realTree.toJSON()), /0 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /READY TO CHECK0/);
     reviewHead = "b";
     await remount();
-    assert.match(textContent(realTree.toJSON()), /1 ready to check/);
+    assert.match(textContent(realTree.toJSON()), /READY TO CHECK1/);
     assert.match(textContent(realTree.toJSON()), /Follow-up verification succeeded/);
     linkedOutage = true;
     await remount();
@@ -2015,7 +2022,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     });
     await remount();
     assert.doesNotMatch(textContent(realTree.toJSON()), /ready to check/i, "unchanged Phase A checked thread must stay Done today");
-    assert.match(textContent(realTree.toJSON()), /1 done today/, "unchanged Phase A checked thread must stay Done today");
+    assert.match(textContent(realTree.toJSON()), /DONE TODAY1/, "unchanged Phase A checked thread must stay Done today");
     // A same-second event cannot establish a review.
     threadAct.channels[0].threads[0].lastAtRevision = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8";
     await remount();
@@ -2878,5 +2885,2544 @@ test("closed unmerged PR projects as cancelled in Done without exposing review o
   for (const card of model.byBucket.done_today) {
     assert.equal(card.driveState, "done");
     assert.doesNotMatch(card.statusLine, /^(Review|Decide on merge) PR #/);
+  }
+});
+
+function timedReviewFixture(activity, updatedAtByRoot = {}, head = "a") {
+  const base = reviewFixture(activity, head);
+  return {
+    ...base,
+    linkedBindings: base.linkedBindings.map((binding) =>
+      Object.hasOwn(updatedAtByRoot, binding.root)
+        ? { ...binding, updatedAt: updatedAtByRoot[binding.root] }
+        : binding,
+    ),
+  };
+}
+
+test("client rendering: Andon pulse, Process-vs-Wait timing, and catchup loadError disables ✓ Checked until Retry succeeds", { timeout: 10_000 }, async () => {
+  let failState = true;
+  let stateCalls = 0;
+  let checkCalls = 0;
+  const agingRoot = hex(501);
+  const agingActivity = {
+    status: "live",
+    marker: { epoch: "ep-1", sequence: 2 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You"],
+        threads: [
+          {
+            root: agingRoot,
+            messages: 2,
+            people: ["You", "Forger"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            startedAt: nowSecs - (3 * 3600 + 15 * 60),
+            lastAt: nowSecs - 3 * 3600,
+            lastAuthor: hex(101),
+            lastPreview: "PR ready 3h ago",
+            rootPreview: "Aging review PR",
+            agents: [
+              {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                reason: "",
+                source: "summary",
+                at: nowSecs - 3 * 3600,
+                text: "PR ready for review.",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const agingLinked = timedReviewFixture(agingActivity, {
+    [agingRoot]: new Date(nowMs - 3 * 3600_000).toISOString(),
+  });
+  const tokens = reviewTokens(agingActivity);
+
+  const screens = new Map();
+  const client = {
+    addScreen(entry) {
+      screens.set(entry.id, entry);
+      return () => screens.delete(entry.id);
+    },
+    addSidebarHeaderItem() {
+      return () => {};
+    },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        stateCalls += 1;
+        if (failState) return Promise.reject(new Error("Catchup state offline"));
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      if (contract.name === "channels.catchup.check") {
+        checkCalls += 1;
+        const key = scopedThreadCheckKey(viewer, opsChannel, agingRoot);
+        return Promise.resolve({ key, checkedAtMs: (nowSecs - 3 * 3600) * 1000, watermarkId: tokens[key] });
+      }
+      if (contract.name === "thread.open") {
+        return Promise.resolve({ agentId: "ag-501" });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  const stop = contributeCatchupBoard(client, () => agingActivity, () => inboxLive, () => agingLinked);
+
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: () => {} },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    // 1. Desktop Andon pulse + honest waiting timing (no fake work/split bar from thread root startedAt).
+    const pulseNodes = tree.root.findAllByProps({ testID: "gk-catchup-andon-pulse" });
+    assert.equal(pulseNodes.length, 1);
+    assert.match(textContent(pulseNodes[0]), /oldest waiting 3h/);
+    const timingNodes = tree.root.findAllByProps({ testID: "gk-catchup-card-timing" });
+    assert.equal(timingNodes.length, 1);
+    assert.equal(textContent(timingNodes[0]), "waiting 3h");
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-timing-bar" }).length, 0);
+
+    // 2. When initial catchup.state fails (`loadError` !== null), error banner shows Retry and ✓ Checked is disabled.
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-error-banner" }).length, 1);
+    const checkBtnDisabled = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Mark Aging review PR checked");
+    assert.ok(checkBtnDisabled);
+    assert.equal(checkBtnDisabled.props.disabled, true);
+    await act(async () => {
+      checkBtnDisabled.props.onPress();
+      await Promise.resolve();
+    });
+    assert.equal(checkCalls, 0, "✓ Checked must not fire RPC while catch-up state load failed");
+
+    // 2b. Opening the thread while initial catchup.state failed MUST NOT auto-check or clear the loadError banner!
+    const openBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open thread for Aging review PR");
+    assert.ok(openBtn);
+    await act(async () => {
+      openBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(checkCalls, 0, "openThread must not auto-check while catch-up state load failed");
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-error-banner" }).length, 1, "loadError banner stays visible after openThread");
+
+    // 3. Tapping Retry refreshes catchup.state, clears the banner, and re-enables ✓ Checked!
+    failState = false;
+    const retryBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Retry loading catch-up state");
+    assert.ok(retryBtn);
+    await act(async () => {
+      retryBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(stateCalls, 2);
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-error-banner" }).length, 0);
+    const checkBtnEnabled = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Mark Aging review PR checked");
+    assert.equal(checkBtnEnabled?.props.disabled, false);
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+});
+
+test("mid-session poll failure blocks Checked, Reopen, and delayed Open auto-ack across failure+Retry (preserving navigation) until Retry succeeds", { timeout: 10_000 }, async () => {
+  const readyRoot = hex(511);
+  const doneRoot = hex(512);
+  const doneKey = scopedThreadCheckKey(viewer, opsChannel, doneRoot);
+  const readyKey = scopedThreadCheckKey(viewer, opsChannel, readyRoot);
+  const doneAtMs = (nowSecs - 600) * 1000;
+
+  let failState = false;
+  let stateCalls = 0;
+  let checkCalls = 0;
+  let uncheckCalls = 0;
+  let openCalls = 0;
+  let deferredOpen = null;
+  const openedAgents = [];
+
+  const snap = {
+    status: "live",
+    marker: { epoch: "ep-1", sequence: 3 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You"],
+        threads: [
+          {
+            root: readyRoot,
+            messages: 2,
+            people: ["You", "Forger"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: nowSecs - 1800,
+            lastAuthor: hex(101),
+            lastPreview: "Ready item waiting",
+            rootPreview: "Ready item",
+            agents: [
+              {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                reason: "",
+                source: "summary",
+                at: nowSecs - 1800,
+                text: "Finished ready item.",
+              },
+            ],
+          },
+          {
+            root: doneRoot,
+            messages: 2,
+            people: ["You", "Forger"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: nowSecs - 600,
+            lastAuthor: hex(101),
+            lastPreview: "Already checked item",
+            rootPreview: "Done item",
+            agents: [
+              {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                reason: "",
+                source: "summary",
+                at: nowSecs - 600,
+                text: "Done item summary.",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const snapLinked = timedReviewFixture(snap, {
+    [readyRoot]: new Date(nowMs - 1800_000).toISOString(),
+    [doneRoot]: new Date(doneAtMs).toISOString(),
+  });
+  const tokens = reviewTokens(snap);
+
+  // Capture the store's poll callback so we can deterministically trigger a mid-session poll failure.
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const pollCallbacks = [];
+  globalThis.setInterval = (fn) => {
+    pollCallbacks.push(fn);
+    return pollCallbacks.length;
+  };
+  globalThis.clearInterval = () => {};
+
+  const screens = new Map();
+  const client = {
+    addScreen(entry) {
+      screens.set(entry.id, entry);
+      return () => screens.delete(entry.id);
+    },
+    addSidebarHeaderItem() {
+      return () => {};
+    },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        stateCalls += 1;
+        if (failState) {
+          return Promise.reject(
+            new Error(`Poll failed \u202e token=supersecret123 ${"detail ".repeat(40)}`),
+          );
+        }
+        return Promise.resolve({
+          checked: { [doneKey]: doneAtMs },
+          watermarks: { [doneKey]: tokens[doneKey] },
+          updatedAt: nowMs,
+          orderUp: null,
+        });
+      }
+      if (contract.name === "channels.catchup.check") {
+        checkCalls += 1;
+        return Promise.resolve({ key: readyKey, checkedAtMs: (nowSecs - 1800) * 1000, watermarkId: tokens[readyKey] });
+      }
+      if (contract.name === "channels.catchup.uncheck") {
+        uncheckCalls += 1;
+        return Promise.resolve({ key: doneKey });
+      }
+      if (contract.name === "thread.open") {
+        openCalls += 1;
+        if (deferredOpen) {
+          const p = deferredOpen.promise;
+          deferredOpen = null;
+          return p;
+        }
+        return Promise.resolve({ agentId: "ag-ready-511" });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  const stop = contributeCatchupBoard(client, () => snap, () => inboxLive, () => snapLinked);
+
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: (dest) => openedAgents.push(dest) },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+    assert.equal(stateCalls, 1);
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-error-banner" }).length, 0);
+
+    // Trigger mid-session poll failure AFTER initial success (`loaded === true`, `loadError !== null`).
+    failState = true;
+    assert.ok(pollCallbacks.length >= 1, "store should schedule background poll");
+    await act(async () => {
+      pollCallbacks[0]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(stateCalls, 2);
+
+    // Bounded safe loadError text rendered (bidi/secret scrubbed, <= 160 chars).
+    const banner = tree.root.findByProps({ testID: "gk-catchup-error-banner" });
+    const bannerText = textContent(banner);
+    assert.doesNotMatch(bannerText, /supersecret123|\u202e/);
+    assert.ok(bannerText.length <= 180, "loadError banner text stays bounded");
+
+    // Both ✓ Checked and Reopen are disabled AND fire 0 RPCs when invoked.
+    const checkBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Mark Ready item checked");
+    const reopenBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Move Done item back to Ready to check");
+    assert.equal(checkBtn?.props.disabled, true);
+    assert.equal(reopenBtn?.props.disabled, true);
+    await act(async () => {
+      checkBtn.props.onPress();
+      reopenBtn.props.onPress();
+      await Promise.resolve();
+    });
+    assert.equal(checkCalls, 0);
+    assert.equal(uncheckCalls, 0);
+
+    // Open preserves navigation (`thread.open` + `openAgent`) while blocking auto-ack (`checkCalls === 0`).
+    const openBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open thread for Ready item");
+    assert.ok(openBtn);
+    await act(async () => {
+      openBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(openCalls, 1);
+    assert.deepEqual(openedAgents, [{ agentId: "ag-ready-511" }]);
+    assert.equal(checkCalls, 0, "Open auto-ack must be blocked during mid-session poll failure");
+
+    // Direct store: delayed Open started while live, crossing poll failure -> Retry recovery,
+    // still completes navigation but MUST NOT auto-ack after crossing an outage boundary!
+    const directStore = createBoardClientStore(client);
+    failState = false;
+    await directStore.refresh();
+    assert.equal(directStore.getSnapshot().loaded, true);
+    let resolveDelayedOpen;
+    deferredOpen = { promise: new Promise((res) => { resolveDelayedOpen = res; }) };
+    const delayedOpenedAgents = [];
+    const delayedOpenPromise = directStore.openThread(
+      {
+        key: readyKey,
+        channel: opsChannel,
+        root: readyRoot,
+        activityMs: (nowSecs - 1800) * 1000,
+        watermarkId: tokens[readyKey],
+        canCheck: true,
+        newResult: null,
+        blocks: null,
+      },
+      { openAgent: (dest) => delayedOpenedAgents.push(dest) },
+    );
+    failState = true;
+    await directStore.refresh();
+    assert.notEqual(directStore.getSnapshot().loadError, null);
+    await directStore.check({ key: readyKey, channel: opsChannel, root: readyRoot, activityMs: (nowSecs - 1800) * 1000, watermarkId: tokens[readyKey] });
+    await directStore.uncheck({ key: doneKey, channel: opsChannel, root: doneRoot });
+    assert.equal(checkCalls, 0, "direct store.check must be blocked while loadError !== null");
+    assert.equal(uncheckCalls, 0, "direct store.uncheck must be blocked while loadError !== null");
+    failState = false;
+    await directStore.refresh();
+    assert.equal(directStore.getSnapshot().loadError, null);
+    resolveDelayedOpen({ agentId: "ag-delayed-511" });
+    await delayedOpenPromise;
+    assert.deepEqual(delayedOpenedAgents, [{ agentId: "ag-delayed-511" }], "delayed Open still preserves navigation");
+    assert.equal(checkCalls, 0, "delayed Open crossing failure+Retry must not fire stale auto-ack");
+    directStore.dispose();
+
+    // Retry on Screen succeeds -> banner clears, ✓ Checked and Reopen re-enable and fire RPCs.
+    failState = false;
+    const retryBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Retry loading catch-up state");
+    await act(async () => {
+      retryBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-error-banner" }).length, 0);
+    const checkBtnAfter = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Mark Ready item checked");
+    const reopenBtnAfter = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Move Done item back to Ready to check");
+    assert.equal(checkBtnAfter?.props.disabled, false);
+    assert.equal(reopenBtnAfter?.props.disabled, false);
+    await act(async () => {
+      checkBtnAfter.props.onPress();
+      reopenBtnAfter.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(checkCalls, 1);
+    assert.equal(uncheckCalls, 1);
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+});
+
+test("Andon pulse uses neutral done count across live->failed->live, keeps desktop+phone Team activity/New result/no-Check controls, and enforces 2h mobile ready threshold", { timeout: 10_000 }, async () => {
+  const resultRoot = hex(521);
+  const teamRoot = hex(523);
+  const readyRoot = hex(522);
+  const otherStarter = hex(0xb);
+  const summaryId = hex(0x5210);
+  const resultAt = nowSecs - 600;
+  let failOpenNav = true;
+
+  let currentActivity = {
+    status: "live",
+    marker: { epoch: "ep-1", sequence: 4 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You", "Alice"],
+        threads: [
+          {
+            root: resultRoot,
+            messages: 2,
+            people: ["You", "Forger"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            lastAt: resultAt,
+            lastAuthor: hex(101),
+            lastPreview: "Finished summary",
+            rootPreview: "Ordinary completion task",
+            agents: [
+              {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                reason: "",
+                source: "summary",
+                summaryId,
+                at: resultAt,
+                text: "All done with summary.",
+              },
+            ],
+            agentFacts: {
+              complete: true,
+              viewerOwnsAgent: true,
+              allStopped: true,
+              latest: {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                reason: "",
+                source: "summary",
+                summaryId,
+                at: resultAt,
+                text: "All done with summary.",
+              },
+              viewerBlocked: null,
+              active: null,
+            },
+          },
+          {
+            root: teamRoot,
+            messages: 2,
+            people: ["Alice"],
+            starter: { pubkey: otherStarter, name: "Alice" },
+            participants: [{ pubkey: otherStarter, name: "Alice" }],
+            viewerMentioned: false,
+            openable: true,
+            lastAt: nowSecs - 300,
+            lastAuthor: otherStarter,
+            lastPreview: "Team progress update",
+            rootPreview: "Collapsed team thread",
+            agents: [],
+            agentFacts: {
+              complete: true,
+              viewerOwnsAgent: false,
+              allStopped: true,
+              latest: null,
+              viewerBlocked: null,
+              active: null,
+            },
+          },
+        ],
+      },
+    ],
+  };
+  let currentLinked = { linkedBindings: undefined, runOpeners: new Map(), runOpenError: null };
+
+  const listeners = new Set();
+  const pushActivity = (next, nextLinked = currentLinked) => {
+    currentActivity = next;
+    currentLinked = nextLinked;
+    for (const l of listeners) l();
+  };
+  const useActivityFeed = () =>
+    React.useSyncExternalStore(
+      (l) => {
+        listeners.add(l);
+        return () => listeners.delete(l);
+      },
+      () => currentActivity,
+    );
+
+  const screens = new Map();
+  let checkCalls = 0;
+  const client = {
+    addScreen(entry) {
+      screens.set(entry.id, entry);
+      return () => screens.delete(entry.id);
+    },
+    addSidebarHeaderItem() {
+      return () => {};
+    },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({
+          checked: {},
+          watermarks: {},
+          updatedAt: nowMs,
+          orderUp: null,
+        });
+      }
+      if (contract.name === "thread.open") {
+        return Promise.resolve({ agentId: "ag-result-521" });
+      }
+      if (contract.name === "channels.catchup.check") {
+        checkCalls += 1;
+        return Promise.resolve({
+          key: `s1:${viewer}:${opsChannel}:${resultRoot}`,
+          checkedAtMs: resultAt * 1000,
+          watermarkId: `result:summary:${summaryId}`,
+        });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  const stop = contributeCatchupBoard(client, useActivityFeed, () => inboxLive, () => currentLinked);
+
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    const nav = {
+      openAgent: () => {
+        if (failOpenNav) return Promise.reject(new Error("Nav rejected"));
+      },
+    };
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: nav,
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    // 1. Live + loaded with 2 done_today (New result + collapsed Team activity) -> neutral "2 done today" (never "All checked"),
+    //    no ✓ Checked button on ordinary completions, and Team activity stays collapsed.
+    const desktopText = textContent(tree.toJSON());
+    const livePulse = tree.root.findAllByProps({ testID: "gk-catchup-andon-pulse" });
+    assert.equal(livePulse.length, 1);
+    assert.equal(textContent(livePulse[0]), "2 done today");
+    assert.doesNotMatch(desktopText, /All checked|✓ Checked|Collapsed team thread/);
+    assert.match(desktopText, /New result/);
+    const desktopTeamToggle = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Team activity, 1 thread");
+    assert.equal(desktopTeamToggle?.props.accessibilityState?.expanded, false);
+
+    // 2. Transition live -> failed with IDENTICAL cached done_today count -> suppresses neutral done count.
+    await act(async () => {
+      pushActivity({
+        ...currentActivity,
+        status: "stale",
+        error: "Relay disconnected",
+      });
+    });
+    assert.equal(
+      tree.root.findAllByProps({ testID: "gk-catchup-andon-pulse" }).length,
+      0,
+      "done count pulse must be suppressed when activity feed transitions live -> failed",
+    );
+
+    // 3. Transition failed -> live -> neutral "2 done today" returns cleanly.
+    await act(async () => {
+      pushActivity({
+        ...currentActivity,
+        status: "live",
+        error: null,
+      });
+    });
+    const recoveredPulse = tree.root.findAllByProps({ testID: "gk-catchup-andon-pulse" });
+    assert.equal(recoveredPulse.length, 1);
+    assert.equal(textContent(recoveredPulse[0]), "2 done today");
+
+    // 3b. Failed Open navigation on desktop preserves New result and fires 0 check RPCs.
+    const openResultBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open thread for Ordinary completion task");
+    assert.ok(openResultBtn);
+    await act(async () => {
+      openResultBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(checkCalls, 0);
+    assert.match(textContent(tree.toJSON()), /New result/);
+
+    // 4. Phone view keeps Team activity collapsed on Done tab, no Check controls on ordinary completions,
+    //    and preserves New result on failed Open.
+    await act(async () => {
+      tree.update(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: true, platform: "web" },
+          navigation: nav,
+          params: {},
+        }),
+      );
+    });
+    const doneTab = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Done, 2");
+    assert.ok(doneTab);
+    await act(async () => { doneTab.props.onPress(); });
+    const phoneDoneText = textContent(tree.toJSON());
+    assert.doesNotMatch(phoneDoneText, /All checked|✓ Checked|Collapsed team thread/);
+    assert.match(phoneDoneText, /New result/);
+    const phoneTeamToggle = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Team activity, 1 thread");
+    assert.equal(phoneTeamToggle?.props.accessibilityState?.expanded, false);
+    const phoneOpenResultBtn = tree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open thread for Ordinary completion task");
+    assert.ok(phoneOpenResultBtn);
+    await act(async () => {
+      phoneOpenResultBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(checkCalls, 0);
+    assert.match(textContent(tree.toJSON()), /New result/);
+
+    // 5. Mobile ready-only threshold is 2h (not 30m): 45m verified review stays calm; 3h verified review surfaces pulse.
+    const makeReadyState = (waitSecs) => {
+      const nextAct = {
+        ...currentActivity,
+        channels: [
+          {
+            ...currentActivity.channels[0],
+            threads: [
+              {
+                root: readyRoot,
+                messages: 2,
+                people: ["You", "Forger"],
+                starter: { pubkey: viewer, name: "You" },
+                participants: [{ pubkey: viewer, name: "You" }],
+                openable: true,
+                lastAt: nowSecs - waitSecs,
+                lastAuthor: hex(101),
+                lastPreview: "Ready PR",
+                rootPreview: "Ready mobile review",
+                agents: [
+                  {
+                    pubkey: hex(101),
+                    name: "Forger",
+                    owner: { pubkey: viewer, name: "You" },
+                    state: "stopped",
+                    reason: "",
+                    source: "summary",
+                    at: nowSecs - waitSecs,
+                    text: "Ready.",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      return {
+        nextAct,
+        nextLinked: timedReviewFixture(nextAct, {
+          [readyRoot]: new Date(nowMs - waitSecs * 1000).toISOString(),
+        }),
+      };
+    };
+
+    const ready45 = makeReadyState(45 * 60);
+    await act(async () => {
+      pushActivity(ready45.nextAct, ready45.nextLinked);
+    });
+    assert.equal(
+      tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" }).length,
+      0,
+      "45m ready-only item must stay calm below 2h mobile threshold",
+    );
+
+    const ready3h = makeReadyState(3 * 3600);
+    await act(async () => {
+      pushActivity(ready3h.nextAct, ready3h.nextLinked);
+    });
+    const mobilePulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(mobilePulse.length, 1);
+    assert.match(textContent(mobilePulse[0]), /oldest waiting 3h/);
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+});
+
+test("delayed same-key queued mutations skip dispatch during outage in both directions without losing in-flight reconciliation", { timeout: 10_000 }, async () => {
+  const defer = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const rootA = hex(531);
+  const keyA = scopedThreadCheckKey(viewer, opsChannel, rootA);
+  const actMs = (nowSecs - 900) * 1000;
+  const reviewWm = `review:${"a".repeat(32)}`;
+  const cardA = { key: keyA, channel: opsChannel, root: rootA, activityMs: actMs, watermarkId: reviewWm };
+
+  let failState = false;
+  let serverChecked = {};
+  let serverWatermarks = {};
+  let checkRpcCount = 0;
+  let uncheckRpcCount = 0;
+  let pendingCheck = null;
+  let pendingUncheck = null;
+
+  const client = {
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        if (failState) return Promise.reject(new Error("Outage during queued mutation"));
+        return Promise.resolve({
+          checked: { ...serverChecked },
+          watermarks: { ...serverWatermarks },
+          updatedAt: nowMs,
+          orderUp: null,
+        });
+      }
+      if (contract.name === "channels.catchup.check") {
+        checkRpcCount += 1;
+        if (pendingCheck) {
+          const d = pendingCheck;
+          pendingCheck = null;
+          return d.promise;
+        }
+        serverChecked = { ...serverChecked, [keyA]: actMs };
+        serverWatermarks = { ...serverWatermarks, [keyA]: reviewWm };
+        return Promise.resolve({ key: keyA, checkedAtMs: actMs, watermarkId: reviewWm });
+      }
+      if (contract.name === "channels.catchup.uncheck") {
+        uncheckRpcCount += 1;
+        if (pendingUncheck) {
+          const d = pendingUncheck;
+          pendingUncheck = null;
+          return d.promise;
+        }
+        const nextChecked = { ...serverChecked };
+        const nextWatermarks = { ...serverWatermarks };
+        delete nextChecked[keyA];
+        delete nextWatermarks[keyA];
+        serverChecked = nextChecked;
+        serverWatermarks = nextWatermarks;
+        return Promise.resolve({ key: keyA });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+
+  const store = createBoardClientStore(client);
+  try {
+    // Direction 1: Check A in flight -> queue Reopen A -> refresh fails -> Check A completes.
+    await store.refresh();
+    assert.equal(store.getSnapshot().loaded, true);
+
+    const check1 = defer();
+    pendingCheck = check1;
+    const checkPromise1 = store.check(cardA);
+    assert.equal(checkRpcCount, 1);
+    const uncheckPromise1 = store.uncheck(cardA);
+    assert.equal(uncheckRpcCount, 0, "queued Reopen waits behind in-flight Check");
+    assert.equal(store.getSnapshot().effective?.checked[keyA], undefined, "optimistic Reopen active before outage");
+
+    failState = true;
+    await store.refresh();
+    assert.notEqual(store.getSnapshot().loadError, null);
+
+    // Complete in-flight Check A -> confirmed retains Check A, queued Reopen A is skipped with 0 delayed writes.
+    serverChecked = { [keyA]: actMs };
+    serverWatermarks = { [keyA]: reviewWm };
+    check1.resolve({ key: keyA, checkedAtMs: actMs, watermarkId: reviewWm });
+    await Promise.all([checkPromise1, uncheckPromise1]);
+
+    assert.equal(uncheckRpcCount, 0, "queued Reopen must NOT dispatch during outage");
+    assert.equal(store.getSnapshot().confirmed?.checked[keyA], actMs, "in-flight Check reconciliation preserved");
+    assert.equal(store.getSnapshot().confirmed?.watermarks[keyA], reviewWm, "in-flight review watermark preserved");
+    assert.equal(store.getSnapshot().effective?.checked[keyA], actMs, "skipped Reopen optimistic state discarded");
+    assert.equal(store.getSnapshot().busyKeys.size, 0, "busy count cleared cleanly");
+
+    // Retry recovers -> Reopen now works cleanly.
+    failState = false;
+    await store.refresh();
+    assert.equal(store.getSnapshot().loadError, null);
+
+    // Direction 2: Reopen A in flight -> queue Check A -> refresh fails -> Reopen A completes.
+    const uncheck2 = defer();
+    pendingUncheck = uncheck2;
+    const uncheckPromise2 = store.uncheck(cardA);
+    assert.equal(uncheckRpcCount, 1);
+    const checkPromise2 = store.check(cardA);
+    assert.equal(checkRpcCount, 1, "queued Check waits behind in-flight Reopen");
+    assert.equal(store.getSnapshot().effective?.checked[keyA], actMs, "optimistic Check active before outage");
+
+    failState = true;
+    await store.refresh();
+    assert.notEqual(store.getSnapshot().loadError, null);
+
+    // Complete in-flight Reopen A -> confirmed removes A, queued Check A is skipped with 0 delayed writes.
+    serverChecked = {};
+    serverWatermarks = {};
+    uncheck2.resolve({ key: keyA });
+    await Promise.all([uncheckPromise2, checkPromise2]);
+
+    assert.equal(checkRpcCount, 1, "queued Check must NOT dispatch during outage");
+    assert.equal(store.getSnapshot().confirmed?.checked[keyA], undefined, "in-flight Reopen reconciliation preserved");
+    assert.equal(store.getSnapshot().effective?.checked[keyA], undefined, "skipped Check optimistic state discarded");
+    assert.equal(store.getSnapshot().busyKeys.size, 0, "busy count cleared cleanly");
+
+    // Retry recovers -> Check now works cleanly.
+    failState = false;
+    await store.refresh();
+    assert.equal(store.getSnapshot().loadError, null);
+    await store.check(cardA);
+    assert.equal(checkRpcCount, 2);
+    assert.equal(store.getSnapshot().confirmed?.checked[keyA], actMs);
+    assert.equal(store.getSnapshot().busyKeys.size, 0);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("projectVerifiedBoardLinks masks non-viewer waiting run without stall or step/outcome/blocker/question leakage while keeping viewer controls", { timeout: 10_000 }, async () => {
+  const otherOwner = hex(0xb);
+  const runMaskedId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const runViewerId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const handoffMasked = hex(701);
+  const rootMasked = hex(702);
+  const handoffViewer = hex(703);
+  const rootViewer = hex(704);
+  const parentMasked = "parent-702";
+  const parentViewer = "parent-704";
+  const updatedIso = new Date(nowMs - 45 * 60_000).toISOString();
+
+  const SENTINEL_STEP = "PrivateStepToken991";
+  const SENTINEL_OUTCOME = "PrivateOutcomeToken992";
+  const SENTINEL_BLOCKER = "PrivateBlockerToken993";
+  const SENTINEL_QUESTION = "PrivateQuestionToken994";
+  for (const s of [SENTINEL_STEP, SENTINEL_OUTCOME, SENTINEL_BLOCKER, SENTINEL_QUESTION]) {
+    assert.equal(cleanReceiptText(s), s, "sentinel must survive cleanReceiptText unchanged");
+  }
+
+  const activity = {
+    status: "live",
+    marker: { epoch: "ep-mask", sequence: 1 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [
+      {
+        directory: "ops",
+        path: "/workspaces/ops",
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        people: ["You", "Other"],
+        threads: [
+          {
+            root: rootMasked,
+            messages: 2,
+            people: ["You", "Other"],
+            starter: { pubkey: otherOwner, name: "Other" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            startedAt: nowSecs - 60 * 60,
+            lastAt: nowSecs - 45 * 60,
+            lastAuthor: otherOwner,
+            lastPreview: "Kickoff thread",
+            rootPreview: "Shared workspace run",
+            agents: [],
+          },
+          {
+            root: rootViewer,
+            messages: 2,
+            people: ["You"],
+            starter: { pubkey: viewer, name: "You" },
+            participants: [{ pubkey: viewer, name: "You" }],
+            openable: true,
+            startedAt: nowSecs - 50 * 60,
+            lastAt: nowSecs - 15 * 60,
+            lastAuthor: viewer,
+            lastPreview: "My deploy request",
+            rootPreview: "Viewer deploy run",
+            agents: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const maskedRead = {
+    viewer,
+    parentId: parentMasked,
+    epoch: "ep-mask",
+    channel: opsChannel,
+    root: rootMasked,
+    generation: 1,
+    bindings: [
+      {
+        childId: "child-702",
+        handoffId: handoffMasked,
+        runId: runMaskedId,
+        revision: 2,
+        attempt: 1,
+        review: { state: "open", merged: false, assignee: otherOwner, action: "review", head: "a".repeat(40), requestId: "req-mask" },
+      },
+    ],
+    snapshots: [
+      {
+        version: 1,
+        handoffId: handoffMasked,
+        channel: opsChannel,
+        root: rootMasked,
+        runId: runMaskedId,
+        revision: 2,
+        state: "waiting",
+        goal: "Deploy billing change",
+        step: SENTINEL_STEP,
+        updatedAt: updatedIso,
+        blocker: SENTINEL_BLOCKER,
+        outcome: SENTINEL_OUTCOME,
+        allowedActions: ["status"],
+        runLink: null,
+        decision: { id: "dec-1", assignee: otherOwner, question: SENTINEL_QUESTION },
+      },
+    ],
+  };
+
+  const viewerRead = {
+    viewer,
+    parentId: parentViewer,
+    epoch: "ep-mask",
+    channel: opsChannel,
+    root: rootViewer,
+    generation: 1,
+    bindings: [
+      {
+        childId: "child-704",
+        handoffId: handoffViewer,
+        runId: runViewerId,
+        revision: 2,
+        attempt: 1,
+        decisionId: "dec-mine",
+      },
+    ],
+    snapshots: [
+      {
+        version: 1,
+        handoffId: handoffViewer,
+        channel: opsChannel,
+        root: rootViewer,
+        runId: runViewerId,
+        revision: 2,
+        state: "waiting",
+        goal: "Ship viewer release",
+        step: "Viewer review step",
+        updatedAt: new Date(nowMs - 15 * 60_000).toISOString(),
+        blocker: "Approve viewer deploy?",
+        outcome: null,
+        allowedActions: ["status"],
+        runLink: null,
+        decision: { id: "dec-mine", assignee: viewer, question: "Approve viewer deploy?" },
+      },
+    ],
+  };
+
+  const projected = projectVerifiedBoardLinks({
+    activity,
+    reads: [
+      { parentId: parentMasked, channel: opsChannel, root: rootMasked, generation: 1, read: maskedRead },
+      { parentId: parentViewer, channel: opsChannel, root: rootViewer, generation: 1, read: viewerRead },
+    ],
+    nowSecs,
+    getActivity: () => activity,
+    isStillMounted: () => true,
+    currentGeneration: () => 1,
+    readLatestAuthForTarget: () => null,
+  });
+
+  assert.equal(projected.linkedBindings.length, 2);
+  const maskedBinding = projected.linkedBindings.find((b) => b.root === rootMasked);
+  const viewerBinding = projected.linkedBindings.find((b) => b.root === rootViewer);
+  assert.equal(maskedBinding?.state, "running");
+  assert.equal(maskedBinding?.maskedWait, true);
+  assert.equal(maskedBinding?.step, null);
+  assert.equal(maskedBinding?.outcome, null);
+  assert.equal(maskedBinding?.blocker, null);
+  assert.equal(maskedBinding?.review, null);
+
+  assert.equal(viewerBinding?.state, "waiting");
+  assert.equal(viewerBinding?.maskedWait, undefined);
+  assert.equal(viewerBinding?.step, "Viewer review step");
+  assert.equal(viewerBinding?.blocker, "Approve viewer deploy?");
+
+  const model = buildGhostKitchenCatchupBoard({
+    activity,
+    inbox: { status: "live", items: [] },
+    linkedBindings: projected.linkedBindings,
+    nowMs,
+  });
+  const maskedCard = model.byBucket.in_progress.find((c) => c.root === rootMasked);
+  assert.ok(maskedCard);
+  assert.equal(maskedCard.hasWorkEvidence, false);
+  const maskedTiming = deriveCardTiming(maskedCard, nowMs);
+  assert.equal(maskedTiming.isStalled, false);
+  assert.equal(maskedTiming.activeMs, null);
+  assert.equal(maskedTiming.label, "45m ago");
+  assert.equal(model.stalledActiveCount, 0);
+
+  const viewerCard = model.byBucket.needs_you.find((c) => c.root === rootViewer);
+  assert.ok(viewerCard, "legitimate viewer decision remains in needs_you");
+
+  // Render full CatchupBoardScreen with projected linkedBindings and verify zero sentinel leak + preserved viewer controls.
+  const screens = new Map();
+  const client = {
+    addScreen(entry) {
+      screens.set(entry.id, entry);
+      return () => screens.delete(entry.id);
+    },
+    addSidebarHeaderItem() {
+      return () => {};
+    },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  const stop = contributeCatchupBoard(
+    client,
+    () => activity,
+    () => inboxLive,
+    () => projected,
+  );
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: () => {} },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    const renderedText = textContent(tree.toJSON());
+    const serialized = JSON.stringify({ maskedBinding, maskedCard, maskedTiming, renderedText });
+    for (const sentinel of [SENTINEL_STEP, SENTINEL_OUTCOME, SENTINEL_BLOCKER, SENTINEL_QUESTION]) {
+      assert.doesNotMatch(serialized, new RegExp(sentinel), `must not leak ${sentinel}`);
+    }
+    assert.match(renderedText, /Viewer review step/, "legitimate viewer step remains rendered");
+    assert.match(renderedText, /Approve viewer deploy\?/, "legitimate viewer decision prompt remains rendered");
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+});
+
+test("queued Check/Reopen across failure+Retry before predecessor settles, superseded Retry follow-up refresh, and delayed Open on canCheck:false New result with zero s1: writes", { timeout: 10_000 }, async () => {
+  const defer = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const rootA = hex(0x541);
+  const keyA = scopedThreadCheckKey(viewer, opsChannel, rootA);
+  const rootResult = hex(0x542);
+  const resultKeyV1 = scopedThreadCheckKey(viewer, opsChannel, rootResult);
+  const resultKeyS1 = resultKeyV1.replace(/^v1:/, "s1:");
+  const actMs = (nowSecs - 900) * 1000;
+  const reviewWm = `review:${"b".repeat(32)}`;
+  const resultWm = `result:summary:${hex(0x5420)}`;
+  const cardA = { key: keyA, channel: opsChannel, root: rootA, activityMs: actMs, watermarkId: reviewWm };
+  const resultCard = {
+    key: resultKeyV1,
+    channel: opsChannel,
+    root: rootResult,
+    activityMs: actMs,
+    watermarkId: null,
+    canCheck: false,
+    newResult: { activityMs: actMs, watermarkId: resultWm },
+    blocks: null,
+  };
+
+  let failState = false;
+  let stateCalls = 0;
+  let checkRpcCount = 0;
+  let uncheckRpcCount = 0;
+  const s1CheckCalls = [];
+  let serverChecked = {};
+  let serverWatermarks = {};
+  let pendingState = null;
+  let pendingCheck = null;
+  let pendingUncheck = null;
+  let pendingOpen = null;
+
+  const client = {
+    rpc(contract, input) {
+      if (contract.name === "channels.catchup.state") {
+        stateCalls += 1;
+        if (pendingState) {
+          const d = pendingState;
+          pendingState = null;
+          return d.promise;
+        }
+        if (failState) return Promise.reject(new Error("State unavailable"));
+        return Promise.resolve({
+          checked: { ...serverChecked },
+          watermarks: { ...serverWatermarks },
+          updatedAt: nowMs,
+          orderUp: null,
+        });
+      }
+      if (contract.name === "channels.catchup.check") {
+        checkRpcCount += 1;
+        if (input?.root === rootResult) {
+          s1CheckCalls.push(input);
+          serverChecked = { ...serverChecked, [resultKeyS1]: actMs };
+          serverWatermarks = { ...serverWatermarks, [resultKeyS1]: resultWm };
+          return Promise.resolve({ key: resultKeyS1, checkedAtMs: actMs, watermarkId: resultWm });
+        }
+        if (pendingCheck) {
+          const d = pendingCheck;
+          pendingCheck = null;
+          return d.promise;
+        }
+        serverChecked = { ...serverChecked, [keyA]: actMs };
+        serverWatermarks = { ...serverWatermarks, [keyA]: reviewWm };
+        return Promise.resolve({ key: keyA, checkedAtMs: actMs, watermarkId: reviewWm });
+      }
+      if (contract.name === "channels.catchup.uncheck") {
+        uncheckRpcCount += 1;
+        if (pendingUncheck) {
+          const d = pendingUncheck;
+          pendingUncheck = null;
+          return d.promise;
+        }
+        const nextChecked = { ...serverChecked };
+        const nextWatermarks = { ...serverWatermarks };
+        delete nextChecked[keyA];
+        delete nextWatermarks[keyA];
+        serverChecked = nextChecked;
+        serverWatermarks = nextWatermarks;
+        return Promise.resolve({ key: keyA });
+      }
+      if (contract.name === "thread.open") {
+        if (pendingOpen) {
+          const d = pendingOpen;
+          pendingOpen = null;
+          return d.promise;
+        }
+        return Promise.resolve({ agentId: `ag-${input.root.slice(-4)}` });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+
+  const store = createBoardClientStore(client);
+  try {
+    await store.refresh();
+    assert.equal(store.getSnapshot().loaded, true);
+
+    // 1. Direction 1 with Retry recovery BEFORE predecessor Check finishes:
+    //    Check A in flight -> queue Reopen A -> poll fails -> Retry succeeds (loadError === null) ->
+    //    Check A settles -> queued Reopen A MUST skip dispatch via outageGen mismatch!
+    const check1 = defer();
+    pendingCheck = check1;
+    const checkPromise1 = store.check(cardA);
+    assert.equal(checkRpcCount, 1);
+    const uncheckPromise1 = store.uncheck(cardA);
+    assert.equal(uncheckRpcCount, 0);
+
+    failState = true;
+    await store.refresh();
+    assert.notEqual(store.getSnapshot().loadError, null);
+    failState = false;
+    await store.refresh();
+    assert.equal(store.getSnapshot().loadError, null, "Retry recovered while predecessor Check still in flight");
+
+    serverChecked = { [keyA]: actMs };
+    serverWatermarks = { [keyA]: reviewWm };
+    check1.resolve({ key: keyA, checkedAtMs: actMs, watermarkId: reviewWm });
+    await Promise.all([checkPromise1, uncheckPromise1]);
+
+    assert.equal(uncheckRpcCount, 0, "queued Reopen crossing failure+Retry must not dispatch");
+    assert.equal(store.getSnapshot().confirmed?.checked[keyA], actMs);
+    assert.equal(store.getSnapshot().effective?.checked[keyA], actMs, "skipped Reopen optimistic state discarded");
+    assert.equal(store.getSnapshot().busyKeys.size, 0, "busy count released cleanly");
+
+    // 2. Direction 2 with Retry recovery BEFORE predecessor Reopen finishes:
+    //    Reopen A in flight -> queue Check A -> poll fails -> Retry succeeds (loadError === null) ->
+    //    Reopen A settles -> queued Check A MUST skip dispatch via outageGen mismatch!
+    const uncheck2 = defer();
+    pendingUncheck = uncheck2;
+    const uncheckPromise2 = store.uncheck(cardA);
+    assert.equal(uncheckRpcCount, 1);
+    const checkPromise2 = store.check(cardA);
+    assert.equal(checkRpcCount, 1);
+
+    failState = true;
+    await store.refresh();
+    assert.notEqual(store.getSnapshot().loadError, null);
+    failState = false;
+    await store.refresh();
+    assert.equal(store.getSnapshot().loadError, null, "Retry recovered while predecessor Reopen still in flight");
+
+    serverChecked = {};
+    serverWatermarks = {};
+    uncheck2.resolve({ key: keyA });
+    await Promise.all([uncheckPromise2, checkPromise2]);
+
+    assert.equal(checkRpcCount, 1, "queued Check crossing failure+Retry must not dispatch");
+    assert.equal(store.getSnapshot().confirmed?.checked[keyA], undefined);
+    assert.equal(store.getSnapshot().effective?.checked[keyA], undefined, "skipped Check optimistic state discarded");
+    assert.equal(store.getSnapshot().busyKeys.size, 0, "busy count released cleanly");
+
+    // 3. Superseded Retry while mutationGen changes forces a follow-up refresh that clears loadError.
+    const check3 = defer();
+    pendingCheck = check3;
+    const checkPromise3 = store.check(cardA);
+    assert.equal(checkRpcCount, 2);
+
+    failState = true;
+    await store.refresh();
+    assert.notEqual(store.getSnapshot().loadError, null);
+
+    failState = false;
+    const retry1 = defer();
+    pendingState = retry1;
+    const stateCallsBeforeRetry = stateCalls;
+    const retry1Promise = store.refresh();
+    assert.equal(stateCalls, stateCallsBeforeRetry + 1);
+
+    // Predecessor Check finishes while retry1 is in flight -> bumps mutationGen, superseding retry1.
+    serverChecked = { [keyA]: actMs };
+    serverWatermarks = { [keyA]: reviewWm };
+    check3.resolve({ key: keyA, checkedAtMs: actMs, watermarkId: reviewWm });
+    await checkPromise3;
+
+    const retry2 = defer();
+    pendingState = retry2;
+    retry1.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs - 1000, orderUp: null });
+    await retry1Promise;
+
+    assert.equal(
+      stateCalls,
+      stateCallsBeforeRetry + 2,
+      "superseded Retry while loadError !== null must force an immediate follow-up refresh",
+    );
+    assert.notEqual(store.getSnapshot().loadError, null, "loadError remains set until follow-up refresh succeeds");
+
+    retry2.resolve({
+      checked: { [keyA]: actMs },
+      watermarks: { [keyA]: reviewWm },
+      updatedAt: nowMs,
+      orderUp: null,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(store.getSnapshot().loadError, null, "follow-up refresh clears loadError");
+    assert.equal(store.getSnapshot().confirmed?.checked[keyA], actMs);
+
+    // 4. Delayed Open on `canCheck: false` New result card during outage and across Retry:
+    //    navigation succeeds in both cases with ZERO `s1:` writes; fresh post-Retry Open writes `s1:` cleanly.
+    const openedAgents = [];
+    const nav = { openAgent: (dest) => openedAgents.push(dest.agentId) };
+
+    // 4a. Open started during outage -> navigation succeeds, zero s1: writes.
+    failState = true;
+    await store.refresh();
+    assert.notEqual(store.getSnapshot().loadError, null);
+    await store.openThread(resultCard, nav);
+    assert.deepEqual(openedAgents, ["ag-0542"]);
+    assert.equal(s1CheckCalls.length, 0, "Open during outage must issue zero s1: writes");
+    assert.equal(store.getSnapshot().confirmed?.checked[resultKeyS1], undefined);
+    assert.equal(store.getSnapshot().effective?.checked[resultKeyS1], undefined);
+
+    // 4b. Delayed Open started while live, crossing poll failure -> Retry recovery before thread.open resolves ->
+    //     navigation succeeds, zero s1: writes!
+    failState = false;
+    await store.refresh();
+    assert.equal(store.getSnapshot().loadError, null);
+    const delayedResultOpen = defer();
+    pendingOpen = delayedResultOpen;
+    const delayedResultPromise = store.openThread(resultCard, nav);
+
+    failState = true;
+    await store.refresh();
+    assert.notEqual(store.getSnapshot().loadError, null);
+    failState = false;
+    await store.refresh();
+    assert.equal(store.getSnapshot().loadError, null);
+
+    delayedResultOpen.resolve({ agentId: "ag-0542-delayed" });
+    await delayedResultPromise;
+    assert.deepEqual(openedAgents, ["ag-0542", "ag-0542-delayed"]);
+    assert.equal(s1CheckCalls.length, 0, "delayed Open on New result crossing failure+Retry must issue zero s1: writes");
+    assert.equal(store.getSnapshot().confirmed?.checked[resultKeyS1], undefined);
+    assert.equal(store.getSnapshot().effective?.checked[resultKeyS1], undefined);
+
+    // 4c. Positive control: fresh Open after Retry recovery acknowledges `s1:` seen-result slot once.
+    await store.openThread(resultCard, nav);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(s1CheckCalls.length, 1);
+    assert.equal(s1CheckCalls[0].watermarkId, resultWm);
+    assert.equal(store.getSnapshot().confirmed?.checked[resultKeyS1], actMs);
+    assert.equal(store.getSnapshot().confirmed?.watermarks[resultKeyS1], resultWm);
+  } finally {
+    store.dispose();
+  }
+});
+
+test("successful current refresh clears older transient Open/Check errors restoring neutral done pulse and verified empty while older in-flight read preserves newer action error", { timeout: 10_000 }, async () => {
+  const defer = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  // 1. Store-level race: an older in-flight refresh started BEFORE an action error must NOT erase it;
+  //    a subsequent fresh healthy refresh DOES clear it.
+  let pendingPoll = null;
+  const raceStore = createBoardClientStore({
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        if (pendingPoll) {
+          const d = pendingPoll;
+          pendingPoll = null;
+          return d.promise;
+        }
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      if (contract.name === "thread.open") {
+        return Promise.resolve({ agentId: "ag-race" });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  });
+  try {
+    await raceStore.refresh();
+    const olderPoll = defer();
+    pendingPoll = olderPoll;
+    const olderPollPromise = raceStore.refresh();
+
+    // Newer action error happens while `olderPoll` is still in flight.
+    await raceStore.openThread(
+      {
+        key: scopedThreadCheckKey(viewer, opsChannel, hex(551)),
+        channel: opsChannel,
+        root: hex(551),
+        activityMs: (nowSecs - 60) * 1000,
+        watermarkId: null,
+        canCheck: false,
+        newResult: null,
+        blocks: null,
+      },
+      { openAgent: () => Promise.reject(new Error("Nav failed during poll")) },
+    );
+    assert.equal(raceStore.getSnapshot().error, "Nav failed during poll");
+
+    // Older in-flight poll completes -> updates state but MUST NOT erase the newer action error.
+    olderPoll.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+    await olderPollPromise;
+    assert.equal(
+      raceStore.getSnapshot().error,
+      "Nav failed during poll",
+      "older in-flight refresh must not erase a newer action error",
+    );
+
+    // A fresh healthy refresh started AFTER the action error clears it cleanly.
+    await raceStore.refresh();
+    assert.equal(raceStore.getSnapshot().error, null, "newer healthy refresh clears older transient action error");
+  } finally {
+    raceStore.dispose();
+  }
+
+  // Capture store background poll callbacks to trigger healthy refreshes deterministically on Screen.
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const pollCallbacks = [];
+  globalThis.setInterval = (fn) => {
+    pollCallbacks.push(fn);
+    return pollCallbacks.length;
+  };
+  globalThis.clearInterval = () => {};
+
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  let doneTree = null;
+  let emptyTree = null;
+  let stopDone = null;
+  let stopEmpty = null;
+  try {
+    // 2. Failed Open suppresses neutral done pulse while preserving New result;
+    //    subsequent healthy refresh clears state.error and restores neutral "1 done today" pulse.
+    const resultRoot = hex(552);
+    const resultSummaryId = hex(0x5520);
+    const doneActivity = {
+      status: "live",
+      marker: { epoch: "ep-err-done", sequence: 1 },
+      refreshedAt: nowMs,
+      error: null,
+      viewer,
+      channels: [
+        {
+          directory: "ops",
+          path: "/workspaces/ops",
+          channel: opsChannel,
+          name: "ops",
+          canPost: true,
+          people: ["You", "Forger"],
+          threads: [
+            {
+              root: resultRoot,
+              messages: 2,
+              people: ["You", "Forger"],
+              starter: { pubkey: viewer, name: "You" },
+              participants: [{ pubkey: viewer, name: "You" }],
+              openable: true,
+              lastAt: nowSecs - 300,
+              lastAuthor: hex(101),
+              lastPreview: "Summary posted",
+              rootPreview: "Completed summary task",
+              agents: [
+                {
+                  pubkey: hex(101),
+                  name: "Forger",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "stopped",
+                  reason: "",
+                  source: "summary",
+                  summaryId: resultSummaryId,
+                  at: nowSecs - 300,
+                  text: "Summary posted.",
+                },
+              ],
+              agentFacts: {
+                complete: true,
+                viewerOwnsAgent: true,
+                allStopped: true,
+                latest: {
+                  pubkey: hex(101),
+                  name: "Forger",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "stopped",
+                  reason: "",
+                  source: "summary",
+                  summaryId: resultSummaryId,
+                  at: nowSecs - 300,
+                  text: "Summary posted.",
+                },
+                viewerBlocked: null,
+                active: null,
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const doneScreens = new Map();
+    const doneClient = {
+      addScreen(entry) { doneScreens.set(entry.id, entry); return () => doneScreens.delete(entry.id); },
+      addSidebarHeaderItem() { return () => {}; },
+      rpc(contract) {
+        if (contract.name === "channels.catchup.state") {
+          return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+        }
+        if (contract.name === "thread.open") {
+          return Promise.resolve({ agentId: "ag-552" });
+        }
+        throw new Error(`Unexpected RPC ${contract.name}`);
+      },
+    };
+    stopDone = contributeCatchupBoard(
+      doneClient,
+      () => doneActivity,
+      () => inboxLive,
+      () => ({ linkedBindings: undefined, runOpeners: new Map(), runOpenError: null }),
+    );
+    const DoneScreen = doneScreens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      doneTree = create(
+        React.createElement(DoneScreen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: () => Promise.reject(new Error("Open failed transiently")) },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+    assert.equal(textContent(doneTree.root.findByProps({ testID: "gk-catchup-andon-pulse" })), "1 done today");
+
+    const openBtn = doneTree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Open thread for Completed summary task");
+    await act(async () => {
+      openBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.match(textContent(doneTree.toJSON()), /Open failed transiently/);
+    assert.match(textContent(doneTree.toJSON()), /New result/);
+    assert.equal(
+      doneTree.root.findAllByProps({ testID: "gk-catchup-andon-pulse" }).length,
+      0,
+      "transient Open error suppresses done pulse until a healthy refresh clears it",
+    );
+
+    assert.ok(pollCallbacks.length >= 1);
+    await act(async () => {
+      pollCallbacks[0]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.doesNotMatch(textContent(doneTree.toJSON()), /Open failed transiently/);
+    assert.equal(
+      textContent(doneTree.root.findByProps({ testID: "gk-catchup-andon-pulse" })),
+      "1 done today",
+      "healthy refresh clears transient Open error and restores neutral done pulse",
+    );
+
+    // 3. Failed Check followed by empty live feed blocks "All caught up";
+    //    subsequent healthy refresh clears state.error and restores verified empty "✓ All caught up".
+    const checkRoot = hex(553);
+    let emptyActivity = {
+      status: "live",
+      marker: { epoch: "ep-err-empty", sequence: 1 },
+      refreshedAt: nowMs,
+      error: null,
+      viewer,
+      channels: [
+        {
+          directory: "ops",
+          path: "/workspaces/ops",
+          channel: opsChannel,
+          name: "ops",
+          canPost: true,
+          people: ["You", "Forger"],
+          threads: [
+            {
+              root: checkRoot,
+              messages: 2,
+              people: ["You", "Forger"],
+              starter: { pubkey: viewer, name: "You" },
+              participants: [{ pubkey: viewer, name: "You" }],
+              openable: true,
+              lastAt: nowSecs - 600,
+              lastAuthor: hex(101),
+              lastPreview: "PR ready",
+              rootPreview: "PR check failure task",
+              agents: [
+                {
+                  pubkey: hex(101),
+                  name: "Forger",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "stopped",
+                  reason: "",
+                  source: "summary",
+                  at: nowSecs - 600,
+                  text: "PR ready.",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const emptyListeners = new Set();
+    const useEmptyActivity = () =>
+      React.useSyncExternalStore(
+        (l) => { emptyListeners.add(l); return () => emptyListeners.delete(l); },
+        () => emptyActivity,
+      );
+    const pushEmptyActivity = (next) => {
+      emptyActivity = next;
+      for (const l of emptyListeners) l();
+    };
+    const emptyScreens = new Map();
+    const emptyClient = {
+      addScreen(entry) { emptyScreens.set(entry.id, entry); return () => emptyScreens.delete(entry.id); },
+      addSidebarHeaderItem() { return () => {}; },
+      rpc(contract) {
+        if (contract.name === "channels.catchup.state") {
+          return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+        }
+        if (contract.name === "channels.catchup.check") {
+          return Promise.reject(new Error("Check write rejected"));
+        }
+        throw new Error(`Unexpected RPC ${contract.name}`);
+      },
+    };
+    stopEmpty = contributeCatchupBoard(
+      emptyClient,
+      useEmptyActivity,
+      () => inboxLive,
+      () => reviewFixture(emptyActivity),
+    );
+    const EmptyScreen = emptyScreens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      emptyTree = create(
+        React.createElement(EmptyScreen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: () => {} },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    const checkBtn = emptyTree.root
+      .findAllByType("Pressable")
+      .find((p) => p.props.accessibilityLabel === "Mark PR check failure task checked");
+    assert.ok(checkBtn);
+    await act(async () => {
+      checkBtn.props.onPress();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.match(textContent(emptyTree.toJSON()), /Check write rejected/);
+
+    // Feed becomes empty while transient check error is active -> MUST NOT show "All caught up".
+    await act(async () => {
+      pushEmptyActivity({
+        ...emptyActivity,
+        channels: [{ ...emptyActivity.channels[0], threads: [] }],
+      });
+    });
+    const blockedEmptyText = textContent(emptyTree.toJSON());
+    assert.doesNotMatch(blockedEmptyText, /All caught up/);
+    assert.match(blockedEmptyText, /Could not verify channel activity/);
+
+    // Newer healthy refresh clears the transient Check error and restores verified empty "✓ All caught up".
+    assert.ok(pollCallbacks.length >= 2);
+    await act(async () => {
+      pollCallbacks[1]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const restoredEmptyText = textContent(emptyTree.toJSON());
+    assert.doesNotMatch(restoredEmptyText, /Check write rejected/);
+    assert.match(restoredEmptyText, /✓ All caught up/);
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+    if (doneTree) await act(async () => { doneTree.unmount(); });
+    if (emptyTree) await act(async () => { emptyTree.unmount(); });
+    stopDone?.();
+    stopEmpty?.();
+  }
+});
+
+test("in_progress Andon pulse uses neutral count across waiting-only, masked-wait, pending-only, and mixed actual-worker cases", { timeout: 10_000 }, async () => {
+  const viewer = hex(7);
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  const opsChannel = "d1d2d3d4-1111-4111-8111-111111111111";
+  const epoch = "d2d2d3d4-2222-4222-8222-222222222222";
+  const nowMs = PINNED_NOW_MS;
+  const nowSecs = PINNED_NOW_SECS;
+  const rootWaiting = hex(901);
+  const rootMasked = hex(902);
+  const rootPending = hex(903);
+  const rootWorking = hex(904);
+  const runMasked = "99020000-0000-4000-8000-000000000002";
+  const runPending = "99030000-0000-4000-8000-000000000003";
+
+  const makeAct = (threads) => ({
+    status: "live",
+    marker: { epoch, sequence: 1 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [{ channel: opsChannel, name: "ops", canPost: true, threads }],
+  });
+
+  const waitingThread = {
+    root: rootWaiting,
+    openable: true,
+    workspaceKnown: true,
+    startedAt: nowSecs - 600,
+    lastAt: nowSecs - 300,
+    rootPreview: "Waiting-only agent thread",
+    lastPreview: "Waiting for upstream CI",
+    agents: [
+      {
+        pubkey: hex(0x901),
+        name: "Watcher",
+        owner: { pubkey: viewer, name: "You" },
+        state: "waiting",
+        reason: "CI",
+        source: "summary",
+        at: nowSecs - 300,
+        text: "Waiting on external webhook",
+      },
+    ],
+  };
+  const maskedThread = {
+    root: rootMasked,
+    openable: true,
+    workspaceKnown: true,
+    startedAt: nowSecs - 3000,
+    lastAt: nowSecs - 2400,
+    rootPreview: "Masked non-viewer wait thread",
+    lastPreview: "Running",
+    agents: [],
+  };
+  const pendingThread = {
+    root: rootPending,
+    openable: true,
+    workspaceKnown: true,
+    startedAt: nowSecs - 1800,
+    lastAt: nowSecs - 1200,
+    rootPreview: "Pending-only linked run thread",
+    lastPreview: "Queued",
+    agents: [],
+  };
+  const workingThread = {
+    root: rootWorking,
+    openable: true,
+    workspaceKnown: true,
+    startedAt: nowSecs - 300,
+    lastAt: nowSecs - 60,
+    rootPreview: "Actual active worker thread",
+    lastPreview: "Compiling",
+    agents: [
+      {
+        pubkey: hex(0x904),
+        name: "Builder",
+        owner: { pubkey: viewer, name: "You" },
+        state: "working",
+        reason: "",
+        source: "summary",
+        at: nowSecs - 60,
+        text: "Running build",
+      },
+    ],
+  };
+
+  const maskedBinding = {
+    viewer,
+    epoch,
+    channel: opsChannel,
+    root: rootMasked,
+    runId: runMasked,
+    state: "running",
+    maskedWait: true,
+    step: "PrivatePulseStep901",
+    outcome: "PrivatePulseOutcome902",
+    blocker: "PrivatePulseBlocker903",
+    updatedAt: new Date(nowMs - 40 * 60_000).toISOString(),
+  };
+  const pendingBinding = {
+    viewer,
+    epoch,
+    channel: opsChannel,
+    root: rootPending,
+    runId: runPending,
+    state: "pending",
+    updatedAt: new Date(nowMs - 20 * 60_000).toISOString(),
+  };
+
+  let currentAct = makeAct([waitingThread]);
+  let currentLinked = [];
+  const listeners = new Set();
+  const useLiveAct = () => {
+    const [, bump] = React.useState(0);
+    React.useEffect(() => {
+      const fn = () => bump((n) => n + 1);
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    }, []);
+    return currentAct;
+  };
+  const pushState = (threads, linked) => {
+    currentAct = makeAct(threads);
+    currentLinked = linked;
+    for (const fn of listeners) fn();
+  };
+
+  const screens = new Map();
+  const client = {
+    addScreen(entry) { screens.set(entry.id, entry); return () => screens.delete(entry.id); },
+    addSidebarHeaderItem() { return () => {}; },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  const stop = contributeCatchupBoard(
+    client,
+    useLiveAct,
+    () => inboxLive,
+    () => ({ linkedBindings: currentLinked, runOpeners: new Map(), runOpenError: null }),
+  );
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: () => {} },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    const assertNeutralPulse = (expectedText) => {
+      const pulse = tree.root.findByProps({ testID: "gk-catchup-andon-pulse" });
+      const pulseText = textContent(pulse);
+      assert.equal(pulseText, expectedText);
+      assert.doesNotMatch(pulseText, /Flowing|working/i);
+    };
+
+    // 1. Waiting-only agent -> "1 in progress"
+    assertNeutralPulse("1 in progress");
+
+    // 2. Masked non-viewer wait -> "1 in progress" and zero private leakage
+    await act(async () => { pushState([maskedThread], [maskedBinding]); });
+    assertNeutralPulse("1 in progress");
+    assert.doesNotMatch(
+      textContent(tree.toJSON()),
+      /PrivatePulseStep901|PrivatePulseOutcome902|PrivatePulseBlocker903/,
+    );
+
+    // 3. Pending-only linked run -> "1 in progress"
+    await act(async () => { pushState([pendingThread], [pendingBinding]); });
+    assertNeutralPulse("1 in progress");
+
+    // 4. Mixed actual-worker + waiting-only -> "2 in progress" (never claims "2 working" or "Flowing")
+    await act(async () => { pushState([workingThread, waitingThread], []); });
+    assertNeutralPulse("2 in progress");
+
+    // 5. Mixed actual-worker + waiting + masked + pending -> "4 in progress" with zero leak
+    await act(async () => {
+      pushState([workingThread, waitingThread, maskedThread, pendingThread], [maskedBinding, pendingBinding]);
+    });
+    assertNeutralPulse("4 in progress");
+    assert.doesNotMatch(
+      textContent(tree.toJSON()),
+      /PrivatePulseStep901|PrivatePulseOutcome902|PrivatePulseBlocker903/,
+    );
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+});
+
+test("mobile Andon pulse enforces 30m needs_you and 2h ready thresholds independently while preserving genuine immediate stops", { timeout: 10_000 }, async () => {
+  const viewer = hex(7);
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  const opsChannel = "e1e2e3e4-1111-4111-8111-111111111111";
+  const epoch = "e2e2e3e4-2222-4222-8222-222222222222";
+  const nowMs = PINNED_NOW_MS;
+  const nowSecs = PINNED_NOW_SECS;
+  const rootMention = hex(911);
+  const rootReady = hex(912);
+  const rootBlocked = hex(913);
+  const rootFailed = hex(914);
+  const rootNeedsAgent = hex(915);
+  const runReady = "99120000-0000-4000-8000-000000000012";
+  const runFailed = "99140000-0000-4000-8000-000000000014";
+
+  const makeMentionThread = (waitSecs) => ({
+    root: rootMention,
+    openable: true,
+    workspaceKnown: true,
+    startedAt: nowSecs - waitSecs - 60,
+    lastAt: nowSecs - waitSecs,
+    rootPreview: "Mention-only thread",
+    lastPreview: "@you please check",
+    agents: [],
+  });
+  const makeMentionInbox = (waitSecs) => ({
+    status: "live",
+    items: [
+      {
+        channel: opsChannel,
+        root_id: rootMention,
+        unread: true,
+        latest_event_time: nowSecs - waitSecs,
+        preview: "@you please check",
+        owner_mention: {
+          unread: true,
+          event_time: nowSecs - waitSecs,
+          author: hex(202),
+          preview: "@you please check",
+        },
+      },
+    ],
+  });
+  const makeReadyThread = (waitSecs) => ({
+    root: rootReady,
+    openable: true,
+    workspaceKnown: true,
+    startedAt: nowSecs - waitSecs - 600,
+    lastAt: nowSecs - waitSecs,
+    rootPreview: "Ready PR thread",
+    lastPreview: "PR ready",
+    agents: [],
+  });
+  const makeReadyBinding = (waitSecs) => ({
+    viewer,
+    epoch,
+    channel: opsChannel,
+    root: rootReady,
+    runId: runReady,
+    state: "succeeded",
+    prUrl: "https://github.com/voltagecloud/ghost-kitchen/pull/912",
+    review: {
+      state: "open",
+      merged: false,
+      assignee: viewer,
+      action: "review",
+      head: "abcdef912",
+      requestId: "req-912",
+    },
+    updatedAt: new Date(nowMs - waitSecs * 1000).toISOString(),
+  });
+
+  let currentAct = {
+    status: "live",
+    marker: { epoch, sequence: 1 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [{ channel: opsChannel, name: "ops", canPost: true, threads: [makeMentionThread(10 * 60)] }],
+  };
+  let currentInbox = makeMentionInbox(10 * 60);
+  let currentLinked = [];
+  const listeners = new Set();
+  const useLiveAct = () => {
+    const [, bump] = React.useState(0);
+    React.useEffect(() => {
+      const fn = () => bump((n) => n + 1);
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    }, []);
+    return currentAct;
+  };
+  const pushState = (threads, inbox, linked) => {
+    currentAct = {
+      status: "live",
+      marker: { epoch, sequence: currentAct.marker.sequence + 1 },
+      refreshedAt: nowMs,
+      error: null,
+      viewer,
+      channels: [{ channel: opsChannel, name: "ops", canPost: true, threads }],
+    };
+    currentInbox = inbox;
+    currentLinked = linked;
+    for (const fn of listeners) fn();
+  };
+
+  const screens = new Map();
+  const client = {
+    addScreen(entry) { screens.set(entry.id, entry); return () => screens.delete(entry.id); },
+    addSidebarHeaderItem() { return () => {}; },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  const stop = contributeCatchupBoard(
+    client,
+    useLiveAct,
+    () => currentInbox,
+    () => ({ linkedBindings: currentLinked, runOpeners: new Map(), runOpenError: null }),
+  );
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: true, platform: "web" },
+          navigation: { openAgent: () => {} },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    // 1. Fresh 10m mention-only needs_you stays calm on mobile (<30m threshold).
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" }).length, 0);
+
+    // 2. Aged 45m mention-only needs_you triggers mobile pulse (>=30m threshold).
+    await act(async () => {
+      pushState([makeMentionThread(45 * 60)], makeMentionInbox(45 * 60), []);
+    });
+    let pulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(pulse.length, 1);
+    assert.equal(textContent(pulse[0]), "oldest waiting 45m");
+    assert.equal(pulse[0].props.style.color, theme.colors.statusWarning);
+
+    // 3. Fresh 1h ready_to_check stays calm (<2h threshold).
+    await act(async () => {
+      pushState([makeReadyThread(60 * 60)], inboxLive, [makeReadyBinding(60 * 60)]);
+    });
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" }).length, 0);
+
+    // 4. Aged 2h 15m ready_to_check triggers mobile pulse (>=2h threshold).
+    await act(async () => {
+      pushState([makeReadyThread(135 * 60)], inboxLive, [makeReadyBinding(135 * 60)]);
+    });
+    pulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(pulse.length, 1);
+    assert.match(textContent(pulse[0]), /oldest waiting 2h/);
+
+    // 5. Mixed fresh buckets (10m mention + 1h ready) stay calm on mobile.
+    await act(async () => {
+      pushState(
+        [makeMentionThread(10 * 60), makeReadyThread(60 * 60)],
+        makeMentionInbox(10 * 60),
+        [makeReadyBinding(60 * 60)],
+      );
+    });
+    assert.equal(tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" }).length, 0);
+
+    // 6. Mixed aged needs_you (45m >= 30m) + fresh ready (1h < 2h): oldestWaiting is 1h ready,
+    //    yet the independent 30m needs_you threshold MUST still trigger mobile pulse + warning tone!
+    await act(async () => {
+      pushState(
+        [makeMentionThread(45 * 60), makeReadyThread(60 * 60)],
+        makeMentionInbox(45 * 60),
+        [makeReadyBinding(60 * 60)],
+      );
+    });
+    pulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(pulse.length, 1);
+    assert.equal(textContent(pulse[0]), "oldest waiting 1h");
+    assert.equal(pulse[0].props.style.color, theme.colors.statusWarning);
+
+    // 7. Mixed fresh mention (10m < 30m) + aged ready (3h >= 2h) triggers mobile pulse.
+    await act(async () => {
+      pushState(
+        [makeMentionThread(10 * 60), makeReadyThread(3 * 3600)],
+        makeMentionInbox(10 * 60),
+        [makeReadyBinding(3 * 3600)],
+      );
+    });
+    pulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(pulse.length, 1);
+    assert.equal(textContent(pulse[0]), "oldest waiting 3h");
+
+    // 8. Genuine immediate stops (fresh 2m blocked agent, failed linked run, needs-you agent) fire immediately!
+    await act(async () => {
+      pushState(
+        [
+          {
+            root: rootBlocked,
+            openable: true,
+            workspaceKnown: true,
+            lastAt: nowSecs - 120,
+            rootPreview: "Fresh blocked agent",
+            lastPreview: "Blocked on secret",
+            agents: [
+              {
+                pubkey: hex(0x913),
+                name: "Deployer",
+                owner: { pubkey: viewer, name: "You" },
+                state: "blocked",
+                source: "summary",
+                at: nowSecs - 120,
+                text: "Blocked",
+              },
+            ],
+          },
+        ],
+        inboxLive,
+        [],
+      );
+    });
+    pulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(pulse.length, 1);
+    assert.equal(textContent(pulse[0]), "1 stopped · oldest waiting 2m");
+    assert.equal(pulse[0].props.style.color, theme.colors.statusDanger);
+
+    await act(async () => {
+      pushState(
+        [
+          {
+            root: rootFailed,
+            openable: true,
+            workspaceKnown: true,
+            lastAt: nowSecs - 120,
+            rootPreview: "Fresh failed run",
+            lastPreview: "Run failed",
+            agents: [],
+          },
+        ],
+        inboxLive,
+        [
+          {
+            viewer,
+            epoch,
+            channel: opsChannel,
+            root: rootFailed,
+            runId: runFailed,
+            state: "failed",
+            blocker: "Tests failed",
+            updatedAt: new Date(nowMs - 120_000).toISOString(),
+          },
+        ],
+      );
+    });
+    pulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(pulse.length, 1);
+    assert.equal(textContent(pulse[0]), "1 stopped · oldest waiting 2m");
+    assert.equal(pulse[0].props.style.color, theme.colors.statusDanger);
+
+    await act(async () => {
+      pushState(
+        [
+          {
+            root: rootNeedsAgent,
+            openable: true,
+            workspaceKnown: true,
+            lastAt: nowSecs - 120,
+            rootPreview: "Fresh needs-you agent",
+            lastPreview: "Need approval",
+            agents: [
+              {
+                pubkey: hex(0x915),
+                name: "Architect",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: nowSecs - 120,
+                text: "Approve plan?",
+              },
+            ],
+          },
+        ],
+        inboxLive,
+        [],
+      );
+    });
+    pulse = tree.root.findAllByProps({ testID: "gk-catchup-mobile-pulse" });
+    assert.equal(pulse.length, 1);
+    assert.equal(textContent(pulse[0]), "1 stopped · oldest waiting 2m");
+    assert.equal(pulse[0].props.style.color, theme.colors.statusDanger);
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
+  }
+});
+
+test("SourceOfTruthBox dedupes against visible timing label so an older wait retains recent reply age while duplicate timestamps omit", { timeout: 10_000 }, async () => {
+  const viewer = hex(7);
+  const inboxLive = { status: "live", error: null, supported: true, items: [] };
+  const opsChannel = "f1f2f3f4-1111-4111-8111-111111111111";
+  const epoch = "f2f2f3f4-2222-4222-8222-222222222222";
+  const nowMs = PINNED_NOW_MS;
+  const nowSecs = PINNED_NOW_SECS;
+  const rootDistinct = hex(921);
+  const rootDuplicate = hex(922);
+
+  const actSnap = {
+    status: "live",
+    marker: { epoch, sequence: 1 },
+    refreshedAt: nowMs,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          // 1. Distinct timestamps: 5h needs-you wait + 1m teammate reply -> Row 1 shows "waiting 5h"
+          //    and SourceOfTruthBox MUST retain "1m ago" (even though card.ageText is "1m ago").
+          {
+            root: rootDistinct,
+            openable: true,
+            workspaceKnown: true,
+            startedAt: nowSecs - 6 * 3600,
+            lastAt: nowSecs - 60,
+            rootPreview: "Distinct wait and reply timestamp thread",
+            lastPreview: "Teammate added fresh context",
+            recentReplies: [
+              {
+                id: hex(0x921a),
+                at: nowSecs - 60,
+                author: { pubkey: hex(202), name: "Teammate" },
+                preview: "Teammate added fresh context",
+              },
+            ],
+            agents: [
+              {
+                pubkey: hex(0x921),
+                name: "Reviewer",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: nowSecs - 5 * 3600,
+                text: "Waiting on decision",
+              },
+            ],
+          },
+          // 2. Duplicate timestamps: 5h needs-you wait + 5h teammate reply -> Row 1 shows "waiting 5h"
+          //    and SourceOfTruthBox omits duplicate "5h ago".
+          {
+            root: rootDuplicate,
+            openable: true,
+            workspaceKnown: true,
+            startedAt: nowSecs - 6 * 3600,
+            lastAt: nowSecs - 5 * 3600,
+            rootPreview: "Duplicate wait and reply timestamp thread",
+            lastPreview: "Original question text",
+            recentReplies: [
+              {
+                id: hex(0x922a),
+                at: nowSecs - 5 * 3600,
+                author: { pubkey: hex(203), name: "TeammateB" },
+                preview: "Original question text",
+              },
+            ],
+            agents: [
+              {
+                pubkey: hex(0x922),
+                name: "ReviewerB",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: nowSecs - 5 * 3600,
+                text: "Waiting on decision",
+              },
+            ],
+          },
+          // 3. Sub-minute duplicate: 20s needs-you wait + 20s reply -> Row 1 shows "waiting now"
+          //    and SourceOfTruthBox omits duplicate "now".
+          {
+            root: hex(924),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: nowSecs - 120,
+            lastAt: nowSecs - 20,
+            rootPreview: "Sub-minute duplicate wait and reply thread",
+            lastPreview: "Fresh question text",
+            recentReplies: [
+              {
+                id: hex(0x924a),
+                at: nowSecs - 20,
+                author: { pubkey: hex(205), name: "TeammateD" },
+                preview: "Fresh question text",
+              },
+            ],
+            agents: [
+              {
+                pubkey: hex(0x924),
+                name: "ReviewerD",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: nowSecs - 20,
+                text: "Need quick approval",
+              },
+            ],
+          },
+          // 4. Older wait + sub-minute reply: 5h wait + 20s reply -> Row 1 shows "waiting 5h"
+          //    and SourceOfTruthBox MUST retain "now".
+          {
+            root: hex(925),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: nowSecs - 6 * 3600,
+            lastAt: nowSecs - 20,
+            rootPreview: "Older wait with sub-minute reply thread",
+            lastPreview: "Just added fresh context",
+            recentReplies: [
+              {
+                id: hex(0x925a),
+                at: nowSecs - 20,
+                author: { pubkey: hex(206), name: "TeammateE" },
+                preview: "Just added fresh context",
+              },
+            ],
+            agents: [
+              {
+                pubkey: hex(0x925),
+                name: "ReviewerE",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: nowSecs - 5 * 3600,
+                text: "Waiting on decision",
+              },
+            ],
+          },
+          // 5. Stopped 7h ago (complete all-stopped roster) + human reply 2m ago in done_today ->
+          //    rendered timing shows trustworthy 7h completion age AND preserves visible 2m reply time.
+          {
+            root: hex(923),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: nowSecs - 8 * 3600,
+            lastAt: nowSecs - 2 * 60,
+            rootPreview: "Completed earlier with recent reply",
+            lastPreview: "Looks good to ship",
+            recentReplies: [
+              {
+                id: hex(0x923a),
+                at: nowSecs - 2 * 60,
+                author: { pubkey: hex(204), name: "TeammateC" },
+                preview: "Looks good to ship",
+              },
+            ],
+            agentFacts: {
+              complete: true,
+              allStopped: true,
+              viewerOwnsAgent: true,
+              lastSummaryAt: nowSecs - 7 * 3600,
+              latest: {
+                pubkey: hex(0x923),
+                name: "BuilderC",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: nowSecs - 7 * 3600,
+                text: "Build finished",
+              },
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x923),
+                name: "BuilderC",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: nowSecs - 7 * 3600,
+                text: "Build finished",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const screens = new Map();
+  const client = {
+    addScreen(entry) { screens.set(entry.id, entry); return () => screens.delete(entry.id); },
+    addSidebarHeaderItem() { return () => {}; },
+    rpc(contract) {
+      if (contract.name === "channels.catchup.state") {
+        return Promise.resolve({ checked: {}, watermarks: {}, updatedAt: nowMs, orderUp: null });
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+  const stop = contributeCatchupBoard(
+    client,
+    () => actSnap,
+    () => inboxLive,
+    () => ({ linkedBindings: [], runOpeners: new Map(), runOpenError: null }),
+  );
+  let tree = null;
+  try {
+    const Screen = screens.get(BOARD_SCREEN).Component;
+    await act(async () => {
+      tree = create(
+        React.createElement(Screen, {
+          theme,
+          host: { id: "h1", label: "host" },
+          layout: { compact: false, platform: "web" },
+          navigation: { openAgent: () => {} },
+          params: {},
+        }),
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    const distinctCard = tree.root.findByProps({
+      testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${rootDistinct}`,
+    });
+    const distinctText = textContent(distinctCard);
+    assert.match(distinctText, /waiting 5h/);
+    const distinctSource = distinctCard.findByProps({ testID: "gk-catchup-source-of-truth" });
+    assert.match(textContent(distinctSource), /#ops reply · Teammate · 1m ago/);
+
+    const duplicateCard = tree.root.findByProps({
+      testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${rootDuplicate}`,
+    });
+    const duplicateText = textContent(duplicateCard);
+    assert.match(duplicateText, /waiting 5h/);
+    const duplicateSource = duplicateCard.findByProps({ testID: "gk-catchup-source-of-truth" });
+    assert.match(textContent(duplicateSource), /#ops reply · TeammateB/);
+    assert.doesNotMatch(textContent(duplicateSource), /5h ago/);
+
+    const subMinuteDupCard = tree.root.findByProps({
+      testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${hex(924)}`,
+    });
+    assert.match(textContent(subMinuteDupCard), /waiting now/);
+    const subMinuteDupSource = subMinuteDupCard.findByProps({ testID: "gk-catchup-source-of-truth" });
+    assert.match(textContent(subMinuteDupSource), /#ops reply · TeammateD/);
+    assert.doesNotMatch(textContent(subMinuteDupSource), /· now/);
+
+    const subMinuteDistinctCard = tree.root.findByProps({
+      testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${hex(925)}`,
+    });
+    assert.match(textContent(subMinuteDistinctCard), /waiting 5h/);
+    const subMinuteDistinctSource = subMinuteDistinctCard.findByProps({ testID: "gk-catchup-source-of-truth" });
+    assert.match(textContent(subMinuteDistinctSource), /#ops reply · TeammateE · now/);
+
+    const completedWithReplyCard = tree.root.findByProps({
+      testID: `gk-catchup-card-v1:${viewer}:${opsChannel}:${hex(923)}`,
+    });
+    const completedTiming = completedWithReplyCard.findByProps({ testID: "gk-catchup-card-timing" });
+    assert.equal(textContent(completedTiming), "done 7h ago · updated 2m ago");
+  } finally {
+    if (tree) await act(async () => { tree.unmount(); });
+    stop();
   }
 });

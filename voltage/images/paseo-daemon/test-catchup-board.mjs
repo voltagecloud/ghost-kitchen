@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  CATCHUP_AGING_THRESHOLDS,
   CATCHUP_BUCKETS,
   EXPEDITER_SCOPE_LINE,
   MAX_BLOCKS_PER_CARD,
@@ -15,7 +16,9 @@ import {
   boardSidebarLabel,
   buildGhostKitchenCatchupBoard,
   cleanReceiptText,
+  deriveCardTiming,
   deriveThreadDriveState,
+  formatDurationCompact,
   groupCatchupCards,
   hasBlockingBlock,
   indexVerifiedLinkedBindings,
@@ -2558,4 +2561,2028 @@ test("readOrderUpSummary and parseOrderUpExpediterSummary strictly parse aggrega
   });
   assert.equal(malformedExpediter?.summary?.needsYouCount, 0);
   assert.equal(malformedExpediter?.summary?.expediter, null);
+});
+
+test("Process-vs-Wait timing, progressive aging, FIFO wait ordering, Jidoka stalled active ordering, review-wait isolation, pause/expiry, and Andon pulse summary", () => {
+  assert.equal(formatDurationCompact(45_000), "<1m");
+  assert.equal(formatDurationCompact(18 * 60_000), "18m");
+  assert.equal(formatDurationCompact(3 * 60 * 60_000), "3h");
+  assert.equal(formatDurationCompact(2 * 24 * 60 * 60_000), "2d");
+
+  // Pinned local midday clock so timing/day-boundary fixtures never flake near local midnight.
+  const MIDDAY_MS = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const MIDDAY_SECS = Math.floor(MIDDAY_MS / 1000);
+  const MIDDAY_DAY_START = new Date(2026, 5, 15, 0, 0, 0).getTime();
+  const runC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const runD = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const runE = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+
+  const makeReviewBinding = (root, runId, prNum, updatedAtIso) => ({
+    viewer,
+    epoch,
+    channel: opsChannel,
+    root,
+    runId,
+    state: "succeeded",
+    prUrl: `https://github.com/example/app/pull/${prNum}`,
+    ...(updatedAtIso !== undefined ? { updatedAt: updatedAtIso } : {}),
+    review: {
+      state: "open",
+      merged: false,
+      assignee: viewer,
+      action: "review",
+      head: "a".repeat(40),
+      requestId: `req-${prNum}`,
+    },
+  });
+
+  const activity = {
+    status: "live",
+    marker: { epoch, sequence: 5 },
+    refreshedAt: MIDDAY_MS,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          // Needs you #1: waited 5h -> overdue, sorts FIRST (FIFO)
+          {
+            root: hex(401),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - (5 * 3600 + 12 * 60),
+            lastAt: MIDDAY_SECS - 5 * 3600,
+            rootPreview: "Oldest decision",
+            lastPreview: "Waiting 5h",
+            agents: [
+              {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: MIDDAY_SECS - 5 * 3600,
+                text: "Approve vendor contract?",
+              },
+            ],
+          },
+          // Needs you #2: waited 10m -> fresh, sorts AFTER 5h-old decision (FIFO)
+          {
+            root: hex(402),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 15 * 60,
+            lastAt: MIDDAY_SECS - 10 * 60,
+            rootPreview: "Fresh decision",
+            lastPreview: "Waiting 10m",
+            agents: [
+              {
+                pubkey: hex(102),
+                name: "Pointman",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: MIDDAY_SECS - 10 * 60,
+                text: "Confirm lunch headcount?",
+              },
+            ],
+          },
+          // Ready to check #1: verified review updated 3h ago, with an incidental 1m reply -> wait MUST stay 3h!
+          {
+            root: hex(403),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - (3 * 3600 + 10 * 60),
+            lastAt: MIDDAY_SECS - 60,
+            rootPreview: "Older review PR",
+            lastPreview: "Incidental chat 1m ago",
+            recentReplies: [
+              { id: hex(493), at: MIDDAY_SECS - 60, author: { pubkey: otherViewer, name: "Teammate" }, preview: "Incidental chat 1m ago" },
+            ],
+            agents: [
+              {
+                pubkey: hex(101),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: MIDDAY_SECS - 3 * 3600,
+                text: "PR ready for review.",
+              },
+            ],
+          },
+          // Ready to check #2: verified review updated 5m ago -> fresh, sorts AFTER 3h-old review (FIFO)
+          {
+            root: hex(404),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 12 * 60,
+            lastAt: MIDDAY_SECS - 5 * 60,
+            rootPreview: "Recent review PR",
+            lastPreview: "PR ready",
+            agents: [
+              {
+                pubkey: hex(102),
+                name: "Pointman",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: MIDDAY_SECS - 5 * 60,
+                text: "PR ready for review.",
+              },
+            ],
+          },
+          // Ready to check #3: verified review WITHOUT updatedAt on 5h-old thread -> NEVER infer 5h wait from incidental activity!
+          {
+            root: hex(410),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 6 * 3600,
+            lastAt: MIDDAY_SECS - 5 * 3600,
+            rootPreview: "Untimed review PR",
+            lastPreview: "Old thread chat",
+            agents: [],
+          },
+          // In progress #1: flowing smoothly (working agent, last update 2m ago)
+          {
+            root: hex(405),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 6 * 60,
+            lastAt: MIDDAY_SECS - 2 * 60,
+            rootPreview: "Smooth active job",
+            lastPreview: "Working...",
+            agents: [
+              {
+                pubkey: hex(103),
+                name: "Scout",
+                owner: { pubkey: viewer, name: "You" },
+                state: "working",
+                source: "summary",
+                at: MIDDAY_SECS - 2 * 60,
+                text: "Collecting data",
+              },
+            ],
+          },
+          // In progress #2: linked running run quiet 25m -> Jidoka sorts FIRST
+          {
+            root: hex(406),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 45 * 60,
+            lastAt: MIDDAY_SECS - 25 * 60,
+            rootPreview: "Silent active job",
+            lastPreview: "Still working...",
+            agents: [],
+          },
+          // Paused thread with review binding -> stays done_today (`parked`), never enters ready_to_check or oldestWaiting.
+          {
+            root: hex(411),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 8 * 3600,
+            lastAt: MIDDAY_SECS - 7 * 3600,
+            rootPreview: "Paused review thread",
+            lastPreview: "Paused by owner",
+            paused: { pubkey: viewer, name: "You" },
+            agents: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const linkedBindings = [
+    makeReviewBinding(hex(403), runB, 403, new Date(MIDDAY_MS - 3 * 3600_000).toISOString()),
+    makeReviewBinding(hex(404), runC, 404, new Date(MIDDAY_MS - 5 * 60_000).toISOString()),
+    makeReviewBinding(hex(410), runD, 410, undefined),
+    makeReviewBinding(hex(411), runE, 411, new Date(MIDDAY_MS - 7 * 3600_000).toISOString()),
+    {
+      viewer,
+      epoch,
+      channel: opsChannel,
+      root: hex(406),
+      runId: runA,
+      state: "running",
+      step: "Running long check",
+      updatedAt: new Date(MIDDAY_MS - 25 * 60_000).toISOString(),
+    },
+  ];
+
+  const model = buildGhostKitchenCatchupBoard({
+    activity,
+    inbox: { status: "live", items: [] },
+    linkedBindings,
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+
+  // FIFO inside waiting buckets: oldest known waiting first; untimed review follows without inferring wait.
+  assert.deepEqual(
+    model.byBucket.needs_you.map((c) => c.title),
+    ["Oldest decision", "Fresh decision"],
+  );
+  assert.deepEqual(
+    model.byBucket.ready_to_check.map((c) => c.title),
+    ["Older review PR", "Recent review PR", "Untimed review PR"],
+  );
+  // Jidoka inside in_progress: stalled (>20m quiet) bubbles above smoothly flowing work.
+  assert.deepEqual(
+    model.byBucket.in_progress.map((c) => c.title),
+    ["Silent active job", "Smooth active job"],
+  );
+  // Paused thread with review binding stays in done_today (`parked`) with neutral age (never "done ...").
+  const pausedCard = model.byBucket.done_today.find((c) => c.root === hex(411));
+  assert.ok(pausedCard);
+  assert.equal(pausedCard.driveState, "parked");
+  assert.equal(pausedCard.canCheck, false);
+  assert.equal(pausedCard.waitingSinceMs, null);
+  assert.equal(pausedCard.hasCompletionEvidence, false);
+  const pausedTiming = deriveCardTiming(pausedCard, MIDDAY_MS);
+  assert.equal(pausedTiming.workMs, null);
+  assert.equal(pausedTiming.label, "7h ago");
+  assert.doesNotMatch(pausedTiming.label ?? "", /\bdone\b/i);
+
+  // Andon pulse aggregates on model.
+  assert.equal(model.nowMs, MIDDAY_MS);
+  assert.equal(model.stoppedCount, 2);
+  assert.equal(model.waitingCount, 5);
+  assert.equal(model.stalledActiveCount, 1);
+  assert.equal(model.oldestWaiting?.title, "Oldest decision");
+  assert.equal(model.oldestWaiting?.waitMs, 5 * 60 * 60_000);
+  assert.equal(model.oldestWaiting?.bucket, "needs_you");
+
+  // Process-vs-Wait derivation: human thread `startedAt` is NOT evidence of agent work,
+  // and incidental thread replies never reset verified review wait or fabricate untimed review wait.
+  const overdueTiming = deriveCardTiming(model.byBucket.needs_you[0], MIDDAY_MS);
+  assert.equal(overdueTiming.agingTier, "overdue");
+  assert.equal(overdueTiming.workMs, null);
+  assert.equal(overdueTiming.waitRatio, null);
+  assert.equal(overdueTiming.label, "waiting 5h");
+
+  const warmingTiming = deriveCardTiming(model.byBucket.ready_to_check[0], MIDDAY_MS);
+  assert.equal(warmingTiming.agingTier, "warming");
+  assert.equal(warmingTiming.waitMs, 3 * 60 * 60_000);
+  assert.equal(warmingTiming.workMs, null);
+  assert.equal(warmingTiming.waitRatio, null);
+  assert.equal(warmingTiming.label, "waiting 3h");
+
+  const untimedReviewCard = model.byBucket.ready_to_check[2];
+  assert.equal(untimedReviewCard.waitingSinceMs, null);
+  const untimedReviewTiming = deriveCardTiming(untimedReviewCard, MIDDAY_MS);
+  assert.equal(untimedReviewTiming.waitMs, null);
+  assert.equal(untimedReviewTiming.agingTier, "fresh");
+  assert.equal(untimedReviewTiming.label, "5h ago");
+
+  const stalledTiming = deriveCardTiming(model.byBucket.in_progress[0], MIDDAY_MS);
+  assert.equal(stalledTiming.isStalled, true);
+  assert.equal(stalledTiming.agingTier, "stalled");
+  assert.equal(stalledTiming.activeMs, null);
+  assert.equal(stalledTiming.label, "quiet 25m");
+
+  const smoothTiming = deriveCardTiming(model.byBucket.in_progress[1], MIDDAY_MS);
+  assert.equal(smoothTiming.isStalled, false);
+  assert.equal(smoothTiming.agingTier, "quiet");
+  assert.equal(smoothTiming.activeMs, null);
+  assert.equal(smoothTiming.label, "2m ago");
+
+  // Stale/expired activity snapshot drops linked review bindings so expired reads never populate ready_to_check.
+  const staleModel = buildGhostKitchenCatchupBoard({
+    activity: { ...activity, refreshedAt: MIDDAY_MS - 30 * 60_000 },
+    inbox: { status: "live", items: [] },
+    linkedBindings,
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+  assert.equal(staleModel.feedHealth, "stale");
+  assert.equal(staleModel.counts.ready_to_check, 0);
+
+  // Explicit `workStartedAtMs` evidence still produces Process-vs-Wait labels and waitRatio split bars.
+  const explicitWorkWait = deriveCardTiming(
+    {
+      bucket: "ready_to_check",
+      activityMs: MIDDAY_MS - 3 * 60 * 60_000,
+      workStartedAtMs: MIDDAY_MS - (3 * 60 + 10) * 60_000,
+      waitingSinceMs: MIDDAY_MS - 3 * 60 * 60_000,
+      checkedAtMs: null,
+      ageText: "3h ago",
+    },
+    MIDDAY_MS,
+  );
+  assert.equal(explicitWorkWait.agingTier, "warming");
+  assert.equal(explicitWorkWait.label, "10m work · waiting 3h");
+  assert.ok(explicitWorkWait.waitRatio !== null && explicitWorkWait.waitRatio > 0.9);
+
+  const explicitStalledActive = deriveCardTiming(
+    {
+      bucket: "in_progress",
+      activityMs: MIDDAY_MS - 25 * 60_000,
+      workStartedAtMs: MIDDAY_MS - 45 * 60_000,
+      waitingSinceMs: null,
+      hasWorkEvidence: true,
+      checkedAtMs: null,
+      ageText: "25m ago",
+    },
+    MIDDAY_MS,
+  );
+  assert.equal(explicitStalledActive.isStalled, true);
+  assert.equal(explicitStalledActive.label, "running 45m · quiet 25m");
+
+  // Pending/queued linked run never claims "running" or falsely stalls.
+  const queuedTiming = deriveCardTiming(
+    {
+      bucket: "in_progress",
+      activityMs: MIDDAY_MS - 30 * 60_000,
+      workStartedAtMs: null,
+      waitingSinceMs: null,
+      checkedAtMs: null,
+      ageText: "30m ago",
+      orderUpState: "pending",
+    },
+    MIDDAY_MS,
+  );
+  assert.equal(queuedTiming.isStalled, false);
+  assert.equal(queuedTiming.label, "queued 30m");
+  assert.equal(CATCHUP_AGING_THRESHOLDS.inProgressStalledMs, 20 * 60_000);
+
+  // Fresh linked-run updatedAt on an older thread prevents false stall, waiting agents never count
+  // as running/stalled/newResult, and zero-duration waiting cards still populate `oldestWaiting`.
+  const edgeActivity = {
+    status: "live",
+    marker: { epoch, sequence: 6 },
+    refreshedAt: MIDDAY_MS,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          {
+            root: hex(407),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 40 * 60,
+            lastAt: MIDDAY_SECS - 40 * 60,
+            rootPreview: "Fresh linked run on older thread",
+            lastPreview: "Kickoff",
+            agents: [],
+          },
+          {
+            root: hex(408),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 30 * 60,
+            lastAt: MIDDAY_SECS - 5 * 60,
+            starter: { pubkey: viewer, name: "You" },
+            rootPreview: "Waiting agent thread",
+            lastPreview: "Waiting on dependency",
+            agents: [
+              {
+                pubkey: hex(105),
+                name: "Scout",
+                owner: { pubkey: viewer, name: "You" },
+                state: "waiting",
+                source: "summary",
+                at: MIDDAY_SECS - 5 * 60,
+                text: "Waiting for CI slot",
+              },
+            ],
+            agentFacts: {
+              complete: true,
+              viewerOwnsAgent: true,
+              allStopped: false,
+              latest: null,
+              viewerBlocked: null,
+              active: {
+                pubkey: hex(105),
+                name: "Scout",
+                owner: { pubkey: viewer, name: "You" },
+                state: "waiting",
+                source: "summary",
+                at: MIDDAY_SECS - 5 * 60,
+                text: "Waiting for CI slot",
+              },
+            },
+          },
+          {
+            root: hex(409),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 60,
+            lastAt: MIDDAY_SECS,
+            rootPreview: "Brand new review PR",
+            lastPreview: "Just opened",
+            agents: [
+              {
+                pubkey: hex(106),
+                name: "Forger",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: MIDDAY_SECS,
+                text: "Done right now",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const edgeModel = buildGhostKitchenCatchupBoard({
+    activity: edgeActivity,
+    inbox: { status: "live", items: [] },
+    linkedBindings: [
+      {
+        viewer,
+        epoch,
+        channel: opsChannel,
+        root: hex(407),
+        runId: runA,
+        state: "running",
+        step: "Verifying tests",
+        updatedAt: new Date(MIDDAY_MS - 2 * 60_000).toISOString(),
+      },
+      {
+        viewer,
+        epoch,
+        channel: opsChannel,
+        root: hex(408),
+        runId: runB,
+        state: "pending",
+        step: "Queued",
+        updatedAt: new Date(MIDDAY_MS - 5 * 60_000).toISOString(),
+      },
+      makeReviewBinding(hex(409), runC, 409, new Date(MIDDAY_MS).toISOString()),
+    ],
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+  const freshLinkedCard = edgeModel.cards.find((c) => c.root === hex(407));
+  assert.equal(deriveCardTiming(freshLinkedCard, MIDDAY_MS).isStalled, false);
+  const waitingAgentCard = edgeModel.cards.find((c) => c.root === hex(408));
+  assert.equal(waitingAgentCard?.bucket, "in_progress");
+  assert.equal(waitingAgentCard?.hasWorkEvidence, false);
+  assert.equal(waitingAgentCard?.workStartedAtMs, null);
+  assert.equal(waitingAgentCard?.newResult, null);
+  assert.equal(deriveCardTiming(waitingAgentCard, MIDDAY_MS).isStalled, false);
+  assert.doesNotMatch(deriveCardTiming(waitingAgentCard, MIDDAY_MS).label ?? "", /^running\b/);
+  assert.equal(edgeModel.oldestWaiting?.title, "Brand new review PR");
+  assert.equal(edgeModel.oldestWaiting?.waitMs, 0);
+});
+
+test("wait age derives from unresolved mention/decision/blocker (watermark separate) and suppresses work/stall without evidence", () => {
+  const MIDDAY_MS = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const MIDDAY_SECS = Math.floor(MIDDAY_MS / 1000);
+  const MIDDAY_DAY_START = new Date(2026, 5, 15, 0, 0, 0).getTime();
+  const runMasked = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const waitEpoch = "ep-wait-1";
+
+  const activity = {
+    status: "live",
+    marker: { epoch: waitEpoch, sequence: 9 },
+    refreshedAt: MIDDAY_MS,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          // Thread A: 5h-old unread owner mention + 1m-old unrelated reply -> wait stays 5h while watermark tracks 1m reply.
+          {
+            root: hex(601),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 6 * 3600,
+            lastAt: MIDDAY_SECS - 60,
+            rootPreview: "5h mention with 1m reply",
+            lastPreview: "Side note 1m ago",
+            recentReplies: [
+              {
+                id: "ev-reply-1m",
+                at: MIDDAY_SECS - 60,
+                author: { pubkey: hex(201), name: "Teammate" },
+                preview: "Side note 1m ago",
+              },
+            ],
+            agents: [],
+          },
+          // Thread B: 10m-old unread owner mention -> sorts AFTER Thread A (FIFO).
+          {
+            root: hex(602),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 20 * 60,
+            lastAt: MIDDAY_SECS - 10 * 60,
+            rootPreview: "10m fresh mention",
+            lastPreview: "Quick question 10m ago",
+            agents: [],
+          },
+          // Thread C: pure human thread (started 4h ago, reply 15m ago) -> done_today, no work evidence or split bar.
+          {
+            root: hex(603),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 4 * 3600,
+            lastAt: MIDDAY_SECS - 15 * 60,
+            rootPreview: "Human discussion thread",
+            lastPreview: "Following up on notes",
+            agents: [],
+          },
+          // Thread D: masked non-viewer waiting linked run (updated 45m ago) -> neutral elapsed, NO stall, NO decision leak.
+          {
+            root: hex(604),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 60 * 60,
+            lastAt: MIDDAY_SECS - 45 * 60,
+            rootPreview: "Teammate run waiting quietly",
+            lastPreview: "Kickoff",
+            agents: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const inbox = {
+    status: "live",
+    items: [
+      {
+        channel: opsChannel,
+        root_id: hex(601),
+        preview: "5h mention with 1m reply",
+        latest_event_time: MIDDAY_SECS - 60,
+        owner_mention: {
+          unread: true,
+          event_time: MIDDAY_SECS - 5 * 3600,
+          author: hex(201),
+          preview: "Can you sign off on the Q3 plan?",
+        },
+      },
+      {
+        channel: opsChannel,
+        root_id: hex(602),
+        preview: "10m fresh mention",
+        latest_event_time: MIDDAY_SECS - 10 * 60,
+        owner_mention: {
+          unread: true,
+          event_time: MIDDAY_SECS - 10 * 60,
+          author: hex(202),
+          preview: "Quick sanity check?",
+        },
+      },
+    ],
+  };
+
+  const directMaskedInProgress = {
+    viewer,
+    epoch: waitEpoch,
+    channel: opsChannel,
+    root: hex(604),
+    runId: runMasked,
+    state: "running",
+    maskedWait: true,
+    step: "AlphaStepToken801",
+    outcome: "BravoOutcomeToken802",
+    blocker: "CharlieBlockerToken803",
+    updatedAt: new Date(MIDDAY_MS - 45 * 60_000).toISOString(),
+  };
+  for (const s of [directMaskedInProgress.step, directMaskedInProgress.outcome, directMaskedInProgress.blocker]) {
+    assert.equal(cleanReceiptText(s), s, "sentinel must survive cleanReceiptText unchanged");
+  }
+
+  const model = buildGhostKitchenCatchupBoard({
+    activity,
+    inbox,
+    linkedBindings: [directMaskedInProgress],
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+
+  // 1. Wait age, FIFO order, and oldestWaiting all reflect the 5h unresolved mention, not the 1m reply.
+  assert.deepEqual(
+    model.byBucket.needs_you.map((c) => c.title),
+    ["5h mention with 1m reply", "10m fresh mention"],
+  );
+  const fiveHourCard = model.byBucket.needs_you[0];
+  const tenMinCard = model.byBucket.needs_you[1];
+  const fiveHourTiming = deriveCardTiming(fiveHourCard, MIDDAY_MS);
+  const tenMinTiming = deriveCardTiming(tenMinCard, MIDDAY_MS);
+
+  assert.equal(fiveHourCard.waitingSinceMs, (MIDDAY_SECS - 5 * 3600) * 1000);
+  assert.equal(fiveHourTiming.waitMs, 5 * 60 * 60_000);
+  assert.equal(fiveHourTiming.label, "waiting 5h");
+  assert.equal(fiveHourTiming.agingTier, "overdue");
+  assert.equal(tenMinTiming.waitMs, 10 * 60_000);
+  assert.equal(tenMinTiming.label, "waiting 10m");
+  assert.equal(model.oldestWaiting?.title, "5h mention with 1m reply");
+  assert.equal(model.oldestWaiting?.waitMs, 5 * 60 * 60_000);
+
+  // Watermark stays separate and tracks the 1m latest reply.
+  assert.equal(fiveHourCard.activityMs, (MIDDAY_SECS - 60) * 1000);
+  assert.match(fiveHourCard.watermarkId ?? "", new RegExp(`t:${MIDDAY_SECS - 60}.*ev-reply-1m`));
+
+  // 2. Pure human thread root stays calm in done_today and never fabricates completion wording or work duration.
+  const humanCard = model.cards.find((c) => c.root === hex(603));
+  assert.ok(humanCard);
+  assert.equal(humanCard.bucket, "done_today");
+  assert.equal(humanCard.canCheck, false);
+  assert.equal(humanCard.workStartedAtMs, null);
+  assert.equal(humanCard.waitingSinceMs, null);
+  assert.equal(humanCard.hasWorkEvidence, false);
+  assert.equal(humanCard.hasCompletionEvidence, false);
+  const humanTiming = deriveCardTiming(humanCard, MIDDAY_MS);
+  assert.equal(humanTiming.workMs, null);
+  assert.equal(humanTiming.waitRatio, null);
+  assert.equal(humanTiming.label, "15m ago");
+  assert.doesNotMatch(humanTiming.label ?? "", /\bdone\b/i);
+
+  // 3. Masked non-viewer wait projected as `running` never implies stall or active work duration, and leaks nothing.
+  const maskedCard = model.byBucket.in_progress.find((c) => c.root === hex(604));
+  assert.ok(maskedCard);
+  assert.equal(maskedCard.hasWorkEvidence, false);
+  assert.equal(maskedCard.workStartedAtMs, null);
+  const maskedTiming = deriveCardTiming(maskedCard, MIDDAY_MS);
+  assert.equal(maskedTiming.isStalled, false);
+  assert.equal(maskedTiming.activeMs, null);
+  assert.equal(maskedTiming.agingTier, "quiet");
+  assert.equal(maskedTiming.label, "45m ago");
+  assert.equal(model.stalledActiveCount, 0);
+  assert.doesNotMatch(maskedCard.statusLine, /waiting|decision|blocked/i);
+  assert.doesNotMatch(
+    JSON.stringify({ maskedCard, maskedTiming }),
+    /AlphaStepToken801|BravoOutcomeToken802|CharlieBlockerToken803/,
+  );
+  // Central normalization must never mutate caller-supplied binding objects.
+  assert.equal(directMaskedInProgress.step, "AlphaStepToken801");
+  assert.equal(directMaskedInProgress.outcome, "BravoOutcomeToken802");
+  assert.equal(directMaskedInProgress.blocker, "CharlieBlockerToken803");
+
+  // 4. Direct masked binding + unrelated unread viewer mention on a writable thread enters `needs_you`
+  //    and MUST use the exact safe mention fallback prompt without leaking masked blocker/step/outcome,
+  //    while an authorized viewer-owned decision (positive control) preserves its step and blocker.
+  const runMaskedMention = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const runAuthorized = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const maskedMentionInput = {
+    viewer,
+    epoch: waitEpoch,
+    channel: opsChannel,
+    root: hex(605),
+    runId: runMaskedMention,
+    state: "running",
+    maskedWait: true,
+    step: "DeltaStepToken804",
+    outcome: "EchoOutcomeToken805",
+    blocker: "FoxtrotBlockerToken806",
+    updatedAt: new Date(MIDDAY_MS - 35 * 60_000).toISOString(),
+  };
+  const authorizedInput = {
+    viewer,
+    epoch: waitEpoch,
+    channel: opsChannel,
+    root: hex(606),
+    runId: runAuthorized,
+    state: "waiting",
+    step: "ViewerControlStep808",
+    outcome: null,
+    blocker: "ApproveViewerControl807",
+    updatedAt: new Date(MIDDAY_MS - 12 * 60_000).toISOString(),
+  };
+  for (const s of [
+    maskedMentionInput.step,
+    maskedMentionInput.outcome,
+    maskedMentionInput.blocker,
+    authorizedInput.step,
+    authorizedInput.blocker,
+  ]) {
+    assert.equal(cleanReceiptText(s), s, "sentinel must survive cleanReceiptText unchanged");
+  }
+
+  const mentionMaskModel = buildGhostKitchenCatchupBoard({
+    activity: {
+      status: "live",
+      marker: { epoch: waitEpoch, sequence: 10 },
+      refreshedAt: MIDDAY_MS,
+      error: null,
+      viewer,
+      channels: [
+        {
+          channel: opsChannel,
+          name: "ops",
+          canPost: true,
+          threads: [
+            {
+              root: hex(605),
+              openable: true,
+              workspaceKnown: true,
+              startedAt: MIDDAY_SECS - 60 * 60,
+              lastAt: MIDDAY_SECS - 10 * 60,
+              rootPreview: "Thread with mention and masked run",
+              lastPreview: "Can you chime in on the doc?",
+              agents: [],
+            },
+            {
+              root: hex(606),
+              openable: true,
+              workspaceKnown: true,
+              startedAt: MIDDAY_SECS - 30 * 60,
+              lastAt: MIDDAY_SECS - 12 * 60,
+              rootPreview: "Authorized viewer decision thread",
+              lastPreview: "Waiting for your approval",
+              agents: [],
+            },
+          ],
+        },
+      ],
+    },
+    inbox: {
+      status: "live",
+      items: [
+        {
+          channel: opsChannel,
+          root_id: hex(605),
+          preview: "Can you chime in on the doc?",
+          latest_event_time: MIDDAY_SECS - 10 * 60,
+          owner_mention: {
+            unread: true,
+            event_time: MIDDAY_SECS - 10 * 60,
+            author: hex(203),
+            preview: "Can you chime in on the doc?",
+          },
+        },
+      ],
+    },
+    linkedBindings: [maskedMentionInput, authorizedInput],
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+
+  const maskedMentionCard = mentionMaskModel.byBucket.needs_you.find((c) => c.root === hex(605));
+  assert.ok(maskedMentionCard, "unread viewer mention routes thread to needs_you");
+  const askBlock = (maskedMentionCard.blocks ?? []).find((b) => b.id === "ask-respond");
+  assert.ok(askBlock, "needs_you card has ask-respond block");
+  assert.equal(
+    askBlock.prompt,
+    "You were mentioned in this thread; open to respond.",
+    "masked binding blocker must never override safe unread-mention prompt",
+  );
+  assert.doesNotMatch(
+    JSON.stringify(maskedMentionCard),
+    /DeltaStepToken804|EchoOutcomeToken805|FoxtrotBlockerToken806/,
+  );
+  assert.equal(maskedMentionInput.step, "DeltaStepToken804", "caller binding not mutated");
+  assert.equal(maskedMentionInput.outcome, "EchoOutcomeToken805", "caller binding not mutated");
+  assert.equal(maskedMentionInput.blocker, "FoxtrotBlockerToken806", "caller binding not mutated");
+
+  const authorizedCard = mentionMaskModel.byBucket.needs_you.find((c) => c.root === hex(606));
+  assert.ok(authorizedCard, "authorized viewer decision enters needs_you");
+  const authAsk = (authorizedCard.blocks ?? []).find((b) => b.id === "ask-respond");
+  assert.equal(authAsk?.prompt, "ApproveViewerControl807");
+  assert.match(JSON.stringify(authorizedCard), /ViewerControlStep808/);
+});
+
+test("preserves #274 working-first primary selection beyond 16-agent preview with older waiting rows and same-second tie separately from waiting FIFO", () => {
+  const MIDDAY_MS = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const MIDDAY_SECS = Math.floor(MIDDAY_MS / 1000);
+  const MIDDAY_DAY_START = new Date(2026, 5, 15, 0, 0, 0).getTime();
+
+  // 16 preview agents: 12 older waiting rows + 4 older working rows.
+  const previewAgents = [
+    ...Array.from({ length: 12 }, (_, idx) => ({
+      pubkey: hex(0x800 + idx),
+      name: `Waiter-${idx + 1}`,
+      owner: { pubkey: viewer, name: "You" },
+      state: "waiting",
+      source: "summary",
+      at: MIDDAY_SECS - (700 - idx * 10),
+      summaryId: hex(0x8000 + idx),
+      text: `Waiting row ${idx + 1}`,
+    })),
+    ...Array.from({ length: 4 }, (_, idx) => ({
+      pubkey: hex(0x820 + idx),
+      name: `PreviewWorker-${idx + 1}`,
+      owner: { pubkey: viewer, name: "You" },
+      state: "working",
+      source: "summary",
+      at: MIDDAY_SECS - (180 - idx * 10),
+      summaryId: hex(0x8100 + idx),
+      text: `Preview working ${idx + 1}`,
+    })),
+  ];
+  const clippedNewestWorker = {
+    pubkey: hex(0x8ff),
+    name: "ClippedWorker",
+    owner: { pubkey: viewer, name: "You" },
+    state: "working",
+    source: "summary",
+    at: MIDDAY_SECS - 30,
+    summaryId: hex(0x8fff),
+    text: "Newest working update beyond 16-agent preview",
+  };
+
+  const tieAt = MIDDAY_SECS - 45;
+  const activity = {
+    status: "live",
+    marker: { epoch: "ep-274-reconcile", sequence: 1 },
+    refreshedAt: MIDDAY_MS,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          {
+            root: hex(711),
+            openable: true,
+            workspaceKnown: true,
+            lastAt: MIDDAY_SECS - 30,
+            rootPreview: "Large roster thread",
+            lastPreview: "Preview working 4",
+            agents: previewAgents,
+            agentFacts: {
+              complete: true,
+              viewerOwnsAgent: true,
+              lastSummaryAt: MIDDAY_SECS - 30,
+              allStopped: false,
+              latest: null,
+              viewerBlocked: null,
+              active: clippedNewestWorker,
+            },
+          },
+          {
+            root: hex(712),
+            openable: true,
+            workspaceKnown: true,
+            lastAt: tieAt,
+            rootPreview: "Same-second working tie thread",
+            lastPreview: "Tie update",
+            agents: [
+              {
+                pubkey: hex(0x901),
+                name: "OldWaiter",
+                owner: { pubkey: viewer, name: "You" },
+                state: "waiting",
+                source: "summary",
+                at: MIDDAY_SECS - 900,
+                summaryId: hex(0x9001),
+                text: "Older waiting row",
+              },
+              {
+                pubkey: hex(0x902),
+                name: "LowIdWorker",
+                owner: { pubkey: viewer, name: "You" },
+                state: "working",
+                source: "summary",
+                at: tieAt,
+                summaryId: hex(0x1000),
+                text: "Lower summaryId update",
+              },
+              {
+                pubkey: hex(0x903),
+                name: "HighIdWorker",
+                owner: { pubkey: viewer, name: "You" },
+                state: "working",
+                source: "summary",
+                at: tieAt,
+                summaryId: hex(0x2000),
+                text: "Higher summaryId update",
+              },
+            ],
+          },
+          // Two waiting rows in needs_you to verify FIFO ordering stays independent of active primary selection.
+          {
+            root: hex(713),
+            openable: true,
+            workspaceKnown: true,
+            lastAt: MIDDAY_SECS - 10 * 60,
+            rootPreview: "Newer ask",
+            lastPreview: "Newer ask",
+            agents: [
+              {
+                pubkey: hex(0x910),
+                name: "RecentAsker",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: MIDDAY_SECS - 10 * 60,
+                text: "Recent question?",
+              },
+            ],
+          },
+          {
+            root: hex(714),
+            openable: true,
+            workspaceKnown: true,
+            lastAt: MIDDAY_SECS - 4 * 3600,
+            rootPreview: "Older ask",
+            lastPreview: "Older ask",
+            agents: [
+              {
+                pubkey: hex(0x911),
+                name: "OldAsker",
+                owner: { pubkey: viewer, name: "You" },
+                state: "needs-you",
+                source: "summary",
+                at: MIDDAY_SECS - 4 * 3600,
+                text: "Older question?",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const model = buildGhostKitchenCatchupBoard({
+    activity,
+    inbox: { status: "live", items: [] },
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+
+  const largeCard = model.byBucket.in_progress.find((c) => c.root === hex(711));
+  assert.ok(largeCard);
+  assert.equal(largeCard.actor?.name, "ClippedWorker");
+  assert.equal(largeCard.receipt, "Newest working update beyond 16-agent preview");
+  assert.equal(largeCard.hasWorkEvidence, true);
+  assert.equal(deriveCardTiming(largeCard, MIDDAY_MS).isStalled, false);
+
+  const tieCard = model.byBucket.in_progress.find((c) => c.root === hex(712));
+  assert.ok(tieCard);
+  assert.equal(tieCard.actor?.name, "HighIdWorker");
+  assert.equal(tieCard.receipt, "Higher summaryId update");
+  assert.equal(tieCard.hasWorkEvidence, true);
+
+  assert.deepEqual(
+    model.byBucket.needs_you.map((c) => c.title),
+    ["Older ask", "Newer ask"],
+    "waiting-bucket FIFO remains separate from working-first active primary selection",
+  );
+});
+
+test("done_today requires actual completion evidence for done wording and work duration, and stoppedCount excludes mention-only needs_you", () => {
+  const MIDDAY_MS = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const MIDDAY_SECS = Math.floor(MIDDAY_MS / 1000);
+  const MIDDAY_DAY_START = new Date(2026, 5, 15, 0, 0, 0).getTime();
+  const epoch = "e1e2e3e4-f5f6-4a7b-8c9d-0e1f2a3b4c5d";
+  const opsChannel = "9a9b9c9d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
+  const runSucceeded = "91111111-1111-4111-8111-111111111111";
+  const runPaused = "92222222-2222-4222-8222-222222222222";
+  const runReady = "93333333-3333-4333-8333-333333333333";
+  const runFailed = "94444444-4444-4444-8444-444444444444";
+
+  const activity = {
+    status: "live",
+    marker: { epoch, sequence: 1 },
+    refreshedAt: MIDDAY_MS,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          // 1. Paused thread WITH stopped agent and succeeded run -> still parked, NO completion wording.
+          {
+            root: hex(801),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 3 * 3600,
+            lastAt: MIDDAY_SECS - 20 * 60,
+            rootPreview: "Paused thread with old completion",
+            lastPreview: "Paused by you",
+            paused: { pubkey: viewer, name: "You" },
+            agents: [
+              {
+                pubkey: hex(0x801),
+                name: "Builder",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: MIDDAY_SECS - 25 * 60,
+                text: "Old run finished before pause",
+              },
+            ],
+          },
+          // 2. Ordinary human update thread -> NO completion wording.
+          {
+            root: hex(802),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 50 * 60,
+            lastAt: MIDDAY_SECS - 12 * 60,
+            rootPreview: "Ordinary human update thread",
+            lastPreview: "Shared quick status note",
+            agents: [],
+          },
+          // 3. Real completion via stopped agent -> HAS completion wording.
+          {
+            root: hex(803),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 40 * 60,
+            lastAt: MIDDAY_SECS - 10 * 60,
+            rootPreview: "Stopped agent completion control",
+            lastPreview: "All checks green",
+            agentFacts: {
+              complete: true,
+              allStopped: true,
+              viewerOwnsAgent: true,
+              lastSummaryAt: MIDDAY_SECS - 10 * 60,
+              latest: {
+                pubkey: hex(0x803),
+                name: "Verifier",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: MIDDAY_SECS - 10 * 60,
+                text: "Finished verification",
+              },
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x803),
+                name: "Verifier",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: MIDDAY_SECS - 10 * 60,
+                text: "Finished verification",
+              },
+            ],
+          },
+          // 4. Real completion via succeeded linked run (no PR) -> HAS completion wording.
+          {
+            root: hex(804),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 35 * 60,
+            lastAt: MIDDAY_SECS - 8 * 60,
+            rootPreview: "Succeeded linked run control",
+            lastPreview: "Run completed",
+            agents: [],
+          },
+          // 5. Mention-only needs_you (45m old) -> NOT a stopped agent/run, tracks oldestNeedsYouWaitMs.
+          {
+            root: hex(805),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 60 * 60,
+            lastAt: MIDDAY_SECS - 45 * 60,
+            rootPreview: "Mention-only aged 45m",
+            lastPreview: "@you quick question",
+            agents: [],
+          },
+          // 6. Ready-to-check PR (1h old, older than 45m mention) -> tracks oldestReadyWaitMs independently.
+          {
+            root: hex(806),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: MIDDAY_SECS - 90 * 60,
+            lastAt: MIDDAY_SECS - 60 * 60,
+            rootPreview: "Ready PR aged 1h",
+            lastPreview: "PR ready",
+            agents: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const linkedBindings = [
+    {
+      viewer,
+      epoch,
+      channel: opsChannel,
+      root: hex(801),
+      runId: runPaused,
+      state: "succeeded",
+      updatedAt: new Date(MIDDAY_MS - 20 * 60_000).toISOString(),
+    },
+    {
+      viewer,
+      epoch,
+      channel: opsChannel,
+      root: hex(804),
+      runId: runSucceeded,
+      state: "succeeded",
+      updatedAt: new Date(MIDDAY_MS - 8 * 60_000).toISOString(),
+    },
+    {
+      viewer,
+      epoch,
+      channel: opsChannel,
+      root: hex(806),
+      runId: runReady,
+      state: "succeeded",
+      prUrl: "https://github.com/voltagecloud/ghost-kitchen/pull/806",
+      review: {
+        state: "open",
+        merged: false,
+        assignee: viewer,
+        action: "review",
+        head: "feedface806",
+        requestId: "req-806",
+      },
+      updatedAt: new Date(MIDDAY_MS - 60 * 60_000).toISOString(),
+    },
+  ];
+
+  const inbox = {
+    status: "live",
+    items: [
+      {
+        channel: opsChannel,
+        root_id: hex(805),
+        unread: true,
+        latest_event_time: MIDDAY_SECS - 45 * 60,
+        preview: "@you quick question",
+        owner_mention: {
+          unread: true,
+          event_time: MIDDAY_SECS - 45 * 60,
+          author: hex(202),
+          preview: "@you quick question",
+        },
+      },
+    ],
+  };
+
+  const model = buildGhostKitchenCatchupBoard({
+    activity,
+    inbox,
+    linkedBindings,
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+
+  // Paused and ordinary updates stay neutral (never "done ...").
+  const pausedDone = model.byBucket.done_today.find((c) => c.root === hex(801));
+  assert.ok(pausedDone);
+  assert.equal(pausedDone.hasCompletionEvidence, false);
+  assert.equal(deriveCardTiming(pausedDone, MIDDAY_MS).label, "20m ago");
+  assert.equal(deriveCardTiming(pausedDone, MIDDAY_MS).workMs, null);
+
+  const ordinaryDone = model.byBucket.done_today.find((c) => c.root === hex(802));
+  assert.ok(ordinaryDone);
+  assert.equal(ordinaryDone.hasCompletionEvidence, false);
+  assert.equal(deriveCardTiming(ordinaryDone, MIDDAY_MS).label, "12m ago");
+  assert.equal(deriveCardTiming(ordinaryDone, MIDDAY_MS).workMs, null);
+
+  // Real completion positive controls render "done ...".
+  const stoppedAgentDone = model.byBucket.done_today.find((c) => c.root === hex(803));
+  assert.ok(stoppedAgentDone);
+  assert.equal(stoppedAgentDone.hasCompletionEvidence, true);
+  assert.equal(deriveCardTiming(stoppedAgentDone, MIDDAY_MS).label, "done 10m ago");
+
+  const succeededRunDone = model.byBucket.done_today.find((c) => c.root === hex(804));
+  assert.ok(succeededRunDone);
+  assert.equal(succeededRunDone.hasCompletionEvidence, true);
+  assert.equal(deriveCardTiming(succeededRunDone, MIDDAY_MS).label, "done 8m ago");
+
+  // Direct deriveCardTiming controls: check/ack alone (even with workStartedAtMs) is insufficient,
+  // while explicit hasCompletionEvidence + workStartedAtMs renders "done · Xm work".
+  const ackOnlyWithoutCompletion = deriveCardTiming(
+    {
+      bucket: "done_today",
+      activityMs: MIDDAY_MS - 15 * 60_000,
+      checkedAtMs: MIDDAY_MS - 5 * 60_000,
+      workStartedAtMs: MIDDAY_MS - 45 * 60_000,
+      waitingSinceMs: null,
+      ageText: "15m ago",
+    },
+    MIDDAY_MS,
+  );
+  assert.equal(ackOnlyWithoutCompletion.workMs, null);
+  assert.equal(ackOnlyWithoutCompletion.label, "15m ago");
+
+  const ackOnlyNoActivity = deriveCardTiming(
+    {
+      bucket: "done_today",
+      activityMs: 0,
+      checkedAtMs: MIDDAY_MS - 5 * 60_000,
+      workStartedAtMs: null,
+      waitingSinceMs: null,
+      completedAtMs: null,
+      hasCompletionEvidence: true,
+      ageText: null,
+    },
+    MIDDAY_MS,
+  );
+  assert.equal(ackOnlyNoActivity.label, null);
+
+  const missingCompletedTsFallback = deriveCardTiming(
+    {
+      bucket: "done_today",
+      activityMs: MIDDAY_MS - 2 * 60_000,
+      displayActivityMs: MIDDAY_MS - 2 * 60_000,
+      checkedAtMs: null,
+      workStartedAtMs: MIDDAY_MS - 40 * 60_000,
+      waitingSinceMs: null,
+      completedAtMs: null,
+      hasCompletionEvidence: true,
+      ageText: "2m ago",
+    },
+    MIDDAY_MS,
+  );
+  assert.equal(missingCompletedTsFallback.workMs, null);
+  assert.equal(missingCompletedTsFallback.label, "2m ago");
+
+  const explicitCompletedWork = deriveCardTiming(
+    {
+      bucket: "done_today",
+      activityMs: MIDDAY_MS - 10 * 60_000,
+      displayActivityMs: MIDDAY_MS - 10 * 60_000,
+      checkedAtMs: null,
+      workStartedAtMs: MIDDAY_MS - 40 * 60_000,
+      waitingSinceMs: null,
+      completedAtMs: MIDDAY_MS - 10 * 60_000,
+      hasCompletionEvidence: true,
+      ageText: "10m ago",
+    },
+    MIDDAY_MS,
+  );
+  assert.equal(explicitCompletedWork.workMs, 30 * 60_000);
+  assert.equal(explicitCompletedWork.label, "done · 30m work");
+
+  // Separation of completion time vs newer activity:
+  // (a) Agent stopped 7h ago + human reply 2m ago -> completion stays 7h ago, work duration never
+  //     extends into the 2m reply, check/watermark identity & ageText stay on the 2m reply.
+  // (b) Succeeded linked run 4h ago + human reply 3m ago -> completion stays 4h ago while 3m reply is preserved.
+  // (c) Succeeded linked run without updatedAt (or paired with stopped agent) -> ambiguous completion
+  //     time falls back to neutral activity age ("3m ago") with null workMs.
+  const runLinkedEarlier = "95555555-5555-4555-8555-555555555555";
+  const runLinkedUntimed = "96666666-6666-4666-8666-666666666666";
+  const runLinkedAmbiguous = "97777777-7777-4777-8777-777777777777";
+  const sepModel = buildGhostKitchenCatchupBoard({
+    activity: {
+      ...activity,
+      channels: [
+        {
+          channel: opsChannel,
+          name: "ops",
+          canPost: true,
+          threads: [
+            {
+              root: hex(811),
+              openable: true,
+              workspaceKnown: true,
+              startedAt: MIDDAY_SECS - 8 * 3600,
+              lastAt: MIDDAY_SECS - 2 * 60,
+              rootPreview: "Stopped 7h ago with 2m human reply",
+              lastPreview: "Thanks, looks good!",
+              recentReplies: [
+                {
+                  id: "reply-2m-811",
+                  at: MIDDAY_SECS - 2 * 60,
+                  author: { pubkey: hex(202), name: "Teammate" },
+                  preview: "Thanks, looks good!",
+                },
+              ],
+              agentFacts: {
+                complete: true,
+                allStopped: true,
+                viewerOwnsAgent: true,
+                lastSummaryAt: MIDDAY_SECS - 7 * 3600,
+                latest: {
+                  pubkey: hex(0x811),
+                  name: "Builder",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "stopped",
+                  source: "summary",
+                  at: MIDDAY_SECS - 7 * 3600,
+                  text: "Finished build",
+                },
+                viewerBlocked: null,
+                active: null,
+              },
+              agents: [
+                {
+                  pubkey: hex(0x811),
+                  name: "Builder",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "stopped",
+                  source: "summary",
+                  at: MIDDAY_SECS - 7 * 3600,
+                  text: "Finished build",
+                },
+              ],
+            },
+            {
+              root: hex(812),
+              openable: true,
+              workspaceKnown: true,
+              startedAt: MIDDAY_SECS - 5 * 3600,
+              lastAt: MIDDAY_SECS - 3 * 60,
+              rootPreview: "Linked success 4h ago with 3m reply",
+              lastPreview: "Follow-up note",
+              recentReplies: [
+                {
+                  id: "reply-3m-812",
+                  at: MIDDAY_SECS - 3 * 60,
+                  author: { pubkey: hex(202), name: "Teammate" },
+                  preview: "Follow-up note",
+                },
+              ],
+              agents: [],
+            },
+            {
+              root: hex(813),
+              openable: true,
+              workspaceKnown: true,
+              startedAt: MIDDAY_SECS - 5 * 3600,
+              lastAt: MIDDAY_SECS - 3 * 60,
+              rootPreview: "Linked success without updatedAt and 3m reply",
+              lastPreview: "Follow-up note",
+              agents: [],
+            },
+            {
+              root: hex(814),
+              openable: true,
+              workspaceKnown: true,
+              startedAt: MIDDAY_SECS - 7 * 3600,
+              lastAt: MIDDAY_SECS - 3 * 60,
+              rootPreview: "Stopped agent plus untimed succeeded run",
+              lastPreview: "Follow-up note",
+              agentFacts: {
+                complete: true,
+                allStopped: true,
+                viewerOwnsAgent: true,
+                lastSummaryAt: MIDDAY_SECS - 6 * 3600,
+                latest: {
+                  pubkey: hex(0x814),
+                  name: "Builder",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "stopped",
+                  source: "summary",
+                  at: MIDDAY_SECS - 6 * 3600,
+                  text: "Finished",
+                },
+                viewerBlocked: null,
+                active: null,
+              },
+              agents: [
+                {
+                  pubkey: hex(0x814),
+                  name: "Builder",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "stopped",
+                  source: "summary",
+                  at: MIDDAY_SECS - 6 * 3600,
+                  text: "Finished",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    inbox: { status: "live", items: [] },
+    linkedBindings: [
+      {
+        viewer,
+        epoch,
+        channel: opsChannel,
+        root: hex(812),
+        runId: runLinkedEarlier,
+        state: "succeeded",
+        updatedAt: new Date(MIDDAY_MS - 4 * 3600_000).toISOString(),
+      },
+      {
+        viewer,
+        epoch,
+        channel: opsChannel,
+        root: hex(813),
+        runId: runLinkedUntimed,
+        state: "succeeded",
+        updatedAt: undefined,
+      },
+      {
+        viewer,
+        epoch,
+        channel: opsChannel,
+        root: hex(814),
+        runId: runLinkedAmbiguous,
+        state: "succeeded",
+        updatedAt: undefined,
+      },
+    ],
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+
+  const stopThenReply = sepModel.byBucket.done_today.find((c) => c.root === hex(811));
+  assert.ok(stopThenReply);
+  assert.equal(stopThenReply.hasCompletionEvidence, true);
+  assert.equal(stopThenReply.completedAtMs, (MIDDAY_SECS - 7 * 3600) * 1000);
+  assert.equal(stopThenReply.activityMs, (MIDDAY_SECS - 2 * 60) * 1000);
+  assert.equal(stopThenReply.displayActivityMs, (MIDDAY_SECS - 2 * 60) * 1000);
+  assert.equal(stopThenReply.ageText, "2m ago");
+  assert.match(stopThenReply.watermarkId ?? "", new RegExp(`t:${MIDDAY_SECS - 120}.*reply-2m-811`));
+  const stopThenReplyTiming = deriveCardTiming(stopThenReply, MIDDAY_MS);
+  assert.equal(stopThenReplyTiming.label, "done 7h ago · updated 2m ago");
+  assert.doesNotMatch(stopThenReplyTiming.label ?? "", /^done 2m ago/);
+  // Explicit workStartedAtMs measures strictly to completedAtMs (30m), NOT extended by the 2m reply!
+  const stopThenReplyWork = deriveCardTiming(
+    { ...stopThenReply, workStartedAtMs: (MIDDAY_SECS - 7 * 3600 - 30 * 60) * 1000 },
+    MIDDAY_MS,
+  );
+  assert.equal(stopThenReplyWork.workMs, 30 * 60_000);
+  assert.equal(stopThenReplyWork.label, "done · 30m work · updated 2m ago");
+
+  const linkedThenReply = sepModel.byBucket.done_today.find((c) => c.root === hex(812));
+  assert.ok(linkedThenReply);
+  assert.equal(linkedThenReply.hasCompletionEvidence, true);
+  assert.equal(linkedThenReply.completedAtMs, MIDDAY_MS - 4 * 3600_000);
+  assert.equal(linkedThenReply.activityMs, (MIDDAY_SECS - 3 * 60) * 1000);
+  assert.equal(linkedThenReply.ageText, "3m ago");
+  assert.match(linkedThenReply.watermarkId ?? "", new RegExp(`t:${MIDDAY_SECS - 180}.*reply-3m-812`));
+  assert.equal(deriveCardTiming(linkedThenReply, MIDDAY_MS).label, "done 4h ago · updated 3m ago");
+
+  const untimedLinked = sepModel.byBucket.done_today.find((c) => c.root === hex(813));
+  assert.ok(untimedLinked);
+  assert.equal(untimedLinked.hasCompletionEvidence, true);
+  assert.equal(untimedLinked.completedAtMs, null);
+  assert.equal(deriveCardTiming(untimedLinked, MIDDAY_MS).workMs, null);
+  assert.equal(deriveCardTiming(untimedLinked, MIDDAY_MS).label, "3m ago");
+
+  const ambiguousMixed = sepModel.byBucket.done_today.find((c) => c.root === hex(814));
+  assert.ok(ambiguousMixed);
+  assert.equal(ambiguousMixed.hasCompletionEvidence, true);
+  assert.equal(ambiguousMixed.completedAtMs, null);
+  assert.equal(deriveCardTiming(ambiguousMixed, MIDDAY_MS).workMs, null);
+  assert.equal(deriveCardTiming(ambiguousMixed, MIDDAY_MS).label, "3m ago");
+
+  // Mention-only needs_you does NOT increment stoppedCount; per-bucket waits stay independent.
+  assert.equal(model.stoppedCount, 0);
+  assert.equal(model.counts.needs_you, 1);
+  assert.equal(model.counts.ready_to_check, 1);
+  assert.equal(model.oldestWaiting?.bucket, "ready_to_check");
+  assert.equal(model.oldestWaiting?.waitMs, 60 * 60_000);
+  assert.equal(model.oldestNeedsYouWaitMs, 45 * 60_000);
+  assert.equal(model.oldestReadyWaitMs, 60 * 60_000);
+
+  // Genuine immediate stops (blocked agent + failed linked run) increment stoppedCount.
+  const stopModel = buildGhostKitchenCatchupBoard({
+    activity: {
+      ...activity,
+      channels: [
+        {
+          channel: opsChannel,
+          name: "ops",
+          canPost: true,
+          threads: [
+            {
+              root: hex(807),
+              openable: true,
+              workspaceKnown: true,
+              lastAt: MIDDAY_SECS - 120,
+              rootPreview: "Blocked agent stop",
+              lastPreview: "Missing credentials",
+              agents: [
+                {
+                  pubkey: hex(0x807),
+                  name: "Deployer",
+                  owner: { pubkey: viewer, name: "You" },
+                  state: "blocked",
+                  source: "summary",
+                  at: MIDDAY_SECS - 120,
+                  text: "Blocked on credential",
+                },
+              ],
+            },
+            {
+              root: hex(808),
+              openable: true,
+              workspaceKnown: true,
+              lastAt: MIDDAY_SECS - 120,
+              rootPreview: "Failed run stop",
+              lastPreview: "Run failed",
+              agents: [],
+            },
+          ],
+        },
+      ],
+    },
+    inbox: { status: "live", items: [] },
+    linkedBindings: [
+      {
+        viewer,
+        epoch,
+        channel: opsChannel,
+        root: hex(808),
+        runId: runFailed,
+        state: "failed",
+        blocker: "Build failed",
+        updatedAt: new Date(MIDDAY_MS - 120_000).toISOString(),
+      },
+    ],
+    nowMs: MIDDAY_MS,
+    localDayStartMs: MIDDAY_DAY_START,
+  });
+  assert.equal(stopModel.stoppedCount, 2);
+  assert.equal(stopModel.oldestNeedsYouWaitMs, 120_000);
+  assert.equal(stopModel.oldestReadyWaitMs, null);
+});
+
+test("agent-derived completion requires complete all-stopped roster while keeping verified linked success independent", () => {
+  const BASE_MS = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const BASE_SECS = Math.floor(BASE_MS / 1000);
+  const DAY_START_MS = new Date(2026, 5, 15, 0, 0, 0).getTime();
+  const epoch = "a1a2a3a4-b5b6-4c7d-8e9f-0a1b2c3d4e5f";
+  const opsChannel = "b1b2b3b4-1234-4567-89ab-cdef01234567";
+  const pendingChannel = "c1c2c3c4-1234-4567-89ab-cdef01234567";
+  const runIndependent = "a9111111-1111-4111-8111-111111111111";
+
+  // 1. Same snapshot evaluated at 600s (fresh working -> in_progress) vs 601s (stale working -> unknown):
+  //    At 601s, the older stopped agent MUST NOT claim "Finished" or "done ..."!
+  const workerAtSecs = BASE_SECS;
+  const staleBoundarySnapshot = {
+    status: "live",
+    marker: { epoch, sequence: 1 },
+    refreshedAt: (workerAtSecs + 600) * 1000,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          {
+            root: hex(851),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: workerAtSecs - 7200,
+            lastAt: workerAtSecs,
+            rootPreview: "Stopped agent plus working agent crossing 600s boundary",
+            lastPreview: "Still processing",
+            agentFacts: {
+              complete: true,
+              allStopped: false,
+              viewerOwnsAgent: true,
+              lastSummaryAt: workerAtSecs,
+              latest: null,
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x851a),
+                name: "OldStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: workerAtSecs - 3600,
+                text: "Subtask done",
+              },
+              {
+                pubkey: hex(0x851b),
+                name: "ActiveWorker",
+                owner: { pubkey: viewer, name: "You" },
+                state: "working",
+                source: "summary",
+                at: workerAtSecs,
+                text: "Running main task",
+              },
+            ],
+          },
+          // Also guard against a stale snapshot claiming allStopped:true when a visible agent is still working/unknown!
+          {
+            root: hex(852),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: workerAtSecs - 7200,
+            lastAt: workerAtSecs,
+            rootPreview: "Inconsistent allStopped claim with stale working row",
+            lastPreview: "Still processing",
+            agentFacts: {
+              complete: true,
+              allStopped: true,
+              viewerOwnsAgent: true,
+              lastSummaryAt: workerAtSecs,
+              latest: {
+                pubkey: hex(0x852a),
+                name: "OldStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: workerAtSecs - 3600,
+                text: "Subtask done",
+              },
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x852a),
+                name: "OldStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: workerAtSecs - 3600,
+                text: "Subtask done",
+              },
+              {
+                pubkey: hex(0x852b),
+                name: "ActiveWorker",
+                owner: { pubkey: viewer, name: "You" },
+                state: "working",
+                source: "summary",
+                at: workerAtSecs,
+                text: "Running main task",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const at600 = buildGhostKitchenCatchupBoard({
+    activity: staleBoundarySnapshot,
+    inbox: { status: "live", items: [] },
+    nowMs: (workerAtSecs + 600) * 1000,
+    localDayStartMs: DAY_START_MS,
+  });
+  assert.equal(at600.byBucket.in_progress.find((c) => c.root === hex(851))?.bucket, "in_progress");
+  assert.equal(at600.byBucket.in_progress.find((c) => c.root === hex(852))?.bucket, "in_progress");
+
+  const at601 = buildGhostKitchenCatchupBoard({
+    activity: staleBoundarySnapshot,
+    inbox: { status: "live", items: [] },
+    nowMs: (workerAtSecs + 601) * 1000,
+    localDayStartMs: DAY_START_MS,
+  });
+  for (const root of [hex(851), hex(852)]) {
+    const card = at601.byBucket.done_today.find((c) => c.root === root);
+    assert.ok(card, `expected ${root} in done_today at 601s`);
+    assert.equal(card.statusLine, "Updated today");
+    assert.equal(card.hasCompletionEvidence, false);
+    assert.equal(card.completedAtMs, null);
+    const timing = deriveCardTiming(card, (workerAtSecs + 601) * 1000);
+    assert.equal(timing.workMs, null);
+    assert.equal(timing.label, "10m ago");
+    assert.doesNotMatch(timing.label ?? "", /\bdone\b/i);
+  }
+
+  // 2. Partial/ambiguous rosters vs clipped all-stopped positive vs independent linked success.
+  const previewStopped16 = Array.from({ length: 16 }, (_, idx) => ({
+    pubkey: hex(0x8600 + idx),
+    name: `PreviewStop-${idx + 1}`,
+    owner: { pubkey: viewer, name: "You" },
+    state: "stopped",
+    source: "summary",
+    at: BASE_SECS - (40 + idx) * 60,
+    text: `Preview stopped ${idx + 1}`,
+  }));
+  const clippedNewestStopped = {
+    pubkey: hex(0x86ff),
+    name: "ClippedFinalizer",
+    owner: { pubkey: viewer, name: "You" },
+    state: "stopped",
+    source: "summary",
+    at: BASE_SECS - 12 * 60,
+    text: "All work completed beyond preview",
+  };
+
+  const matrixActivity = {
+    status: "live",
+    marker: { epoch, sequence: 2 },
+    refreshedAt: BASE_MS,
+    error: null,
+    viewer,
+    channels: [
+      {
+        channel: opsChannel,
+        name: "ops",
+        canPost: true,
+        threads: [
+          // 2a. Stopped + private agent -> NOT finished, neutral age.
+          {
+            root: hex(861),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: BASE_SECS - 3600,
+            lastAt: BASE_SECS - 15 * 60,
+            rootPreview: "Stopped plus private agent",
+            lastPreview: "Update",
+            agentFacts: {
+              complete: true,
+              allStopped: false,
+              viewerOwnsAgent: true,
+              lastSummaryAt: BASE_SECS - 15 * 60,
+              latest: null,
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x861a),
+                name: "DoneOne",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 15 * 60,
+                text: "Done",
+              },
+              {
+                pubkey: hex(0x861b),
+                name: "",
+                owner: { pubkey: hex(202), name: "Teammate" },
+                state: "unknown",
+                reason: "owner keeps activity private",
+                source: "private",
+                at: null,
+                text: "",
+              },
+            ],
+          },
+          // 2b. Missing agentFacts -> NOT finished, neutral age.
+          {
+            root: hex(862),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: BASE_SECS - 3600,
+            lastAt: BASE_SECS - 18 * 60,
+            rootPreview: "Stopped agent with missing agentFacts",
+            lastPreview: "Done",
+            agents: [
+              {
+                pubkey: hex(0x862a),
+                name: "LegacyStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 18 * 60,
+                text: "Done",
+              },
+            ],
+          },
+          // 2c. Incomplete agentFacts (complete: false) -> NOT finished, neutral age.
+          {
+            root: hex(863),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: BASE_SECS - 3600,
+            lastAt: BASE_SECS - 22 * 60,
+            rootPreview: "Stopped agent with incomplete agentFacts",
+            lastPreview: "Done",
+            agentFacts: {
+              complete: false,
+              allStopped: true,
+              viewerOwnsAgent: true,
+              lastSummaryAt: BASE_SECS - 22 * 60,
+              latest: {
+                pubkey: hex(0x863a),
+                name: "PartialStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 22 * 60,
+                text: "Done",
+              },
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x863a),
+                name: "PartialStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 22 * 60,
+                text: "Done",
+              },
+            ],
+          },
+          // 2d. Complete roster but allStopped: false (clipped non-stopped agent outside preview) -> NOT finished.
+          {
+            root: hex(864),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: BASE_SECS - 3600,
+            lastAt: BASE_SECS - 25 * 60,
+            rootPreview: "Complete roster with allStopped false",
+            lastPreview: "Partial stop",
+            agentFacts: {
+              complete: true,
+              allStopped: false,
+              viewerOwnsAgent: true,
+              lastSummaryAt: BASE_SECS - 25 * 60,
+              latest: null,
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x864a),
+                name: "VisibleStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 25 * 60,
+                text: "Done",
+              },
+            ],
+          },
+          // 2e. Positive control: complete + allStopped + newest stopped clipped beyond 16-agent preview,
+          //     plus a 2m human reply -> "Finished", completedAtMs = clipped latest (12m ago), reply preserved!
+          {
+            root: hex(865),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: BASE_SECS - 7200,
+            lastAt: BASE_SECS - 2 * 60,
+            rootPreview: "Clipped newest all-stopped positive control",
+            lastPreview: "Nice work!",
+            recentReplies: [
+              {
+                id: "reply-2m-865",
+                at: BASE_SECS - 2 * 60,
+                author: { pubkey: hex(202), name: "Teammate" },
+                preview: "Nice work!",
+              },
+            ],
+            agentFacts: {
+              complete: true,
+              allStopped: true,
+              viewerOwnsAgent: true,
+              lastSummaryAt: clippedNewestStopped.at,
+              latest: clippedNewestStopped,
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: previewStopped16,
+          },
+          // 2f. Independently verified succeeded linked run alongside partial/unknown agents:
+          //     MUST still show linked completion strictly from linked.updatedAt (30m ago), NOT from
+          //     the partial stopped agent (5m ago) or human reply (1m ago)!
+          {
+            root: hex(866),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: BASE_SECS - 7200,
+            lastAt: BASE_SECS - 60,
+            rootPreview: "Succeeded linked run independent of partial agents",
+            lastPreview: "Human note 1m ago",
+            recentReplies: [
+              {
+                id: "reply-1m-866",
+                at: BASE_SECS - 60,
+                author: { pubkey: hex(202), name: "Teammate" },
+                preview: "Human note 1m ago",
+              },
+            ],
+            agentFacts: {
+              complete: false,
+              allStopped: false,
+              viewerOwnsAgent: true,
+              lastSummaryAt: BASE_SECS - 5 * 60,
+              latest: null,
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x866a),
+                name: "PartialStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 5 * 60,
+                text: "Subtask stopped 5m ago",
+              },
+              {
+                pubkey: hex(0x866b),
+                name: "UnknownPeer",
+                owner: null,
+                state: "unknown",
+                reason: "unverified agent",
+                source: "unverified",
+                at: null,
+                text: "",
+              },
+            ],
+          },
+        ],
+      },
+      // 2g. Channel with agentsPending: true -> agent-derived completion blocked even if facts look complete.
+      {
+        channel: pendingChannel,
+        name: "pending-ops",
+        canPost: true,
+        agentsPending: true,
+        threads: [
+          {
+            root: hex(867),
+            openable: true,
+            workspaceKnown: true,
+            startedAt: BASE_SECS - 3600,
+            lastAt: BASE_SECS - 14 * 60,
+            rootPreview: "Pending channel roster thread",
+            lastPreview: "Done",
+            agentFacts: {
+              complete: true,
+              allStopped: true,
+              viewerOwnsAgent: true,
+              lastSummaryAt: BASE_SECS - 14 * 60,
+              latest: {
+                pubkey: hex(0x867a),
+                name: "PendingStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 14 * 60,
+                text: "Done",
+              },
+              viewerBlocked: null,
+              active: null,
+            },
+            agents: [
+              {
+                pubkey: hex(0x867a),
+                name: "PendingStopper",
+                owner: { pubkey: viewer, name: "You" },
+                state: "stopped",
+                source: "summary",
+                at: BASE_SECS - 14 * 60,
+                text: "Done",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const matrixModel = buildGhostKitchenCatchupBoard({
+    activity: matrixActivity,
+    inbox: { status: "live", items: [] },
+    linkedBindings: [
+      {
+        viewer,
+        epoch,
+        channel: opsChannel,
+        root: hex(866),
+        runId: runIndependent,
+        state: "succeeded",
+        updatedAt: new Date(BASE_MS - 30 * 60_000).toISOString(),
+      },
+    ],
+    nowMs: BASE_MS,
+    localDayStartMs: DAY_START_MS,
+  });
+
+  // 2a-2d & 2g: none may claim "Finished" or "done ...".
+  for (const [root, expectedAge] of [
+    [hex(861), "15m ago"],
+    [hex(862), "18m ago"],
+    [hex(863), "22m ago"],
+    [hex(864), "25m ago"],
+    [hex(867), "14m ago"],
+  ]) {
+    const card = matrixModel.byBucket.done_today.find((c) => c.root === root);
+    assert.ok(card, `expected ${root} in done_today`);
+    assert.equal(card.statusLine, "Updated today");
+    assert.equal(card.hasCompletionEvidence, false);
+    assert.equal(card.completedAtMs, null);
+    const timing = deriveCardTiming(card, BASE_MS);
+    assert.equal(timing.workMs, null);
+    assert.equal(timing.label, expectedAge);
+    assert.doesNotMatch(timing.label ?? "", /\bdone\b/i);
+  }
+
+  // 2e: Clipped newest all-stopped positive control -> "Finished", 12m completion, 2m reply preserved.
+  const clippedDone = matrixModel.byBucket.done_today.find((c) => c.root === hex(865));
+  assert.ok(clippedDone);
+  assert.equal(clippedDone.statusLine, "Finished");
+  assert.equal(clippedDone.hasCompletionEvidence, true);
+  assert.equal(clippedDone.completedAtMs, clippedNewestStopped.at * 1000);
+  assert.equal(clippedDone.ageText, "2m ago");
+  assert.match(clippedDone.watermarkId ?? "", new RegExp(`t:${BASE_SECS - 120}.*reply-2m-865`));
+  assert.equal(deriveCardTiming(clippedDone, BASE_MS).label, "done 12m ago · updated 2m ago");
+
+  // 2f: Independently verified succeeded linked run uses strictly linked.updatedAt (30m ago),
+  //     ignoring the partial stopped agent (5m ago) and preserving the 1m reply watermark & visible age.
+  const linkedOnlyDone = matrixModel.byBucket.done_today.find((c) => c.root === hex(866));
+  assert.ok(linkedOnlyDone);
+  assert.equal(linkedOnlyDone.statusLine, "Finished");
+  assert.equal(linkedOnlyDone.hasCompletionEvidence, true);
+  assert.equal(linkedOnlyDone.completedAtMs, BASE_MS - 30 * 60_000);
+  assert.equal(linkedOnlyDone.ageText, "1m ago");
+  assert.match(linkedOnlyDone.watermarkId ?? "", new RegExp(`t:${BASE_SECS - 60}.*reply-1m-866`));
+  assert.equal(deriveCardTiming(linkedOnlyDone, BASE_MS).label, "done 30m ago · updated 1m ago");
 });

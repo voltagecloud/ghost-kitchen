@@ -11,11 +11,22 @@ import {
   type CatchupStateSnapshot,
 } from "../shared/contracts";
 import {
+  cleanReceiptText,
   hasBlockingBlock,
   acknowledgementKey,
   keepsSeenResult,
   type buildGhostKitchenCatchupBoard,
 } from "../shared/catchup-board.mjs";
+
+const MAX_LOAD_ERROR_LEN = 160;
+
+function formatSafeLoadError(cause: unknown): string {
+  if (cause instanceof Error) {
+    const safe = cleanReceiptText(cause.message, MAX_LOAD_ERROR_LEN);
+    if (safe) return safe;
+  }
+  return "Could not load catch-up state.";
+}
 
 export type BoardCard = ReturnType<typeof buildGhostKitchenCatchupBoard>["cards"][number];
 
@@ -29,6 +40,7 @@ export type BoardStoreSnapshot = {
   loaded: boolean;
   busyKeys: ReadonlySet<string>;
   error: string | null;
+  loadError: string | null;
 };
 
 function computeEffective(
@@ -66,7 +78,10 @@ export function createBoardClientStore(client: PluginClientContext) {
   let confirmed: CatchupStateSnapshot | null = null;
   let loaded = false;
   let error: string | null = null;
+  let loadError: string | null = null;
   let refreshSeq = 0;
+  let outageGen = 0;
+  let actionErrorGen = 0;
   let mutationGen = 0;
   let nextOpId = 0;
   let openSeq = 0;
@@ -85,6 +100,7 @@ export function createBoardClientStore(client: PluginClientContext) {
     loaded: false,
     busyKeys: new Set<string>(),
     error: null,
+    loadError: null,
   };
 
   function rebuild() {
@@ -98,6 +114,7 @@ export function createBoardClientStore(client: PluginClientContext) {
       loaded,
       busyKeys,
       error,
+      loadError,
     };
     for (const listener of listeners) listener();
   }
@@ -124,18 +141,24 @@ export function createBoardClientStore(client: PluginClientContext) {
     return run;
   }
 
+  function setActionError(message: string) {
+    actionErrorGen += 1;
+    error = message;
+  }
+
   async function refresh() {
     if (disposed) return;
     const mySeq = ++refreshSeq;
     const myMutGen = mutationGen;
+    const myErrorGen = actionErrorGen;
     try {
       const next = await client.rpc(catchupState, {});
       if (disposed) return;
       // Fence: discard stale poll responses if a newer refresh or any mutation ran while in flight.
-      // If the initial full read was superseded before `loaded` became true, immediately retry so
-      // previously persisted checkmarks on other threads are loaded while preserving pending ops.
+      // If an initial read or recovery read (`loadError !== null`) was superseded by a concurrent
+      // mutation, immediately retry so persisted state loads and `loadError` clears cleanly.
       if (mySeq !== refreshSeq || myMutGen !== mutationGen) {
-        if (!loaded && mySeq === refreshSeq && !disposed) {
+        if ((!loaded || loadError !== null) && mySeq === refreshSeq && !disposed) {
           void refresh();
         }
         return;
@@ -147,12 +170,18 @@ export function createBoardClientStore(client: PluginClientContext) {
         orderUp: next.orderUp ?? null,
       };
       loaded = true;
-      error = null;
+      loadError = null;
+      // Clear older transient action errors once a newer healthy refresh succeeds, without letting
+      // an older in-flight read erase a newer action error that occurred while it was pending.
+      if (actionErrorGen === myErrorGen) {
+        error = null;
+      }
       rebuild();
     } catch (cause) {
       if (disposed) return;
       if (mySeq !== refreshSeq) return;
-      error = cause instanceof Error ? cause.message : "Could not load catch-up state.";
+      outageGen += 1;
+      loadError = formatSafeLoadError(cause);
       rebuild();
     }
   }
@@ -187,11 +216,13 @@ export function createBoardClientStore(client: PluginClientContext) {
     },
     watermark?: { activityMs: number; watermarkId: string | null },
   ): Promise<void> {
+    if (loadError !== null) return Promise.resolve();
     if (hasBlockingBlock(card.blocks)) return Promise.resolve();
     const activityMs = watermark ? watermark.activityMs : card.activityMs;
     const watermarkId = watermark ? watermark.watermarkId : card.watermarkId;
     if (!activityMs || activityMs <= 0) return Promise.resolve();
     const opId = ++nextOpId;
+    const startOutageGen = outageGen;
     mutationGen += 1;
     latestOpByKey.set(card.key, opId);
     pending.set(card.key, {
@@ -207,6 +238,12 @@ export function createBoardClientStore(client: PluginClientContext) {
     return enqueueKeyMutation(card.key, async () => {
       try {
         if (disposed || latestOpByKey.get(card.key) !== opId) return;
+        if (loadError !== null || outageGen !== startOutageGen) {
+          if (pending.get(card.key)?.opId === opId) {
+            pending.delete(card.key);
+          }
+          return;
+        }
         const res = await client.rpc(catchupCheck, {
           channel: card.channel,
           root: card.root,
@@ -236,7 +273,7 @@ export function createBoardClientStore(client: PluginClientContext) {
           if (pending.get(card.key)?.opId === opId) {
             pending.delete(card.key);
           }
-          error = cause instanceof Error ? cause.message : "Could not save checkmark.";
+          setActionError(cause instanceof Error ? cause.message : "Could not save checkmark.");
           rebuild();
         }
       } finally {
@@ -249,7 +286,9 @@ export function createBoardClientStore(client: PluginClientContext) {
   }
 
   function uncheck(card: Pick<BoardCard, "key" | "channel" | "root">): Promise<void> {
+    if (loadError !== null) return Promise.resolve();
     const opId = ++nextOpId;
+    const startOutageGen = outageGen;
     mutationGen += 1;
     latestOpByKey.set(card.key, opId);
     pending.set(card.key, { opId, kind: "uncheck" });
@@ -260,6 +299,12 @@ export function createBoardClientStore(client: PluginClientContext) {
     return enqueueKeyMutation(card.key, async () => {
       try {
         if (disposed || latestOpByKey.get(card.key) !== opId) return;
+        if (loadError !== null || outageGen !== startOutageGen) {
+          if (pending.get(card.key)?.opId === opId) {
+            pending.delete(card.key);
+          }
+          return;
+        }
         const res = await client.rpc(catchupUncheck, {
           channel: card.channel,
           root: card.root,
@@ -286,7 +331,7 @@ export function createBoardClientStore(client: PluginClientContext) {
           if (pending.get(card.key)?.opId === opId) {
             pending.delete(card.key);
           }
-          error = cause instanceof Error ? cause.message : "Could not reopen item.";
+          setActionError(cause instanceof Error ? cause.message : "Could not reopen item.");
           rebuild();
         }
       } finally {
@@ -304,16 +349,22 @@ export function createBoardClientStore(client: PluginClientContext) {
   ) {
     if (!card.channel || !card.root) return;
     if (!navigation) {
-      error = "This Paseo client cannot open sessions; update the app.";
+      setActionError("This Paseo client cannot open sessions; update the app.");
       rebuild();
       return;
     }
-    // Capture displayed watermark and key op generation before opening, and acknowledge
-    // ONLY after both `thread.open` and `navigation.openAgent` succeed without being superseded.
+    // Capture displayed watermark, outage generation, and key op generation before opening, and
+    // acknowledge ONLY after both `thread.open` and `navigation.openAgent` succeed without being
+    // superseded or crossing a state-load failure/Retry boundary.
     const myOpenSeq = ++openSeq;
     const startOpId = latestOpByKey.get(card.key) ?? 0;
+    const startOutageGen = outageGen;
+    const stateLoadUnavailable = loadError !== null;
     const capturedWatermark =
-      (card.canCheck || card.newResult) && !hasBlockingBlock(card.blocks) && card.activityMs > 0
+      !stateLoadUnavailable &&
+      (card.canCheck || card.newResult) &&
+      !hasBlockingBlock(card.blocks) &&
+      card.activityMs > 0
         ? card.newResult ?? { activityMs: card.activityMs, watermarkId: card.watermarkId }
         : null;
     addBusy(card.key);
@@ -331,7 +382,7 @@ export function createBoardClientStore(client: PluginClientContext) {
       opened = true;
     } catch (cause) {
       if (disposed || myOpenSeq !== openSeq) return;
-      error = cause instanceof Error ? cause.message : "Could not open thread.";
+      setActionError(cause instanceof Error ? cause.message : "Could not open thread.");
       rebuild();
       return;
     } finally {
@@ -343,6 +394,8 @@ export function createBoardClientStore(client: PluginClientContext) {
     if (
       opened &&
       capturedWatermark &&
+      loadError === null &&
+      outageGen === startOutageGen &&
       !disposed &&
       myOpenSeq === openSeq &&
       (latestOpByKey.get(card.key) ?? 0) === startOpId
@@ -363,6 +416,7 @@ export function createBoardClientStore(client: PluginClientContext) {
   return {
     subscribe,
     getSnapshot: () => snapshot,
+    refresh,
     check,
     uncheck,
     openThread,
