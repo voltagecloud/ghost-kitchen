@@ -323,14 +323,13 @@ async fn bind_inner(
             return Err(refused("job_bind_invalid", "invalid parent_pr scope"));
         }
     }
-    if request.read_only {
-        if !request.isolated
+    if request.read_only
+        && (!request.isolated
             || request.allow_open_revision
             || request.parent_pr.is_some()
-            || request.repository.is_none()
-        {
-            return Err(refused("job_bind_invalid", "invalid read_only scope"));
-        }
+            || request.repository.is_none())
+    {
+        return Err(refused("job_bind_invalid", "invalid read_only scope"));
     }
     if let Some(review_pr) = &request.review_pr {
         if !request.read_only
