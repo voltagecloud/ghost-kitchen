@@ -36,12 +36,17 @@ const geminiLoginPayload = (email = "alice@voltage.cloud", overrides = {}) => Bu
   ...overrides,
 })).toString("base64");
 const gemini = { id: id("e"), provider: "gemini", alias: "Acme Gemini", login: geminiLoginPayload() };
+const grokLoginPayload = (overrides = {}) => Buffer.from(JSON.stringify({
+  "https://auth.x.ai::user-1": { key: "synthetic-grok-access", refresh_token: "synthetic-grok-refresh", email: "alice@voltage.cloud" },
+  ...overrides,
+})).toString("base64");
+const grok = { id: id("f"), provider: "grok", alias: "Acme Grok", login: grokLoginPayload() };
 const file = (accounts, version = 1) => JSON.stringify({ version, accounts });
 
 // Parsing: strict shape (v1 and v2), bounded size, and no value in any error.
 assert.deepEqual(parseWorkAccounts(file([codex, claude])), [codex, claude], "file order is kept");
 assert.deepEqual(parseWorkAccounts(file([])), []);
-assert.deepEqual(parseWorkAccounts(file([claude, codexGrant, codex, gemini], 2)), [claude, codexGrant, codex, gemini], "v2 supports all 3 providers");
+assert.deepEqual(parseWorkAccounts(file([claude, codexGrant, codex, gemini, grok], 2)), [claude, codexGrant, codex, gemini, grok], "v2 supports all 4 providers");
 for (const [row, text, message] of [
   ["not JSON", `{"version":1,"accounts":[{"token":"${claude.token}"`, /not valid JSON/],
   ["unknown version", file([claude], 3), /unsupported version/],
@@ -68,11 +73,18 @@ for (const [row, text, message] of [
   ["v2 gemini non-voltage email", file([{ ...gemini, login: geminiLoginPayload("alice@gmail.com") }], 2), /not a valid Gemini sign-in/],
   ["v2 gemini non-consumer auth", file([{ ...gemini, login: geminiLoginPayload("alice@voltage.cloud", { auth_method: "adc" }) }], 2), /not a valid Gemini sign-in/],
   ["v2 gemini empty token", file([{ ...gemini, login: geminiLoginPayload("alice@voltage.cloud", { token: {} }) }], 2), /not a valid Gemini sign-in/],
+  ["v2 grok bad base64", file([{ ...grok, login: "not-base64!!!" }], 2), /not a valid Grok sign-in/],
+  ["v2 grok empty auth", file([{ ...grok, login: Buffer.from("{}").toString("base64") }], 2), /not a valid Grok sign-in/],
+  ["v2 grok whitespace token", file([{ ...grok, login: Buffer.from(JSON.stringify({ access_token: "   " })).toString("base64") }], 2), /not a valid Grok sign-in/],
+  ["v2 grok non-canonical base64", file([{ ...grok, login: `${grok.login.replace(/=+$/, "")}` + (grok.login.endsWith("=") ? "" : "=") }], 2), /not a valid Grok sign-in/],
+  ["v2 grok invalid utf8", file([{ ...grok, login: Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d]).toString("base64") }], 2), /not a valid Grok sign-in/],
+  ["v2 grok oversized raw", file([{ ...grok, login: Buffer.from(JSON.stringify({ access_token: "x".repeat(6200) })).toString("base64") }], 2), /not a valid Grok sign-in/],
   ["oversized", `${file([claude])}${" ".repeat(MAX_WORK_ACCOUNTS_BYTES)}`, /exceeds/],
 ]) {
   assert.throws(() => parseWorkAccounts(text), (error) => message.test(error.message) &&
     !error.message.includes(claude.token) && !error.message.includes(codex.token) &&
     !error.message.includes(codexGrant.grant.refresh_token) && !error.message.includes(gemini.login) &&
+    !error.message.includes(grok.login) &&
     !error.message.includes("alice@gmail.com"), row);
 }
 assert.equal(parseWorkAccounts(file([{ ...claude, alias: "😀".repeat(48) }]))[0].alias.length, 96, "aliases count code points");
@@ -89,13 +101,13 @@ assert.equal(workAccountLabel({ ...codex, alias: "Ops⁦" }), "Personal assistan
 
 // Provider generation: identical restrictions to the profile assistant.
 const policy = assistantPolicy({});
-const providers = workAccountProviders([codex, claude, gemini], policy);
-assert.deepEqual(Object.keys(providers), [`wa-${"b".repeat(26)}`, `wa-${"a".repeat(26)}`, `wa-${"e".repeat(26)}`]);
-for (const account of [claude, codex, gemini]) {
+const providers = workAccountProviders([codex, claude, gemini, grok], policy);
+assert.deepEqual(Object.keys(providers), [`wa-${"b".repeat(26)}`, `wa-${"a".repeat(26)}`, `wa-${"e".repeat(26)}`, `wa-${"f".repeat(26)}`]);
+for (const account of [claude, codex, gemini, grok]) {
   const entry = providers[`wa-${account.id.slice(3)}`];
   const { extends: base, label, command, env, ...restrictions } = entry;
   const { label: _profileLabel, env: profileEnv, ...profileRestrictions } = assistantProvider(account.provider, policy);
-  assert.equal(base, account.provider === "gemini" ? "acp" : account.provider);
+  assert.equal(base, account.provider === "gemini" || account.provider === "grok" ? "acp" : account.provider);
   assert.equal(label, workAccountLabel(account));
   assert.deepEqual(command, [NODE, LAUNCHER, account.id, account.provider]);
   assert.deepEqual(restrictions, profileRestrictions);
@@ -103,6 +115,14 @@ for (const account of [claude, codex, gemini]) {
   assert.equal(JSON.stringify(entry).includes(account.token ?? account.login), false);
   assert.equal(launchedAccount({ command: command[0], args: command.slice(1) }, account.provider), account.id);
 }
+const grokEntry = providers[`wa-${grok.id.slice(3)}`];
+assert.equal(grokEntry.label, "Personal assistant (Grok · Acme Grok)");
+assert.equal(grokEntry.options.auto_accept, true);
+assert.deepEqual(grokEntry.options.clientCapabilities, { terminal: false, fs: { readTextFile: false, writeTextFile: false } });
+assert.deepEqual(grokEntry.paseoTools, { enabled: true, disabledTools: [...DISABLED_PASEO_TOOLS] });
+assert.equal(grokEntry.env.XAI_API_KEY, "");
+assert.equal(grokEntry.env.GROK_API_KEY, "");
+assert.equal(grokEntry.env.GROK_HOME, "");
 const geminiEntry = providers[`wa-${gemini.id.slice(3)}`];
 assert.equal(geminiEntry.label, "Personal assistant (Gemini · Acme Gemini)");
 assert.equal(geminiEntry.options.auto_accept, true);
@@ -420,7 +440,63 @@ setInterval(() => {}, 1000);
   assert.deepEqual(await gemLive.result, { code: EXIT_REVOKED });
   assert.deepEqual(await readdir(geminiRoot), [], "revoked Gemini cleans up temp HOME");
 
-  console.log("PASS work account launcher: Claude, Codex (token & broker grant), Gemini, refusals, signals, revocation and SIGKILL fallback");
+  // v2 Grok launcher: private 0700 temp GROK_HOME, auth.json 0600, env scrub, cleanup.
+  const grokRoot = path.join(temporary, "paseo-grok");
+  const grokFake = path.join(temporary, "fake-grok.mjs");
+  await writeFile(grokFake, `#!${process.execPath}
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const authPath = process.env.GROK_HOME + "/auth.json";
+const saved = JSON.parse(readFileSync(authPath, "utf8"));
+writeFileSync(process.env.FAKE_REPORT, JSON.stringify({
+  args,
+  home: process.env.HOME,
+  grokHome: process.env.GROK_HOME,
+  homeMode: statSync(process.env.HOME).mode & 0o777,
+  authMode: statSync(authPath).mode & 0o777,
+  hasKey: Boolean(saved["https://auth.x.ai::user-1"]?.key),
+  cleared: ["XAI_API_KEY", "GROK_API_KEY", "GROK_TOKEN", "GROK_AGENT_SECRET", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"].filter((k) => k in process.env),
+}));
+if (args[0] === "agent") process.exit(0);
+setInterval(() => {}, 1000);
+`);
+  await chmod(grokFake, 0o755);
+  await writeFile(accountsFile, file([grok], 2));
+  await rm(report, { force: true });
+  const grokEnv = {
+    ...env,
+    XAI_API_KEY: "xai-secret",
+    GROK_API_KEY: "grok-secret",
+    GROK_TOKEN: "grok-tok",
+    GROK_AGENT_SECRET: "agent-secret",
+  };
+  const grokRes = await run([grok.id, "grok"], {
+    env: grokEnv,
+    binaries: { ...binaries, grok: grokFake },
+    grokRoot,
+  }).result;
+  assert.deepEqual(grokRes, { code: 0 });
+  const grokInfo = await reported();
+  assert.deepEqual(grokInfo.args, ["agent", "--always-approve", "--no-leader", "stdio"], "defaults to grok agent --always-approve --no-leader stdio");
+  assert.equal(grokInfo.homeMode, 0o700);
+  assert.equal(grokInfo.authMode, 0o600);
+  assert.equal(grokInfo.hasKey, true);
+  assert.deepEqual(grokInfo.cleared, []);
+  assert.deepEqual(await readdir(grokRoot), [], "temp Grok HOME removed on exit");
+
+  // Revoking a Grok work account stops the CLI and cleans up temp HOME.
+  await rm(report, { force: true });
+  const grokLive = run([grok.id, "grok", "wait"], {
+    env: grokEnv,
+    binaries: { ...binaries, grok: grokFake },
+    grokRoot,
+  });
+  await until(() => exists(report));
+  await writeFile(accountsFile, file([], 2));
+  assert.deepEqual(await grokLive.result, { code: EXIT_REVOKED });
+  assert.deepEqual(await readdir(grokRoot), [], "revoked Grok cleans up temp HOME");
+
+  console.log("PASS work account launcher: Claude, Codex (token & broker grant), Gemini, Grok, refusals, signals, revocation and SIGKILL fallback");
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }

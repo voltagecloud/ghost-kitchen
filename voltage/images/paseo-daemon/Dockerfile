@@ -122,6 +122,14 @@ RUN apt-get update \
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \
     sh /tmp/install-agy.sh /out/agy
 
+# The agent image's pinned Grok Build CLI (grok) for the Grok provider.
+FROM node:22-trixie-slim@sha256:154ba2f4d6fec323d28e4f4bb86bba4677f1223391a1979cf521304e03a98dfa AS grok
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,source=voltage/images/buzz-agent/install-grok.sh,target=/tmp/install-grok.sh \
+    sh /tmp/install-grok.sh /out/grok
+
 # ghcr.io/getpaseo/paseo:0.22.4 (linux/amd64 and linux/arm64)
 FROM ghcr.io/getpaseo/paseo@sha256:08484d62f217e968f5e473b2cf0ba79f98ae95b0e3df036714e2dc813f1a81b6
 LABEL maintainer="Voltage <hello@voltage.cloud>"
@@ -160,8 +168,9 @@ RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-hosted-usage-laun
 # Paseo's Claude provider resolves the executable from PATH.
 COPY --from=assistant-runtimes /out/claude /usr/local/bin/claude
 COPY --from=assistant-runtimes /out/codex /opt/paseo-buzz/codex
-# Root-owned, so agy's background updater cannot replace the pinned release.
+# Root-owned, so agy's and grok's background updaters cannot replace the pinned releases.
 COPY --from=agy /out/agy /usr/local/bin/agy
+COPY --from=grok /out/grok /usr/local/bin/grok
 COPY --from=assistant-runtimes /out/seccomp/ /etc/paseo-buzz/
 # COPY --chmod also sets newly created parent directories to that mode.
 # Create the directories first so UID 1000 can traverse them.

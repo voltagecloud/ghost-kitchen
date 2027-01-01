@@ -31,10 +31,11 @@ FIELDS = {'version', 'developer', 'owner_pubkey', 'git', 'github', 'via', 'model
 # (voltage/paseo-public-workspaces.md, Decision 4 step 1).
 DENY_ONLY_FIELDS = {'version', 'developer', 'owner_pubkey', 'git', 'models', 'deny_only'}
 MODEL_FIELDS = {'openai_api_key', 'codex_access_token', 'anthropic_api_key', 'claude_oauth_token',
-                'openrouter_api_key'}
+                'openrouter_api_key', 'xai_api_key'}
 # Inherited values would override or mix with the profile's selected accounts.
 INHERITED_MODEL_VARIABLES = ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'ANTHROPIC_API_KEY',
                              'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENROUTER_API_KEY',
+                             'XAI_API_KEY', 'GROK_API_KEY', 'GROK_TOKEN',
                              'CODEX_REFRESH_TOKEN_URL_OVERRIDE', 'CODEX_CA_CERTIFICATE',
                              # Gemini runs only on an enrolled Google sign-in: no API key or ADC.
                              'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_ADC_AUTH')
@@ -203,6 +204,35 @@ def antigravity_sign_in(value):
         raise Refused('Invalid Gemini sign-in') from None
     require(isinstance(saved, dict) and isinstance(saved.get('token'), dict), 'Invalid Gemini sign-in')
     return raw.decode()
+
+
+def grok_sign_in(value):
+    """The enrolled Grok Build sign-in file: base64 of ~/.grok/auth.json."""
+    require(isinstance(value, str) and 0 < len(value) <= 8192
+            and not any(c.isspace() or ord(c) < 32 for c in value),
+            'Invalid Grok sign-in')
+    try:
+        raw = base64.b64decode(value, validate=True)
+        require(0 < len(raw) <= 6144 and base64.b64encode(raw).decode('ascii') == value,
+                'Invalid Grok sign-in')
+        saved = json.loads(raw)
+    except ValueError:
+        raise Refused('Invalid Grok sign-in') from None
+    has_token = isinstance(saved, dict) and (
+        (isinstance(saved.get('access_token'), str) and bool(saved['access_token'].strip()))
+        or any(isinstance(v, dict) and isinstance(v.get('key'), str) and bool(v['key'].strip())
+               for v in saved.values())
+    )
+    require(has_token, 'Invalid Grok sign-in')
+    return raw.decode()
+
+
+def configure_grok(value):
+    """Restore the enrolled Grok Build sign-in (`~/.grok/auth.json`) with 0600 permissions."""
+    step('configuring the Grok account')
+    home = buzz_env.provider_home()
+    auth_path = home / '.grok/auth.json'
+    write_file(auth_path, grok_sign_in(value))
 
 
 def configure_gemini(value):
@@ -471,6 +501,7 @@ def _check_codex_runner_env(command, arguments):
             'The Codex worker requires the packaged Codex adapter')
     require(not any(os.environ.get(key) for key in (
         'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CLAUDE_TOKEN', 'BUZZ_ROUTED_GEMINI_LOGIN',
+        'BUZZ_ROUTED_GROK_LOGIN',
         'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_SHARING_MANAGER', 'BUZZ_ACP_LAUNCH_PREFIX',
         'OPENAI_BASE_URL', 'CODEX_CONFIG')),
         'The Codex worker cannot use another provider or shared launch')
@@ -526,7 +557,7 @@ def claude_runner_token(command, arguments):
             'The Claude account runner runs only Claude Code')
     require(not any(os.environ.get(key) for key in (
         'BUZZ_CODEX_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CODEX_TOKEN', 'BUZZ_ROUTED_CODEX_GRANT',
-        'BUZZ_ROUTED_GEMINI_LOGIN',
+        'BUZZ_ROUTED_GEMINI_LOGIN', 'BUZZ_ROUTED_GROK_LOGIN',
         'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_LAUNCH_PREFIX', *CLAUDE_RUNNER_FORBIDDEN)),
         'The Claude account runner uses only its subscription sign-in')
     return value
@@ -703,24 +734,30 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
         child.stdout.close()
 
 
-def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
+def bootstrap(*, gemini, grok=False, job_events=None, claude_token=None, codex_grant=None):
     # This value is bound to the selected Sandbox generation by the manager.
     # Remove it before any helpers run or the environment is copied.
     login = os.environ.pop('BUZZ_ROUTED_GEMINI_LOGIN', None)
+    grok_login_raw = os.environ.pop('BUZZ_ROUTED_GROK_LOGIN', None)
     require(login is None or gemini, 'The routed Gemini sign-in requires a Gemini launch')
+    require(grok_login_raw is None or grok, 'The routed Grok sign-in requires a Grok launch')
     profile, version = verified_profile()
     if os.environ.get('BUZZ_CODEX_SUBSCRIPTION_RUNNER') == '1':
-        require(not gemini and not deny_only() and profile['models'] == {} and 'codex_login' not in profile,
+        require(not gemini and not grok and not deny_only() and profile['models'] == {} and 'codex_login' not in profile,
                 'The Codex worker requires a routed profile without model credentials')
     if claude_token is not None:
         # A token-shared Claude runner bills only its subscription setup token:
         # the routed profile carries no model credentials.
-        require(os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1' and not gemini and not deny_only()
+        require(os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1' and not gemini and not grok and not deny_only()
                 and profile['models'] == {} and 'codex_login' not in profile,
                 'The Claude account runner profile must not hold model credentials')
     if gemini:
         step('checking the Gemini account')
         require(login is not None, 'Assign an enrolled Gemini work account before starting a Gemini session')
+        profile.pop('codex_login', None)
+        profile['models'] = {}
+    if grok and grok_login_raw is not None:
+        step('checking the Grok account')
         profile.pop('codex_login', None)
         profile['models'] = {}
     developer = profile['developer']
@@ -736,9 +773,10 @@ def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
             claude_runner_check(profile, env)
     # Checked non-empty above for a Gemini launch.
     gemini_login = login if gemini else None
+    grok_login = grok_login_raw if grok else None
     cred_dir = buzz_env.credential_dir(env)
     if deny_only():
-        return bootstrap_deny_only(profile, version, env, gemini_login, cred_dir=cred_dir)
+        return bootstrap_deny_only(profile, version, env, gemini_login, grok_login=grok_login, cred_dir=cred_dir)
     # Commits are signed with the agent-only SSH key; the key file stays out of checkpoints.
     signing_key = cred_dir / 'ssh-signing-key'
     env.update(BUZZ_GIT_IDENTITY='user', BUZZ_GIT_NAME=profile['git']['name'],
@@ -773,13 +811,13 @@ def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
     step('writing credential files')
     for name, value in files.items():
         write_file(cred_dir / name, value)
-    env = configure_models(profile, env, gemini_login, codex_grant=codex_grant)
+    env = configure_models(profile, env, gemini_login, grok_login=grok_login, codex_grant=codex_grant)
     if job_events:
         start_job_git(profile, job_events)
     return env
 
 
-def bootstrap_deny_only(profile, version, env, gemini_login, *, cred_dir=None):
+def bootstrap_deny_only(profile, version, env, gemini_login, *, grok_login=None, cred_dir=None):
     # No credential file: no GitHub token, no via or 1Password token, no
     # signing key, no Depot cache, no Lific. Commits stay local and unsigned.
     env.pop(LIFIC_CONFIG_VARIABLE, None)
@@ -789,10 +827,10 @@ def bootstrap_deny_only(profile, version, env, gemini_login, *, cred_dir=None):
     target_dir = buzz_env.credential_dir(env) if cred_dir is None else cred_dir
     write_file(target_dir / 'profile.json', json.dumps({'developer': profile['developer'], 'version_id': version,
                                                         'deny_only': True}))
-    return configure_models(profile, env, gemini_login, sign=False)
+    return configure_models(profile, env, gemini_login, sign=False, grok_login=grok_login)
 
 
-def configure_models(profile, env, gemini_login, sign=True, *, codex_grant=None):
+def configure_models(profile, env, gemini_login, sign=True, *, codex_grant=None, grok_login=None):
     if 'openai_api_key' in profile['models']:
         step('signing in to Codex')
         env['OPENAI_API_KEY'] = profile['models']['openai_api_key']
@@ -816,8 +854,12 @@ def configure_models(profile, env, gemini_login, sign=True, *, codex_grant=None)
         env.setdefault('BUZZ_AGENT_PROVIDER', 'openrouter')
     if 'claude_oauth_token' in profile['models']:
         env['CLAUDE_CODE_OAUTH_TOKEN'] = profile['models']['claude_oauth_token']
+    if 'xai_api_key' in profile['models']:
+        env['XAI_API_KEY'] = profile['models']['xai_api_key']
     if gemini_login is not None:
         configure_gemini(gemini_login)
+    if grok_login is not None:
+        configure_grok(grok_login)
     if buzz_env.is_isolated(env):
         # Keep the Pod's route through adapters that clear the environment.
         # The tools container has its own identity and must never receive model or AWS creds.
@@ -1112,7 +1154,9 @@ def main():
         require('BUZZ_CODEX_SUBSCRIPTION_RUNNER' not in os.environ
                 and 'BUZZ_ROUTED_CODEX_TOKEN' not in os.environ
                 and 'BUZZ_ROUTED_CODEX_GRANT' not in os.environ
-                and 'BUZZ_ROUTED_CLAUDE_TOKEN' not in os.environ,
+                and 'BUZZ_ROUTED_CLAUDE_TOKEN' not in os.environ
+                and 'BUZZ_ROUTED_GEMINI_LOGIN' not in os.environ
+                and 'BUZZ_ROUTED_GROK_LOGIN' not in os.environ,
                 'Subscription account delivery requires a primary session')
         worker_events = {key: value for key, value in job_events.items()
                          if key == 'BUZZ_JOB_EVENT_SOCKET' and not deny_only()}
@@ -1147,7 +1191,10 @@ def main():
                     and not any(arg.split('=')[0] in ('--agent-command', '--agent-args') for arg in arguments),
                     'The Claude account runner runs only Claude Code')
         gemini = Path(command_name).name == 'agy'
+        grok = Path(command_name).name == 'grok'
         bootstrap_kwargs = {'gemini': gemini, 'job_events': job_events}
+        if grok:
+            bootstrap_kwargs['grok'] = True
         if claude_token is not None:
             bootstrap_kwargs['claude_token'] = claude_token
         if codex_grant is not None:
@@ -1159,6 +1206,14 @@ def main():
             # Replace the resolved command even when it was passed explicitly.
             env['BUZZ_ACP_AGENT_COMMAND'] = ACP
             env['PATH'] = GOOGLE_ENV['PATH']
+            env.pop('BUZZ_ACP_LAUNCH_PREFIX', None)
+            arguments = remaining
+        elif grok:
+            from buzz_grok import ACP, GROK_ENV
+
+            # Replace the resolved command even when it was passed explicitly.
+            env['BUZZ_ACP_AGENT_COMMAND'] = ACP
+            env['PATH'] = GROK_ENV['PATH']
             env.pop('BUZZ_ACP_LAUNCH_PREFIX', None)
             arguments = remaining
         scrub_loader_env(env)

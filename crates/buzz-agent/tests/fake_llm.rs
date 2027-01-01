@@ -1503,10 +1503,19 @@ fn openai_tool_call_with_usage(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_rejected_on_empty_prompt() {
-    let (url, _captures) = spawn_capturing_fake_llm(vec![
-        openai_tool_call("call_x", "fake__noop", json!({})),
-        openai_text("done"),
-    ])
+    // Hold the provider response until the rejection is observed. Otherwise
+    // the turn can finish and emit the prompt response before the steer reply
+    // arrives.
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let responses = vec![CannedResponse {
+        status: 200,
+        body: openai_text("done"),
+    }];
+    let (url, _) = spawn_gated_capturing_fake_llm(
+        responses,
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Some(gate_rx))),
+    )
     .await;
     let mut h = Harness::spawn(&url).await;
     let sid = init_session(&mut h).await;
@@ -1523,17 +1532,20 @@ async fn steer_rejected_on_empty_prompt() {
             json!({"sessionId": sid, "expectedRunId": run_id, "prompt": []}),
         )
         .await;
-    let mut saw_reject = false;
-    for _ in 0..40 {
-        let v = h.recv().await;
-        if v["id"] == json!(s_id) {
-            assert_eq!(v["error"]["code"], -32602, "empty prompt must be rejected");
-            saw_reject = true;
-        } else if v["id"] == json!(p_id) {
-            break;
-        }
-    }
-    assert!(saw_reject, "empty steer prompt was not rejected");
+    let rejected = h.recv_until(|v| v["id"] == json!(s_id)).await;
+    assert_eq!(
+        rejected["error"]["code"], -32602,
+        "empty prompt must be rejected"
+    );
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("prompt must not be empty")),
+        "expected empty-prompt rejection message, got: {rejected}"
+    );
+    gate_tx.send(()).expect("provider gate should remain live");
+    let completed = h.recv_until(|v| v["id"] == json!(p_id)).await;
+    assert_eq!(completed["result"]["stopReason"], "end_turn");
     h.shutdown().await;
 }
 

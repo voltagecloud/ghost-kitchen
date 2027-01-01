@@ -1162,7 +1162,8 @@ impl Work {
                                     }
                                     Some(
                                         provider @ (crate::routing::Provider::Gemini
-                                        | crate::routing::Provider::Codex),
+                                        | crate::routing::Provider::Codex
+                                        | crate::routing::Provider::Grok),
                                     ) => {
                                         let broker_deleted = if provider
                                             == crate::routing::Provider::Codex

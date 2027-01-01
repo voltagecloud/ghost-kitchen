@@ -53,8 +53,9 @@ IMAGES = {
             "voltage/images/buzz-agent/package-lock.json",
             # The owner's Claude sign-in client.
             "voltage/images/buzz-agent/claude-signin.py",
-            # It installs and tests the agent image's pinned Antigravity CLI.
+            # It installs and tests the agent image's pinned Antigravity and Grok CLIs.
             "voltage/images/buzz-agent/install-agy.sh",
+            "voltage/images/buzz-agent/install-grok.sh",
             "voltage/images/buzz-agent/test-agy-acp.py",
         ],
         "packages": ["buzz-cli"],

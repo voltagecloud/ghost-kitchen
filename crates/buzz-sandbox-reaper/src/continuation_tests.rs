@@ -207,3 +207,15 @@ async fn drain_in_flight_waits_for_claimed_worker_to_finish() {
     assert!(!in_flight.uids.contains(&uid));
     assert!(seen.contains(&uid));
 }
+
+#[test]
+fn stopped_of_recognizes_grok_account_label() {
+    let labels = json!({buzz_backend_kubernetes::GROK_ACCOUNT_LABEL: KEY});
+    let message = json!({"version": 1, "account_limit": {
+        "limit": "usage_limit", "resets_at": null, "floor": 1_799_999_000
+    }})
+    .to_string();
+    let stopped = Stopped::of(&pod(labels, &message)).expect("grok stop");
+    assert_eq!(stopped.provider, crate::routing::Provider::Grok);
+    assert_eq!(stopped.account, format!("wa_{KEY}"));
+}

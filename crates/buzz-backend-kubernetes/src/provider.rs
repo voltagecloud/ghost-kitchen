@@ -172,6 +172,7 @@ const MANAGED_FIELDS: &[&str] = &[
     "claude_account_volume",
     "gemini_account",
     "codex_account",
+    "grok_account",
 ];
 
 /// Validate a managed target's `provider_config` defaults: no field the
@@ -293,6 +294,7 @@ impl Target {
         // Only a managed target can supply an enrolled login.
         for name in [
             crate::GEMINI_LAUNCH_LOGIN,
+            crate::GROK_LAUNCH_LOGIN,
             crate::CODEX_LAUNCH_TOKEN,
             crate::CODEX_LAUNCH_GRANT,
             crate::CODEX_RUNNER,
@@ -358,6 +360,7 @@ impl Target {
         config.remove("claude_account_volume");
         config.remove("gemini_account");
         config.remove("codex_account");
+        config.remove("grok_account");
         for (key, value) in defaults {
             config.insert(key.clone(), value.clone());
         }
@@ -1221,5 +1224,47 @@ mod tests {
             "provider_config": {"namespace": "test"}
         });
         assert!(error_of(&parse(&mesh).unwrap_err()).contains("relay-mesh"));
+    }
+
+    #[tokio::test]
+    async fn strip_enrolled_logins_clears_untrusted_grok_login_and_account() {
+        use nostr::ToBech32;
+        let (agent, owner) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let mut request: wire::DeployRequest = serde_json::from_value(serde_json::json!({
+            "agent": {
+                "relay_url": "wss://relay.example.invalid",
+                "private_key_nsec": agent.secret_key().to_bech32().unwrap(),
+                "env_vars": {
+                    crate::GROK_LAUNCH_LOGIN: "untrusted-b64",
+                    "KEEP": "ok"
+                },
+                "launch": {
+                    "env": {crate::GROK_LAUNCH_LOGIN: "untrusted-b64"},
+                    "policy_env": {crate::GROK_LAUNCH_LOGIN: "untrusted-b64"}
+                }
+            },
+            "provider_config": {
+                "grok_account": "g".repeat(26),
+                "sandbox": {
+                    "channel_id": uuid::Uuid::new_v4().to_string(),
+                    "thread_root": "a".repeat(64)
+                }
+            }
+        }))
+        .unwrap();
+        let target = managed(&agent, &owner);
+        target.confine(&mut request).unwrap();
+        assert!(!request
+            .agent
+            .env_vars
+            .contains_key(crate::GROK_LAUNCH_LOGIN));
+        assert_eq!(
+            request.agent.env_vars.get("KEEP").map(String::as_str),
+            Some("ok")
+        );
+        let launch = request.agent.launch.as_ref().unwrap();
+        assert!(!launch.env.contains_key(crate::GROK_LAUNCH_LOGIN));
+        assert!(!launch.policy_env.contains_key(crate::GROK_LAUNCH_LOGIN));
+        assert!(request.provider_config.get("grok_account").is_none());
     }
 }

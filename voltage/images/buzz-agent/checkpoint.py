@@ -28,7 +28,7 @@ QUARANTINE = 'quarantine/'
 MAX_FILES = 50000
 # All origins are asked at once; this bounds the whole save's network wait.
 ORIGIN_SECONDS = 20
-EXCLUDED = {'.git', '.aws', '.ssh', '.gnupg', '.config', '.codex', '.claude', '.gemini',
+EXCLUDED = {'.git', '.aws', '.ssh', '.gnupg', '.config', '.codex', '.claude', '.gemini', '.grok',
             '.cache', '.local', '.npm', '.cargo', '.rustup', '.venv', 'venv',
             'node_modules', 'target', '__pycache__', 'dist', 'build', '.terraform'}
 # Bounded harness state carried through a checkpoint, by workspace-relative

@@ -2,7 +2,7 @@ import type { HostedProvider, ProviderModel } from "../shared/hosted-accounts";
 import { providerModel } from "../shared/hosted-accounts";
 import type { PaseoExec } from "./shared-workspaces";
 
-/** Providers that `paseo provider models` can list. Gemini has no listing. */
+/** Providers that `paseo provider models` can list. Gemini and Grok have no listing. */
 const LISTED: readonly HostedProvider[] = ["codex", "claude"];
 const MAX_MODELS = 64;
 const TIMEOUT_MS = 15_000;

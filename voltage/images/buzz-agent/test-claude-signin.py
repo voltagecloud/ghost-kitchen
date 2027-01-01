@@ -1089,6 +1089,74 @@ else:
             require('ya29.fixture' not in result_path.read_text(), 'gemini token leaked')
 
 
+def test_unified_grok_device_auth_and_validation():
+    root = Path(tempfile.mkdtemp(prefix='unified-grok-'))
+    staging = root / 'staging'
+    staging.mkdir()
+    result_path = root / 'termination'
+    auth_doc = json.dumps({
+        'https://auth.x.ai::user-1': {
+            'key': 'xai-oauth-fixture-secret',
+            'email': 'dev@voltage.cloud',
+            'refresh_token': 'xai-rt-fixture-secret',
+        },
+    })
+    ready_flag = root / 'approve'
+    fake_grok = _write_exe(root / 'grok', f'''#!/usr/bin/env python3
+import os, sys, time
+assert sys.argv[1:] == ['login', '--device-auth'], sys.argv
+grok_home = os.environ['GROK_HOME']
+assert 'XAI_API_KEY' not in os.environ and 'GROK_API_KEY' not in os.environ
+sys.stdout.write('Upgrade at https://grok.com/supergrok\\nOpen https://accounts.x.ai/oauth2/device?user_code=GROK-12345\\nEnter code GROK-12345\\n')
+sys.stdout.flush()
+while not os.path.exists({str(ready_flag)!r}):
+    time.sleep(0.05)
+os.makedirs(grok_home, exist_ok=True)
+with open(os.path.join(grok_home, 'auth.json'), 'w') as f:
+    f.write({auth_doc!r})
+''')
+    os.environ['XAI_API_KEY'] = 'xai-must-not-leak'
+    token = '5' * 64
+    digest = signin.hashlib.sha256(token.encode()).hexdigest()
+    port = free_port()
+    outcome = []
+    server = threading.Thread(target=lambda: outcome.append(signin.unified_serve(
+        port, digest, 'grok', binary=fake_grok, staging_root=str(staging),
+        result_path=str(result_path), seconds=20, claim_seconds=15)))
+    server.start()
+    reply = wait_for(port, token, 'waiting_for_browser')
+    require(reply == {'state': 'waiting_for_browser',
+                      'url': 'https://accounts.x.ai/oauth2/device?user_code=GROK-12345',
+                      'user_code': 'GROK-12345',
+                      'needs_code': False}, 'unexpected grok status: ' + json.dumps(reply))
+    # Grok device auth never takes a pasted code.
+    require(call(port, token, 'POST', '/code', {'code': 'abcdefghij'})[0] == 400,
+            'grok accepted POST /code')
+    ready_flag.write_text('ok')
+    wait_for(port, token, 'ready_to_claim')
+    status, claimed = call(port, token, 'POST', '/result', {})
+    require(status == 200 and claimed['provider'] == 'grok' and claimed['email'] == 'dev@voltage.cloud',
+            'grok claim failed: ' + json.dumps(claimed))
+    import base64
+    decoded = json.loads(base64.b64decode(claimed['login']))
+    require(decoded['https://auth.x.ai::user-1']['key'] == 'xai-oauth-fixture-secret',
+            'grok login payload mismatch')
+    server.join(15)
+    require(not server.is_alive(), 'grok runner did not exit')
+    term_text = result_path.read_text()
+    require(json.loads(term_text) == {'claimed': True, 'provider': 'grok'}, term_text)
+    require('xai-oauth-fixture-secret' not in term_text and 'xai-rt-fixture-secret' not in term_text,
+            'grok secret leaked to termination log')
+
+    # Empty, whitespace-only, or oversized auth.json fails cleanly without exposing tokens.
+    bad_dir = root / 'bad-grok' / '.grok'
+    bad_dir.mkdir(parents=True)
+    for bad in ('{}', '{"access_token": "   "}', '{"k": "' + 'a' * 7000 + '"}'):
+        (bad_dir / 'auth.json').write_text(bad)
+        payload, reason = signin.extract_grok_result(str(bad_dir.parent))
+        require(payload is None and reason == 'invalid_auth', f'bad grok auth accepted: {reason}')
+
+
 def test_unified_cancel_before_claim_clears_vault_and_writes_no_termination():
     root = Path(tempfile.mkdtemp(prefix='unified-cancel-'))
     staging = root / 'staging'

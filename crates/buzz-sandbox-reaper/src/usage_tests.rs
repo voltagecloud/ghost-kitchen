@@ -78,6 +78,7 @@ fn targets_are_the_ready_accounts() {
         status,
         created_at: 1,
         gemini_login: None,
+        grok_login: None,
         codex_worker: None,
         codex_grant: None,
         token: None,

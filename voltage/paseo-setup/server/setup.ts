@@ -963,9 +963,9 @@ export default function contribute(server: PluginServerContext) {
   // lists models. Elsewhere, and on any listing failure, Setup takes free text.
   const providerModelList = createProviderModels(paseoExec);
   server.handle(hostedProviderModels, async () => {
-    if (!hosted) return { codex: null, claude: null, gemini: null };
-    const [codex, claude, gemini] = await Promise.all((["codex", "claude", "gemini"] as const).map(providerModelList));
-    return { codex, claude, gemini };
+    if (!hosted) return { codex: null, claude: null, gemini: null, grok: null };
+    const [codex, claude, gemini, grok] = await Promise.all((["codex", "claude", "gemini", "grok"] as const).map(providerModelList));
+    return { codex, claude, gemini, grok };
   });
   server.handle(hostedSetLevel, ({ targetRevision, agent, revision, level }) =>
     accountsCall(workerAccounts, ["--agent=" + agent, "set-level"], { revision, level }, targetRevision, false));

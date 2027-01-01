@@ -108,10 +108,12 @@ impl Stopped {
             labels.get(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL),
             labels.get(buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL),
             labels.get(buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL),
+            labels.get(buzz_backend_kubernetes::GROK_ACCOUNT_LABEL),
         ) {
-            (Some(key), None, None) => (Provider::Claude, key),
-            (None, Some(key), None) => (Provider::Gemini, key),
-            (None, None, Some(key)) => (Provider::Codex, key),
+            (Some(key), None, None, None) => (Provider::Claude, key),
+            (None, Some(key), None, None) => (Provider::Gemini, key),
+            (None, None, Some(key), None) => (Provider::Codex, key),
+            (None, None, None, Some(key)) => (Provider::Grok, key),
             _ => return None,
         };
         if !buzz_backend_kubernetes::is_claude_account_key(key) {
@@ -324,10 +326,17 @@ async fn list_runners(client: &kube::Client, namespace: &str) -> Result<Vec<Pod>
     let claude = ListParams::default().labels(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL);
     let gemini = ListParams::default().labels(buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL);
     let codex = ListParams::default().labels(buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL);
-    let (mut claude, gemini, codex) =
-        tokio::try_join!(api.list(&claude), api.list(&gemini), api.list(&codex)).map_err(|_| ())?;
+    let grok = ListParams::default().labels(buzz_backend_kubernetes::GROK_ACCOUNT_LABEL);
+    let (mut claude, gemini, codex, grok) = tokio::try_join!(
+        api.list(&claude),
+        api.list(&gemini),
+        api.list(&codex),
+        api.list(&grok),
+    )
+    .map_err(|_| ())?;
     claude.items.extend(codex.items);
     claude.items.extend(gemini.items);
+    claude.items.extend(grok.items);
     Ok(claude.items)
 }
 

@@ -1098,6 +1098,13 @@ fn default_agent_args(command: &str) -> Option<Vec<String>> {
         // Antigravity CLI: `agy acp` is its ACP server. Telemetry stays off in
         // hosted Sandboxes; the account's model traffic is unaffected.
         "agy" => Some(vec!["acp".to_string(), "--disable-telemetry".to_string()]),
+        // Grok Build CLI: `grok agent --always-approve --no-leader stdio` is its ACP server.
+        "grok" => Some(vec![
+            "agent".to_string(),
+            "--always-approve".to_string(),
+            "--no-leader".to_string(),
+            "stdio".to_string(),
+        ]),
         "codex" | "codex-acp" | "claude-agent-acp" | "claude-code-acp" | "claude-code"
         | "claudecode" | "buzz-agent" => Some(Vec::new()),
         _ => None,

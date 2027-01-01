@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_backend_kubernetes::lifecycle::{
-    self, annotation, sandbox_resource, EndedReason, Lifecycle, Observation, State,
-    ANNOTATION_PUBKEY_FULL, CHANNEL, ENDED_REASON, GENERATION, LABEL_BINDING_VERSION,
-    LABEL_MANAGED_BY, MANAGED_BY, OWNER, SANDBOX_BINDING_VERSION, THREAD,
+    self, annotation, sandbox_resource, EndedReason, FailureDiagnostics, Lifecycle, Observation,
+    PodDiagnosticSnapshot, State, ANNOTATION_PUBKEY_FULL, CHANNEL, ENDED_REASON, GENERATION,
+    LABEL_BINDING_VERSION, LABEL_MANAGED_BY, MANAGED_BY, OWNER, SANDBOX_BINDING_VERSION, THREAD,
 };
 use chrono::Utc;
 use k8s_openapi::api::core::v1::{Pod, Secret};
@@ -104,6 +104,17 @@ pub(crate) fn failure_detail(
         State::Failed {
             exit_code, reason, ..
         } => {
+            if let Some(live_detail) = pod
+                .filter(|_| {
+                    obs.pod
+                        .as_ref()
+                        .is_some_and(|p| p.owned && obs.initial_pod == Some(p.uid))
+                })
+                .and_then(PodDiagnosticSnapshot::from_pod)
+                .and_then(|snap| snap.summary_detail())
+            {
+                return Some(live_detail);
+            }
             let detail = match (reason.as_deref(), exit_code) {
                 (Some(r), Some(c)) => format!("{r} (exit {c})"),
                 (None, Some(c)) => format!("exit {c}"),
@@ -114,12 +125,17 @@ pub(crate) fn failure_detail(
         }
         State::Ended { .. } => {
             let ended = annotation(sandbox, ENDED_REASON).and_then(EndedReason::parse)?;
-            match ended {
-                EndedReason::Failed => Some("failed".to_owned()),
-                EndedReason::BindingFailed => Some("binding-failed".to_owned()),
-                EndedReason::Lost => Some("pod lost".to_owned()),
-                _ => None,
-            }
+            let fallback = match ended {
+                EndedReason::Failed => "failed",
+                EndedReason::BindingFailed => "binding-failed",
+                EndedReason::Lost => "pod lost",
+                _ => return None,
+            };
+            Some(
+                FailureDiagnostics::parse_for_sandbox(sandbox)
+                    .and_then(|diag| diag.summary_detail())
+                    .unwrap_or_else(|| fallback.to_owned()),
+            )
         }
         _ => {
             if Lifecycle::of(sandbox) == Lifecycle::Ended {
@@ -128,7 +144,11 @@ pub(crate) fn failure_detail(
                     ended,
                     EndedReason::Failed | EndedReason::BindingFailed | EndedReason::Lost
                 ) {
-                    return Some(ended.as_str().to_owned());
+                    return Some(
+                        FailureDiagnostics::parse_for_sandbox(sandbox)
+                            .and_then(|diag| diag.summary_detail())
+                            .unwrap_or_else(|| ended.as_str().to_owned()),
+                    );
                 }
             }
             None
@@ -470,5 +490,153 @@ mod tests {
         assert!(recent.contains(&k2));
         assert!(recent.contains(&k3));
         assert!(recent.contains(&k4));
+    }
+
+    #[test]
+    fn legacy_missing_stale_and_unsafe_diagnostics_fall_back_safely() {
+        use buzz_backend_kubernetes::lifecycle::FAILURE_DIAGNOSTICS;
+
+        let owner = "a".repeat(64);
+        let now = Utc::now();
+        let make_ended =
+            |reason: &str, generation: &str, pod_uid: Option<&str>, diag: Option<&str>| {
+                let mut ann = json!({
+                    OWNER: owner,
+                    GENERATION: generation,
+                    LIFECYCLE: LIFECYCLE_ENDED,
+                    ENDED_REASON: reason,
+                });
+                if let Some(uid) = pod_uid {
+                    ann[INITIAL_POD] = json!(uid);
+                }
+                if let Some(d) = diag {
+                    ann[FAILURE_DIAGNOSTICS] = json!(d);
+                }
+                serde_json::from_value::<DynamicObject>(json!({
+                    "apiVersion": "agents.x-k8s.io/v1beta1",
+                    "kind": "Sandbox",
+                    "metadata": {
+                        "name": "sb-tyr",
+                        "uid": "sb-uid",
+                        "labels": {
+                            LABEL_MANAGED_BY: MANAGED_BY,
+                            LABEL_BINDING_VERSION: SANDBOX_BINDING_VERSION,
+                        },
+                        "annotations": ann,
+                    },
+                    "spec": { "operatingMode": "Suspended" }
+                }))
+                .unwrap()
+            };
+
+        // Missing / legacy tombstones preserve exact fallback strings.
+        assert_eq!(
+            failure_detail(
+                &make_ended("failed", "gen-1", None, None),
+                None,
+                &owner,
+                now
+            )
+            .as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            failure_detail(
+                &make_ended("binding-failed", "gen-1", None, None),
+                None,
+                &owner,
+                now
+            )
+            .as_deref(),
+            Some("binding-failed")
+        );
+        assert_eq!(
+            failure_detail(&make_ended("lost", "gen-1", None, None), None, &owner, now).as_deref(),
+            Some("pod lost")
+        );
+
+        // Valid persisted diagnostics surface after Pod cleanup.
+        let valid_diag = json!({
+            "version": 1,
+            "generation": "gen-1",
+            "pod_uid": "pod-1",
+            "observed_at": "2027-01-01T00:00:00Z",
+            "pod_phase": "Failed",
+            "pod_reason": "Evicted"
+        })
+        .to_string();
+        assert_eq!(
+            failure_detail(
+                &make_ended("lost", "gen-1", Some("pod-1"), Some(&valid_diag)),
+                None,
+                &owner,
+                now
+            )
+            .as_deref(),
+            Some("pod Evicted (phase Failed)")
+        );
+
+        // Cross-generation stale diagnostics are rejected and fall back.
+        assert_eq!(
+            failure_detail(
+                &make_ended("failed", "gen-2", Some("pod-1"), Some(&valid_diag)),
+                None,
+                &owner,
+                now
+            )
+            .as_deref(),
+            Some("failed")
+        );
+
+        // Mismatched initial-pod-uid diagnostics are rejected and fall back.
+        assert_eq!(
+            failure_detail(
+                &make_ended("failed", "gen-1", Some("pod-2"), Some(&valid_diag)),
+                None,
+                &owner,
+                now
+            )
+            .as_deref(),
+            Some("failed")
+        );
+
+        // Malformed / unsafe diagnostics are rejected and fall back.
+        for bad in [
+            "{not json",
+            r#"{"version":1,"generation":"gen-1","observed_at":"2027-01-01T00:00:00Z","pod_reason":"see https://evil.invalid"}"#,
+            r#"{"version":1,"generation":"gen-1","observed_at":"2027-01-01T00:00:00Z","pod_phase":"Failed","extra":"nope"}"#,
+        ] {
+            assert_eq!(
+                failure_detail(
+                    &make_ended("failed", "gen-1", None, Some(bad)),
+                    None,
+                    &owner,
+                    now
+                )
+                .as_deref(),
+                Some("failed"),
+                "unsafe input must fall back: {bad}"
+            );
+        }
+
+        // Unaffected success: completed / stopped tombstones never notify even with stale diagnostics.
+        assert_eq!(
+            failure_detail(
+                &make_ended("completed", "gen-1", Some("pod-1"), Some(&valid_diag)),
+                None,
+                &owner,
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            failure_detail(
+                &make_ended("stopped", "gen-1", Some("pod-1"), Some(&valid_diag)),
+                None,
+                &owner,
+                now
+            ),
+            None
+        );
     }
 }

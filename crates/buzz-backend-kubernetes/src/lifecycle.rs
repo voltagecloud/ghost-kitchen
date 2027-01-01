@@ -18,6 +18,13 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
 use kube::ResourceExt;
 
+pub use crate::diagnostics::{
+    ContainerDiagnostics, ContainerFailureState, ContainerResourceLimits, FailureDiagnostics,
+    PodDiagnosticSnapshot, PodPhase, ResourceDiagnostics, ResourceUsageSample,
+    TerminatedDiagnostics, WaitingDiagnostics, FAILURE_DIAGNOSTICS, FAILURE_DIAGNOSTICS_VERSION,
+    MAX_FAILURE_DETAIL_CHARS, MAX_FAILURE_DIAGNOSTICS_BYTES,
+};
+
 /// `app.kubernetes.io/managed-by` label key and the value this project writes.
 pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 /// Management marker value for every object the provider creates.

@@ -248,6 +248,7 @@ async fn setup_onboards_a_new_developer_then_renews_and_fills_gaps() {
         ("Codex access token", None),
         ("OpenAI API key", None),
         ("OpenRouter API key", None),
+        ("xAI API key", None),
         ("Paseo GitHub read token", Some("github_pat_fixture")),
         (
             "Paseo via TOML file path",
@@ -531,6 +532,7 @@ async fn setup_onboards_a_new_developer_then_renews_and_fills_gaps() {
         ("Codex access token", None),
         ("OpenAI API key", None),
         ("OpenRouter API key", None),
+        ("xAI API key", None),
         ("Paseo GitHub read token", None),
         ("Paseo via TOML file path", None),
         ("Paseo vault service account token", None),

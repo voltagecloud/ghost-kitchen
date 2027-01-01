@@ -36,7 +36,7 @@ const OP_HELP: &str = "\
   Guide: https://developer.1password.com/docs/service-accounts/get-started/";
 
 /// Model credentials in prompt order: (profile key, label, where to get it).
-const MODELS: [(&str, &str, &str); 5] = [
+const MODELS: [(&str, &str, &str); 6] = [
     (
         "claude_oauth_token",
         "Claude subscription token (sk-ant-oat01-...)",
@@ -62,6 +62,11 @@ const MODELS: [(&str, &str, &str); 5] = [
         "openrouter_api_key",
         "OpenRouter API key",
         "Optional, for the Buzz agent harness: https://openrouter.ai/keys",
+    ),
+    (
+        "xai_api_key",
+        "xAI API key",
+        "Optional, for the Grok Build CLI harness without a subscription sign-in: https://console.x.ai",
     ),
 ];
 

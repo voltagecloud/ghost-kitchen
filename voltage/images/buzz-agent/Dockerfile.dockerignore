@@ -92,6 +92,7 @@ voltage/
 !voltage/images/buzz-agent/lific-mcp.py
 !voltage/images/buzz-agent/tool-isolation.py
 !voltage/images/buzz-agent/buzz_gemini.py
+!voltage/images/buzz-agent/buzz_grok.py
 !voltage/images/buzz-agent/claude-signin.py
 !voltage/images/buzz-agent/claude-managed-settings.json
 !voltage/images/buzz-agent/cache.py
@@ -116,6 +117,7 @@ voltage/
 !voltage/images/buzz-agent/remote-base.md
 !voltage/images/buzz-agent/silverbullet.py
 !voltage/images/buzz-agent/install-agy.sh
+!voltage/images/buzz-agent/install-grok.sh
 
 
 !crates/buzz-cli/src/bin/
