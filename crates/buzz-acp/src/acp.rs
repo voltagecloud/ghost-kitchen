@@ -10,6 +10,7 @@
 
 mod launch;
 
+use buzz_persona::runtime::AgentRuntime;
 use futures_util::StreamExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
@@ -28,9 +29,6 @@ const MAX_LINE_SIZE: usize = 10_000_000; // 10 MB
 /// How much of a prompt's agent message text [`AcpClient::turn_text`] keeps,
 /// the same bound as the agents panel's `Needs you:` check.
 const TURN_TEXT_CHARS: usize = 512;
-
-/// Package and binary name used by Buzz's Pi ACP fork.
-pub(crate) const BUZZ_PI_ACP_NAME: &str = "buzz-pi-acp";
 
 /// An MCP server configuration passed to `session/new`.
 ///
@@ -528,8 +526,10 @@ impl AcpClient {
         // A launch prefix may change the CLI or environment the adapter sees,
         // so the version check below could inspect the wrong binary.
         let launch_prefixed = std::env::var_os(launch::PREFIX_ENV).is_some();
+        // One parse of the command's runtime identity feeds every gate below.
+        let runtime = AgentRuntime::from_command(command);
         let mut cmd = launch::command(command, args)?;
-        if crate::config::normalize_agent_command_identity(command) == BUZZ_PI_ACP_NAME {
+        if runtime.injects_managed_skills() {
             if !args.iter().any(|arg| arg == "--") {
                 cmd.arg("--");
             }
@@ -574,7 +574,7 @@ impl AcpClient {
         // Applied first so both persona `extra_env` (below, via `Command::env`
         // key replacement) and inherited parent env (via the parent-presence
         // check) override them.
-        for &(key, value) in crate::config::default_agent_env(command) {
+        for &(key, value) in runtime.default_env() {
             if std::env::var_os(key).is_none() {
                 cmd.env(key, value);
             }
@@ -629,14 +629,7 @@ impl AcpClient {
         // console-subsystem child process spawned from a GUI/non-console parent.
         configure_no_window(&mut cmd);
 
-        let standard_adapter =
-            match crate::config::normalize_agent_command_identity(command).as_str() {
-                "claude-agent-acp" | "claude-code-acp" | "claude-code" | "claudecode" => {
-                    Some(StandardAdapterKind::Claude)
-                }
-                "codex" | "codex-acp" => Some(StandardAdapterKind::Codex),
-                _ => None,
-            };
+        let standard_adapter = runtime.standard_adapter().map(StandardAdapterKind::from);
         cmd.envs(launch_env.iter().cloned());
         cmd.env_remove("BUZZ_CODER_SECRET");
         if std::env::var_os("BUZZ_CODER_VERIFY").is_some() {
@@ -688,8 +681,7 @@ impl AcpClient {
             standard_usage: StandardUsageTracker::default(),
             standard_adapter,
             claude_thinking_summaries,
-            agy_last_message: (crate::config::normalize_agent_command_identity(command) == "agy")
-                .then(AgyMessage::default),
+            agy_last_message: runtime.tracks_last_message().then(AgyMessage::default),
         })
     }
 

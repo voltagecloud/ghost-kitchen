@@ -1,5 +1,6 @@
 //! Locally saved agent settings, applied through the existing agent-signed Deploy.
 use super::*;
+use buzz_persona::runtime::AgentRuntime;
 use buzz_session_control::agent_settings::Settings as CoreSettings;
 
 /// Typed action for `buzz paseo agent-settings`.
@@ -304,6 +305,14 @@ pub(super) fn record_launch(
     save_state(path, journal, index)
 }
 
+/// The CLI-managed harness whose exact spawn command matches `command`, or
+/// `None` for aliases, paths, or commands this CLI never writes.
+fn saved_launch_harness(command: &str) -> Option<Harness> {
+    let label = AgentRuntime::from_command(command).harness_label()?;
+    let selected = harness(label);
+    (command == selected.command).then_some(selected)
+}
+
 pub(super) fn confirmed_runtime(
     path: &Path,
     journal: &Journal,
@@ -319,14 +328,8 @@ pub(super) fn confirmed_runtime(
         .last_launch
         .as_ref()
         .and_then(|launch| launch["command"].as_str())
-        .and_then(|command| match command {
-            "codex-acp" => Some("codex"),
-            "claude-agent-acp" => Some("claude"),
-            "agy" => Some("gemini"),
-            "buzz-agent" => Some("buzz-agent"),
-            _ => None,
-        })
-        .map(str::to_owned))
+        .and_then(saved_launch_harness)
+        .map(|selected| selected.id.to_owned()))
 }
 
 #[derive(Deserialize)]
@@ -461,17 +464,11 @@ fn saved_settings(member: &Entry) -> Option<LocalSettings> {
         return None;
     }
 
-    let runtime = match launch.command.as_str() {
-        "codex-acp" => "codex",
-        "claude-agent-acp" => "claude",
-        "agy" => "gemini",
-        "buzz-agent" => "buzz-agent",
-        _ => return None,
-    };
-    let model_key = harness(runtime).model_env;
+    let selected = saved_launch_harness(&launch.command)?;
+    let model_key = selected.model_env;
     let value = LocalSettings {
         core: CoreSettings {
-            runtime: runtime.into(),
+            runtime: selected.id.into(),
             model: launch.policy_env.get(model_key).cloned(),
             effort: launch.policy_env.get("BUZZ_ACP_EFFORT_LEVEL").cloned(),
             instructions: launch
@@ -927,5 +924,111 @@ mod legacy_view_tests {
         assert_eq!(saved.core.runtime, "gemini");
         assert_eq!(saved.core.model.as_deref(), Some("gemini-4-neon"));
         saved.validate().unwrap();
+    }
+
+    fn member_with_launch(command: &str, model_env: &str, model: &str) -> Entry {
+        let mut member: Entry = serde_json::from_value(json!({
+            "name": "fixture",
+            "pubkey": "a".repeat(64),
+            "nsec": "SYNTHETIC_ONLY",
+            "auth_tag": "SYNTHETIC_ONLY"
+        }))
+        .unwrap();
+        member.settings.last_launch = Some(json!({
+            "command": command,
+            "args": [],
+            "env": {},
+            "policy_env": { model_env: model },
+            "owner_pubkey": "a".repeat(64),
+        }));
+        member
+    }
+
+    fn journal_for(member: Entry) -> Journal {
+        Journal {
+            manager: Some("b".repeat(64)),
+            team: "fixture-team".into(),
+            relay: "http://127.0.0.1:1".into(),
+            owner: "c".repeat(64),
+            channel_id: None,
+            channel_created: false,
+            members: vec![member],
+        }
+    }
+
+    #[test]
+    fn saved_launch_decoders_accept_exact_harness_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        for (command, expected_runtime, model_env) in [
+            ("codex-acp", "codex", "BUZZ_ACP_MODEL"),
+            ("claude-agent-acp", "claude", "ANTHROPIC_MODEL"),
+            ("agy", "gemini", "BUZZ_ACP_MODEL"),
+            ("buzz-agent", "buzz-agent", "BUZZ_AGENT_MODEL"),
+        ] {
+            let member = member_with_launch(command, model_env, "model-fixture");
+            let saved = saved_settings(&member)
+                .unwrap_or_else(|| panic!("expected valid command {command:?} to decode"));
+            assert_eq!(saved.core.runtime, expected_runtime, "{command}");
+            assert_eq!(
+                saved.core.model.as_deref(),
+                Some("model-fixture"),
+                "{command}"
+            );
+            assert_eq!(summary(&member)["known"], true, "{command}");
+
+            let path = dir.path().join(format!("{expected_runtime}.json"));
+            let journal = journal_for(member);
+            save_state(&path, &journal, 0).unwrap();
+            let confirmed = confirmed_runtime(&path, &journal, "fixture").unwrap();
+            assert_eq!(
+                confirmed.as_deref(),
+                Some(expected_runtime),
+                "confirmed_runtime for {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_launch_decoders_reject_aliases_paths_and_case_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let unknown_commands = [
+            "codex",
+            "/opt/codex-acp",
+            "claude-code",
+            "claude-code-acp",
+            "claudecode",
+            "CODEX-ACP",
+            "codex-acp.exe",
+            "/usr/local/bin/agy",
+            " agy ",
+            "/opt/buzz-agent",
+            "BUZZ_AGENT",
+            "goose",
+            "gemini",
+            "",
+        ];
+        for (index, command) in unknown_commands.into_iter().enumerate() {
+            let member = member_with_launch(command, "BUZZ_ACP_MODEL", "model-fixture");
+            assert!(
+                saved_settings(&member).is_none(),
+                "saved_settings must treat {command:?} as unknown even with empty args"
+            );
+            let view = summary(&member);
+            assert_eq!(view["known"], false, "summary known for {command:?}");
+            assert_eq!(
+                view["applied"],
+                Value::Null,
+                "summary applied for {command:?}"
+            );
+
+            let path = dir.path().join(format!("unknown-{index}.json"));
+            let journal = journal_for(member);
+            save_state(&path, &journal, 0).unwrap();
+            assert_eq!(
+                confirmed_runtime(&path, &journal, "fixture").unwrap(),
+                None,
+                "confirmed_runtime must treat {command:?} as unknown"
+            );
+        }
     }
 }

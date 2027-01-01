@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use buzz_persona::runtime::AgentRuntime;
 use nostr::{PublicKey, Timestamp};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -198,17 +199,11 @@ pub(super) fn parse_plan(input: &str) -> Result<Plan, CliError> {
             "use instructions of at most {MAX_INSTRUCTIONS_BYTES} bytes"
         )));
     }
-    let harness = match input.harness.as_str() {
-        "codex" => "codex",
-        "claude" => "claude",
-        "gemini" => "gemini",
-        "buzz-agent" => "buzz-agent",
-        _ => {
-            return Err(invalid(
-                "harness must be codex, claude, gemini or buzz-agent",
-            ))
-        }
-    };
+    // The label set is the shared runtime table's; `harness_label` returns the
+    // same `&'static str` the caller passed, so the stored string is unchanged.
+    let harness = AgentRuntime::from_harness_label(&input.harness)
+        .and_then(|runtime| runtime.harness_label())
+        .ok_or_else(|| invalid("harness must be codex, claude, gemini or buzz-agent"))?;
     Ok(Plan {
         name,
         instructions,

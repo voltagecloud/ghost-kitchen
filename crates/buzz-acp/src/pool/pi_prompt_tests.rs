@@ -1,4 +1,5 @@
 use super::*;
+use buzz_persona::runtime::PI_ACP_NAME as BUZZ_PI_ACP_NAME;
 use std::os::unix::fs::PermissionsExt;
 
 fn owned_pi(acp: AcpClient, protocol_version: u32) -> OwnedAgent {

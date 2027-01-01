@@ -15,7 +15,8 @@ use std::path::Path;
 
 use crate::merge::TriggersData;
 use crate::pack::{self, LoadedPack, LoadedPersona, PackError};
-use crate::persona::split_model;
+use crate::persona::ModelRef;
+use crate::runtime::AgentRuntime;
 
 /// A fully resolved persona — ready for ACP consumption.
 /// All merge, composition, and projection is done.
@@ -203,22 +204,28 @@ fn resolve_one_persona(
         .filter(|instructions| !instructions.is_empty())
         .map(str::to_string);
 
+    // Parse "provider:model-id" once and reuse it for both env projection and
+    // the ResolvedPersona fields. Blank model strings still project into env
+    // vars (preserving prior behavior) while leaving `llm_provider` and
+    // `model` as `None`.
+    let parsed_model = lp.model.as_deref().map(ModelRef::parse);
+    let runtime_env_vars = runtime_env_vars(lp, parsed_model.as_ref());
+
     // Split "provider:model-id" into separate fields (V3 contract).
-    let (llm_provider, model) = match lp.model.as_deref() {
-        Some(s) if !s.trim().is_empty() => {
-            let (prov, id) = split_model(s);
-            (
-                prov.filter(|p| !p.is_empty()).map(str::to_owned),
-                Some(id.to_owned()),
-            )
-        }
+    let (llm_provider, model) = match (lp.model.as_deref(), parsed_model) {
+        (Some(raw), Some(parsed)) if !raw.trim().is_empty() => (
+            parsed
+                .provider
+                .filter(|provider| !provider.as_str().is_empty())
+                .map(|provider| provider.as_str().to_owned()),
+            Some(parsed.model),
+        ),
         _ => (None, None),
     };
 
     let triggers = resolve_triggers(lp.triggers.as_ref());
     let mcp_servers = merge_mcp_servers(shared_mcp, &lp.mcp_servers);
     let hooks = resolve_hooks(lp.hooks.as_ref());
-    let runtime_env_vars = runtime_env_vars(lp);
 
     // Version: LoadedPersona has no per-persona version field — persona files
     // don't declare a version in frontmatter. The pack version is used as-is.
@@ -362,27 +369,17 @@ fn resolve_hooks(hooks: Option<&crate::merge::HooksData>) -> Option<ResolvedHook
 /// ACP is responsible for filtering based on operator precedence (level 1):
 /// if the operator already set an env var, ACP skips injection so the
 /// operator's value wins.
-fn runtime_env_vars(persona: &LoadedPersona) -> Vec<(String, String)> {
+fn runtime_env_vars(persona: &LoadedPersona, model: Option<&ModelRef>) -> Vec<(String, String)> {
     let mut vars = Vec::new();
-    let runtime = persona.runtime.as_deref();
 
-    if let Some(model_str) = &persona.model {
-        let (provider, model_id) = split_model(model_str);
-
-        match runtime {
-            Some("buzz-agent") => {
-                vars.push(("BUZZ_AGENT_MODEL".to_owned(), model_id.to_owned()));
-                if let Some(p) = provider {
-                    vars.push(("BUZZ_AGENT_PROVIDER".to_owned(), p.to_owned()));
-                }
-            }
-            _ => {
-                if let Some(p) = provider {
-                    vars.push(("GOOSE_PROVIDER".to_owned(), p.to_owned()));
-                }
-                vars.push(("GOOSE_MODEL".to_owned(), model_id.to_owned()));
-            }
-        }
+    if let Some(model) = model {
+        // The runtime names its own model variables; a persona that declares no
+        // runtime is projected through the Goose pair, as it always was.
+        let runtime = match persona.runtime.as_deref() {
+            Some(runtime) => AgentRuntime::from_persona_runtime_id(runtime),
+            None => AgentRuntime::Goose(crate::runtime::GooseRuntime),
+        };
+        vars.extend(runtime.model_env().project(model));
     }
 
     // temperature and context_limit stay as GOOSE_* (only goose reads them)
@@ -534,10 +531,15 @@ mod tests {
         assert!(resolve_hooks(None).is_none());
     }
 
+    fn env_vars_for(lp: &LoadedPersona) -> Vec<(String, String)> {
+        let parsed = lp.model.as_deref().map(ModelRef::parse);
+        runtime_env_vars(lp, parsed.as_ref())
+    }
+
     #[test]
     fn env_vars_projected_from_model() {
         let lp = stub_persona(Some("anthropic:claude-sonnet-4-20250514"), None, None);
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(map["GOOSE_PROVIDER"], "anthropic");
         assert_eq!(map["GOOSE_MODEL"], "claude-sonnet-4-20250514");
@@ -546,7 +548,7 @@ mod tests {
     #[test]
     fn env_vars_model_without_provider() {
         let lp = stub_persona(Some("gpt-4o"), None, None);
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert!(!map.contains_key("GOOSE_PROVIDER"));
         assert_eq!(map["GOOSE_MODEL"], "gpt-4o");
@@ -555,7 +557,7 @@ mod tests {
     #[test]
     fn env_vars_temperature_and_context() {
         let lp = stub_persona(None, Some(0.7), Some(8192));
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(map["GOOSE_TEMPERATURE"], "0.7");
         assert_eq!(map["GOOSE_CONTEXT_LIMIT"], "8192");
@@ -564,14 +566,14 @@ mod tests {
     #[test]
     fn env_vars_empty_when_no_config() {
         let lp = stub_persona(None, None, None);
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
         assert!(vars.is_empty());
     }
 
     #[test]
     fn env_vars_full_projection() {
         let lp = stub_persona(Some("openai:gpt-4o"), Some(0.5), Some(16384));
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
         assert_eq!(vars.len(), 4); // PROVIDER, MODEL, TEMPERATURE, CONTEXT_LIMIT
     }
 
@@ -579,7 +581,17 @@ mod tests {
     fn runtime_env_vars_buzz_agent_emits_buzz_agent_vars() {
         let mut lp = stub_persona(Some("databricks:goose-claude-4-6-opus"), None, None);
         lp.runtime = Some("buzz-agent".to_owned());
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
+        assert_eq!(
+            vars,
+            vec![
+                (
+                    "BUZZ_AGENT_MODEL".to_owned(),
+                    "goose-claude-4-6-opus".to_owned(),
+                ),
+                ("BUZZ_AGENT_PROVIDER".to_owned(), "databricks".to_owned()),
+            ]
+        );
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(map["BUZZ_AGENT_MODEL"], "goose-claude-4-6-opus");
         assert_eq!(map["BUZZ_AGENT_PROVIDER"], "databricks");
@@ -591,7 +603,14 @@ mod tests {
     fn runtime_env_vars_goose_emits_goose_vars() {
         let mut lp = stub_persona(Some("databricks:goose-claude-4-6-opus"), None, None);
         lp.runtime = Some("goose".to_owned());
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
+        assert_eq!(
+            vars,
+            vec![
+                ("GOOSE_PROVIDER".to_owned(), "databricks".to_owned()),
+                ("GOOSE_MODEL".to_owned(), "goose-claude-4-6-opus".to_owned()),
+            ]
+        );
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(map["GOOSE_MODEL"], "goose-claude-4-6-opus");
         assert_eq!(map["GOOSE_PROVIDER"], "databricks");
@@ -601,17 +620,200 @@ mod tests {
     #[test]
     fn runtime_env_vars_no_runtime_defaults_to_goose() {
         let lp = stub_persona(Some("anthropic:claude-sonnet-4-20250514"), None, None);
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(map["GOOSE_PROVIDER"], "anthropic");
         assert_eq!(map["GOOSE_MODEL"], "claude-sonnet-4-20250514");
+    }
+
+    /// Only `buzz-agent` reads its own model pair; every other runtime — and a
+    /// persona naming an unknown one — keeps the Goose pair.
+    #[test]
+    fn runtime_env_vars_non_buzz_agent_runtimes_keep_the_goose_pair() {
+        for runtime in [
+            "goose",
+            "claude",
+            "claude-agent-acp",
+            "codex-acp",
+            "agy",
+            "hermes",
+            "something-else",
+        ] {
+            let mut lp = stub_persona(Some("anthropic:claude-sonnet-4-5"), None, None);
+            lp.runtime = Some(runtime.to_owned());
+            let vars = env_vars_for(&lp);
+            assert_eq!(
+                vars,
+                vec![
+                    ("GOOSE_PROVIDER".to_owned(), "anthropic".to_owned()),
+                    ("GOOSE_MODEL".to_owned(), "claude-sonnet-4-5".to_owned()),
+                ],
+                "unexpected projection for runtime {runtime}"
+            );
+        }
+    }
+
+    /// Persona `runtime:` IDs are matched literally rather than normalized as
+    /// executable commands, so case variants, paths, and shims stay on Goose.
+    #[test]
+    fn runtime_env_vars_exact_persona_runtime_id_only_matches_buzz_agent() {
+        for runtime in [
+            "BUZZ_AGENT",
+            "Buzz-Agent",
+            "/opt/buzz-agent",
+            r"C:\bin\buzz-agent.exe",
+            "buzz-agent.exe",
+            "buzz_agent",
+            "buzz agent",
+            " buzz-agent",
+            "buzz-agent ",
+        ] {
+            let mut lp = stub_persona(Some("anthropic:claude-sonnet-4-5"), None, None);
+            lp.runtime = Some(runtime.to_owned());
+            let resolved = resolve_one_persona(&lp, "1.0.0", None, None);
+            assert_eq!(
+                resolved.runtime_env_vars,
+                vec![
+                    ("GOOSE_PROVIDER".to_owned(), "anthropic".to_owned()),
+                    ("GOOSE_MODEL".to_owned(), "claude-sonnet-4-5".to_owned()),
+                ],
+                "non-exact runtime {runtime:?} must not use BUZZ_AGENT_* vars"
+            );
+        }
+    }
+
+    /// Inspect output prints `runtime_env_vars` in vector order: `buzz-agent`
+    /// emits `BUZZ_AGENT_MODEL` before `BUZZ_AGENT_PROVIDER`, while Goose emits
+    /// `GOOSE_PROVIDER` before `GOOSE_MODEL`.
+    #[test]
+    fn runtime_env_vars_preserves_inspect_order_for_buzz_agent_and_goose() {
+        let mut buzz_qualified = stub_persona(
+            Some("databricks:goose-claude-4-6-opus"),
+            Some(0.2),
+            Some(4096),
+        );
+        buzz_qualified.runtime = Some("buzz-agent".to_owned());
+        let resolved_buzz = resolve_one_persona(&buzz_qualified, "1.0.0", None, None);
+        assert_eq!(
+            resolved_buzz.runtime_env_vars,
+            vec![
+                (
+                    "BUZZ_AGENT_MODEL".to_owned(),
+                    "goose-claude-4-6-opus".to_owned(),
+                ),
+                ("BUZZ_AGENT_PROVIDER".to_owned(), "databricks".to_owned()),
+                ("GOOSE_TEMPERATURE".to_owned(), "0.2".to_owned()),
+                ("GOOSE_CONTEXT_LIMIT".to_owned(), "4096".to_owned()),
+            ]
+        );
+
+        let mut goose_qualified = stub_persona(
+            Some("databricks:goose-claude-4-6-opus"),
+            Some(0.2),
+            Some(4096),
+        );
+        goose_qualified.runtime = Some("goose".to_owned());
+        let resolved_goose = resolve_one_persona(&goose_qualified, "1.0.0", None, None);
+        assert_eq!(
+            resolved_goose.runtime_env_vars,
+            vec![
+                ("GOOSE_PROVIDER".to_owned(), "databricks".to_owned()),
+                ("GOOSE_MODEL".to_owned(), "goose-claude-4-6-opus".to_owned()),
+                ("GOOSE_TEMPERATURE".to_owned(), "0.2".to_owned()),
+                ("GOOSE_CONTEXT_LIMIT".to_owned(), "4096".to_owned()),
+            ]
+        );
+
+        let goose_unqualified = stub_persona(Some("gpt-4o"), None, None);
+        assert_eq!(
+            resolve_one_persona(&goose_unqualified, "1.0.0", None, None).runtime_env_vars,
+            vec![("GOOSE_MODEL".to_owned(), "gpt-4o".to_owned())]
+        );
+    }
+
+    /// Parsing `ModelRef` once in `resolve_one_persona` preserves the prior
+    /// distinction between blank model strings (resolved fields stay `None`,
+    /// env projection still runs) and empty-provider strings (`llm_provider`
+    /// stays `None`, env projection keeps the empty provider value).
+    #[test]
+    fn resolve_one_persona_preserves_blank_model_field_vs_env_projection() {
+        for blank in ["", "   "] {
+            let goose_lp = stub_persona(Some(blank), None, None);
+            let goose = resolve_one_persona(&goose_lp, "1.0.0", None, None);
+            assert_eq!(goose.llm_provider, None, "goose blank {blank:?}");
+            assert_eq!(goose.model, None, "goose blank {blank:?}");
+            assert_eq!(
+                goose.runtime_env_vars,
+                vec![("GOOSE_MODEL".to_owned(), blank.to_owned())],
+                "goose env for blank {blank:?}"
+            );
+
+            let mut buzz_lp = stub_persona(Some(blank), None, None);
+            buzz_lp.runtime = Some("buzz-agent".to_owned());
+            let buzz = resolve_one_persona(&buzz_lp, "1.0.0", None, None);
+            assert_eq!(buzz.llm_provider, None, "buzz-agent blank {blank:?}");
+            assert_eq!(buzz.model, None, "buzz-agent blank {blank:?}");
+            assert_eq!(
+                buzz.runtime_env_vars,
+                vec![("BUZZ_AGENT_MODEL".to_owned(), blank.to_owned())],
+                "buzz-agent env for blank {blank:?}"
+            );
+        }
+
+        let goose_empty_lp = stub_persona(Some(":gpt-4o"), None, None);
+        let goose_empty = resolve_one_persona(&goose_empty_lp, "1.0.0", None, None);
+        assert_eq!(goose_empty.llm_provider, None);
+        assert_eq!(goose_empty.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            goose_empty.runtime_env_vars,
+            vec![
+                ("GOOSE_PROVIDER".to_owned(), String::new()),
+                ("GOOSE_MODEL".to_owned(), "gpt-4o".to_owned()),
+            ]
+        );
+
+        let mut buzz_empty_lp = stub_persona(Some(":gpt-4o"), None, None);
+        buzz_empty_lp.runtime = Some("buzz-agent".to_owned());
+        let buzz_empty = resolve_one_persona(&buzz_empty_lp, "1.0.0", None, None);
+        assert_eq!(buzz_empty.llm_provider, None);
+        assert_eq!(buzz_empty.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            buzz_empty.runtime_env_vars,
+            vec![
+                ("BUZZ_AGENT_MODEL".to_owned(), "gpt-4o".to_owned()),
+                ("BUZZ_AGENT_PROVIDER".to_owned(), String::new()),
+            ]
+        );
+
+        let mut qualified_buzz_lp = stub_persona(Some("databricks:gpt-5:preview"), None, None);
+        qualified_buzz_lp.runtime = Some("buzz-agent".to_owned());
+        let qualified_buzz = resolve_one_persona(&qualified_buzz_lp, "1.0.0", None, None);
+        assert_eq!(qualified_buzz.llm_provider.as_deref(), Some("databricks"));
+        assert_eq!(qualified_buzz.model.as_deref(), Some("gpt-5:preview"));
+        assert_eq!(
+            qualified_buzz.runtime_env_vars,
+            vec![
+                ("BUZZ_AGENT_MODEL".to_owned(), "gpt-5:preview".to_owned()),
+                ("BUZZ_AGENT_PROVIDER".to_owned(), "databricks".to_owned()),
+            ]
+        );
+
+        let none_lp = stub_persona(None, None, None);
+        let none_resolved = resolve_one_persona(&none_lp, "1.0.0", None, None);
+        assert_eq!(none_resolved.llm_provider, None);
+        assert_eq!(none_resolved.model, None);
+        assert!(none_resolved.runtime_env_vars.is_empty());
     }
 
     #[test]
     fn runtime_env_vars_buzz_agent_model_without_provider() {
         let mut lp = stub_persona(Some("gpt-4o"), None, None);
         lp.runtime = Some("buzz-agent".to_owned());
-        let vars = runtime_env_vars(&lp);
+        let vars = env_vars_for(&lp);
+        assert_eq!(
+            vars,
+            vec![("BUZZ_AGENT_MODEL".to_owned(), "gpt-4o".to_owned())]
+        );
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(map["BUZZ_AGENT_MODEL"], "gpt-4o");
         assert!(!map.contains_key("BUZZ_AGENT_PROVIDER"));
