@@ -1816,3 +1816,334 @@ async fn clean_completion_writes_no_failure_diagnostics_and_clears_stale_annotat
         None
     );
 }
+
+/// Regression: transient `ErrImagePull` during startup grace is cached, cleared
+/// once the same Pod UID recovers to healthy `Running` with `agent` running,
+/// and does not leak into a later `Lost` tombstone or Buzz failure notice.
+#[tokio::test]
+async fn transient_startup_error_is_cleared_after_recovery_and_later_pod_loss() {
+    let state = fake::Shared::default();
+    let other_failing_pod = {
+        let mut s = state.lock().unwrap();
+        let sb = sandbox(
+            &s,
+            "sb-recover",
+            10,
+            "Running",
+            json!({ (INITIAL_POD): "pod-recover" }),
+        );
+        s.sandboxes.insert("sb-recover".into(), sb);
+
+        // Keep a second bound Sandbox so `memory.retain` preserves `pod-other`
+        // across passes while we verify recovery only clears the recovered UID.
+        let sb_other = sandbox(
+            &s,
+            "sb-other",
+            10,
+            "Running",
+            json!({ (INITIAL_POD): "pod-other" }),
+        );
+        s.sandboxes.insert("sb-other".into(), sb_other);
+
+        let mut startup_err = pod(
+            &s,
+            "sb-recover",
+            "pod-recover",
+            10,
+            json!({ "waiting": { "reason": "ErrImagePull" } }),
+        );
+        startup_err["status"]["phase"] = json!("Pending");
+        s.pods.insert("sb-recover".into(), startup_err);
+
+        let mut other = pod(
+            &s,
+            "sb-other",
+            "pod-other",
+            10,
+            json!({ "waiting": { "reason": "ErrImagePull" } }),
+        );
+        other["status"]["phase"] = json!("Pending");
+        other
+    };
+
+    let r = reconciler(&state, FakeStore::default());
+    let mut memory = Memory::default();
+    observe(&mut memory, other_failing_pod);
+
+    // 1. Within startup grace, ErrImagePull is cached and not yet tombstoned.
+    let grace_pass = pass(&r, &mut memory).await.unwrap();
+    assert_eq!(grace_pass.tombstoned, 0);
+    assert!(memory.diagnostics.contains_key("pod-recover"));
+    assert!(memory.diagnostics.contains_key("pod-other"));
+
+    // 2. Same Pod UID recovers to Running with its agent container running.
+    {
+        let mut s = state.lock().unwrap();
+        let mut healthy = pod(
+            &s,
+            "sb-recover",
+            "pod-recover",
+            20,
+            json!({ "running": {} }),
+        );
+        healthy["status"]["phase"] = json!("Running");
+        healthy["status"]["containerStatuses"][0]["ready"] = json!(true);
+        s.pods.insert("sb-recover".into(), healthy);
+    }
+    let recovered_pass = pass(&r, &mut memory).await.unwrap();
+    assert_eq!(recovered_pass.tombstoned, 0);
+    assert!(
+        !memory.diagnostics.contains_key("pod-recover"),
+        "stale startup diagnostics must clear once the same pod recovers"
+    );
+    assert!(
+        memory.diagnostics.contains_key("pod-other"),
+        "recovery of one pod UID must preserve diagnostics cached for other UIDs"
+    );
+
+    // 3. Pod later disappears and ages past LOST_GRACE_SECS -> Lost tombstone.
+    {
+        let mut s = state.lock().unwrap();
+        s.pods.remove("sb-recover");
+    }
+    assert_eq!(pass(&r, &mut memory).await.unwrap().tombstoned, 0);
+    let now = {
+        let mut s = state.lock().unwrap();
+        s.now += chrono::Duration::seconds(buzz_backend_kubernetes::lifecycle::LOST_GRACE_SECS);
+        s.now
+    };
+    let lost_pass = pass(&r, &mut memory).await.unwrap();
+    assert_eq!(lost_pass.tombstoned, 2);
+
+    let sb: DynamicObject = serde_json::from_value(stored(&state, "sb-recover")).unwrap();
+    assert_eq!(annotation(&sb, ENDED_REASON), Some("lost"));
+    assert_eq!(
+        annotation(&sb, FAILURE_DIAGNOSTICS),
+        None,
+        "stale ErrImagePull must not appear in the Lost tombstone"
+    );
+    let sb_other: DynamicObject = serde_json::from_value(stored(&state, "sb-other")).unwrap();
+    assert_eq!(annotation(&sb_other, ENDED_REASON), Some("lost"));
+    assert!(
+        annotation(&sb_other, FAILURE_DIAGNOSTICS).is_some(),
+        "unrecovered sibling UID must still carry its cached failure diagnostics"
+    );
+    let recover_event = events(&state)
+        .into_iter()
+        .find(|e| e["involvedObject"]["name"] == "sb-recover")
+        .expect("SessionEnded event for sb-recover");
+    let event_msg = recover_event["message"].as_str().unwrap_or_default();
+    assert!(!event_msg.contains("ErrImagePull"), "{event_msg}");
+    assert!(!event_msg.contains("diagnostics:"), "{event_msg}");
+
+    let detail = crate::pod_failure_watch::failure_detail(&sb, None, &owner(), now).unwrap();
+    assert_eq!(detail, "pod lost");
+    assert!(!detail.contains("ErrImagePull"), "{detail}");
+
+    let identity = test_signing_identity();
+    let thread_root = "b".repeat(64);
+    let notice = crate::pod_failure_watch::build_failure_notice(
+        &identity,
+        "chan-1",
+        &thread_root,
+        "sb-recover",
+        &detail,
+    )
+    .unwrap();
+    assert!(notice.verify().is_ok());
+    assert!(!notice.content.contains("ErrImagePull"));
+    assert_eq!(failed_tag_detail(&notice).as_deref(), Some("pod lost"));
+}
+
+/// Regression: `Memory::observe_pod` preserves cached diagnostics on incomplete
+/// observations (missing status, missing phase, missing containerStatuses,
+/// non-running agent), preserves genuine sidecar failures (`tools`), preserves
+/// checkpoint receipts, and records a real subsequent failure after recovery.
+#[tokio::test]
+async fn diagnostics_memory_preserves_incomplete_status_sidecar_and_subsequent_failure() {
+    let s = fake::State::default();
+    let mut memory = Memory::default();
+
+    // Seed a cached startup failure for pod-partial and a checkpoint receipt for pod-receipt.
+    let mut initial_err = pod(
+        &s,
+        "sb-partial",
+        "pod-partial",
+        10,
+        json!({ "waiting": { "reason": "ErrImagePull" } }),
+    );
+    initial_err["status"]["phase"] = json!("Pending");
+    observe(&mut memory, initial_err);
+    observe(
+        &mut memory,
+        pod(
+            &s,
+            "sb-receipt",
+            "pod-receipt",
+            10,
+            terminated(Some(&receipt(&key()))),
+        ),
+    );
+    assert!(memory.diagnostics.contains_key("pod-partial"));
+    assert!(memory.receipts.contains_key("pod-receipt"));
+
+    // Incomplete observations for pod-partial must NOT clear cached failure evidence.
+    let partial_observations = [
+        // Missing status entirely.
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sb-partial", "namespace": NS, "uid": "pod-partial" }
+        }),
+        // Running phase without containerStatuses.
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "sb-partial", "namespace": NS, "uid": "pod-partial" },
+            "status": { "phase": "Running" }
+        }),
+        // Agent running without Pod phase.
+        pod(
+            &s,
+            "sb-partial",
+            "pod-partial",
+            15,
+            json!({ "running": {} }),
+        ),
+        // Non-Running phase with agent running.
+        {
+            let mut p = pod(
+                &s,
+                "sb-partial",
+                "pod-partial",
+                15,
+                json!({ "running": {} }),
+            );
+            p["status"]["phase"] = json!("Pending");
+            p
+        },
+        // Running phase with agent not running (non-fatal waiting).
+        {
+            let mut p = pod(
+                &s,
+                "sb-partial",
+                "pod-partial",
+                15,
+                json!({ "waiting": { "reason": "ContainerCreating" } }),
+            );
+            p["status"]["phase"] = json!("Running");
+            p
+        },
+    ];
+    for obs in partial_observations {
+        observe(&mut memory, obs);
+        assert!(
+            memory.diagnostics.contains_key("pod-partial"),
+            "partial observation must not clear cached diagnostics"
+        );
+    }
+
+    // Genuine current failure in `tools` sidecar while `agent` is running must be preserved.
+    let mut sidecar_fail = pod(
+        &s,
+        "sb-partial",
+        "pod-partial",
+        20,
+        json!({ "running": {} }),
+    );
+    sidecar_fail["status"]["phase"] = json!("Running");
+    sidecar_fail["status"]["initContainerStatuses"] = json!([{
+        "name": "tools",
+        "image": "i",
+        "imageID": "",
+        "ready": false,
+        "restartCount": 0,
+        "state": { "terminated": { "exitCode": 137, "signal": 9, "reason": "OOMKilled" } }
+    }]);
+    observe(&mut memory, sidecar_fail);
+    let sidecar_detail = memory
+        .diagnostics
+        .get("pod-partial")
+        .and_then(PodDiagnosticSnapshot::summary_detail)
+        .expect("tools sidecar failure must remain cached");
+    assert!(
+        sidecar_detail.contains("tools: OOMKilled (exit 137, signal 9)"),
+        "{sidecar_detail}"
+    );
+    assert!(
+        memory.receipts.contains_key("pod-receipt"),
+        "receipt cache must remain unaffected"
+    );
+
+    // End-to-end: transient ErrImagePull -> healthy recovery -> real subsequent
+    // Evicted failure -> Pod disappearance -> Lost tombstone carries Evicted,
+    // not the cleared ErrImagePull.
+    let state = fake::Shared::default();
+    {
+        let mut st = state.lock().unwrap();
+        let sb = sandbox(
+            &st,
+            "sb-refail",
+            10,
+            "Running",
+            json!({ (INITIAL_POD): "pod-refail" }),
+        );
+        st.sandboxes.insert("sb-refail".into(), sb);
+        let mut startup_err = pod(
+            &st,
+            "sb-refail",
+            "pod-refail",
+            10,
+            json!({ "waiting": { "reason": "ErrImagePull" } }),
+        );
+        startup_err["status"]["phase"] = json!("Pending");
+        st.pods.insert("sb-refail".into(), startup_err);
+    }
+    let r = reconciler(&state, FakeStore::default());
+    let mut mem = Memory::default();
+    assert_eq!(pass(&r, &mut mem).await.unwrap().tombstoned, 0);
+    assert!(mem.diagnostics.contains_key("pod-refail"));
+
+    // Healthy recovery clears transient ErrImagePull.
+    {
+        let mut st = state.lock().unwrap();
+        let mut healthy = pod(&st, "sb-refail", "pod-refail", 20, json!({ "running": {} }));
+        healthy["status"]["phase"] = json!("Running");
+        st.pods.insert("sb-refail".into(), healthy);
+    }
+    assert_eq!(pass(&r, &mut mem).await.unwrap().tombstoned, 0);
+    assert!(!mem.diagnostics.contains_key("pod-refail"));
+
+    // Subsequent real failure (Evicted) observed by Pod watch before Pod disappears.
+    let evicted = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": "sb-refail",
+            "namespace": NS,
+            "uid": "pod-refail"
+        },
+        "status": {
+            "phase": "Failed",
+            "reason": "Evicted"
+        }
+    });
+    observe(&mut mem, evicted);
+    {
+        let mut st = state.lock().unwrap();
+        st.pods.remove("sb-refail");
+    }
+    assert_eq!(pass(&r, &mut mem).await.unwrap().tombstoned, 0);
+    let now = {
+        let mut st = state.lock().unwrap();
+        st.now += chrono::Duration::seconds(buzz_backend_kubernetes::lifecycle::LOST_GRACE_SECS);
+        st.now
+    };
+    assert_eq!(pass(&r, &mut mem).await.unwrap().tombstoned, 1);
+
+    let sb: DynamicObject = serde_json::from_value(stored(&state, "sb-refail")).unwrap();
+    assert_eq!(annotation(&sb, ENDED_REASON), Some("lost"));
+    let detail = crate::pod_failure_watch::failure_detail(&sb, None, &owner(), now).unwrap();
+    assert_eq!(detail, "pod Evicted (phase Failed)");
+    assert!(!detail.contains("ErrImagePull"), "{detail}");
+}

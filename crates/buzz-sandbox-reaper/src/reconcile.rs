@@ -19,11 +19,12 @@ use std::time::Duration;
 
 use buzz_backend_kubernetes::lifecycle::{
     annotation, classify, is_checkpoint_key, sandbox_resource, Container, EndedReason,
-    FailureDiagnostics, Observation, PodDiagnosticSnapshot, PodObservation, State, AGENT_CONTAINER,
-    ANNOTATION_CHECKPOINT_BYTES, ANNOTATION_UPTIME_SECONDS, CHECKPOINT, CHECKPOINTING,
-    CHECKPOINTING_DISABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON, FAILURE_DIAGNOSTICS,
-    GENERATION, INITIAL_POD, LABEL_BINDING_VERSION, LABEL_MANAGED_BY, LIFECYCLE, LIFECYCLE_ENDED,
-    MANAGED_BY, RECOVERED_FROM, RESTORE_CHECKPOINT, SANDBOX_BINDING_VERSION,
+    FailureDiagnostics, Observation, PodDiagnosticSnapshot, PodObservation, PodPhase, State,
+    AGENT_CONTAINER, ANNOTATION_CHECKPOINT_BYTES, ANNOTATION_UPTIME_SECONDS, CHECKPOINT,
+    CHECKPOINTING, CHECKPOINTING_DISABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON,
+    FAILURE_DIAGNOSTICS, GENERATION, INITIAL_POD, LABEL_BINDING_VERSION, LABEL_MANAGED_BY,
+    LIFECYCLE, LIFECYCLE_ENDED, MANAGED_BY, RECOVERED_FROM, RESTORE_CHECKPOINT,
+    SANDBOX_BINDING_VERSION,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::StreamExt;
@@ -110,11 +111,34 @@ pub struct Memory {
     reported: HashSet<(String, &'static str)>,
 }
 
+/// True when `pod` reports `Running` phase and its current `agent` container is
+/// running. Used to clear stale startup-failure diagnostics once the same Pod
+/// recovers, without dropping cached evidence on partial observations (such as
+/// missing `status` or `containerStatuses`).
+fn pod_recovered_running(pod: &Pod) -> bool {
+    let Some(status) = pod.status.as_ref() else {
+        return false;
+    };
+    if status.phase.as_deref().and_then(PodPhase::parse) != Some(PodPhase::Running) {
+        return false;
+    }
+    status
+        .container_statuses
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .find(|c| c.name == AGENT_CONTAINER)
+        .and_then(|c| c.state.as_ref())
+        .is_some_and(|s| s.running.is_some())
+}
+
 impl Memory {
     /// Record a terminated agent container's termination message and any
     /// sanitized failure diagnostics. Fed by the Pod watch and by every pass,
     /// so a Pod deleted between passes (a stop, an eviction, a replacement)
-    /// still leaves its receipt or failure evidence behind.
+    /// still leaves its receipt or failure evidence behind. Clears stale cached
+    /// failure diagnostics for a Pod UID once that same Pod has recovered to a
+    /// healthy `Running` phase with its `agent` container running.
     pub fn observe_pod(&mut self, pod: &Pod) {
         let Some(uid) = pod.metadata.uid.as_deref().filter(|u| !u.is_empty()) else {
             return;
@@ -128,6 +152,8 @@ impl Memory {
             } else {
                 self.diagnostics.insert(uid.to_string(), snapshot);
             }
+        } else if pod_recovered_running(pod) {
+            self.diagnostics.remove(uid);
         }
         let message = pod
             .status
