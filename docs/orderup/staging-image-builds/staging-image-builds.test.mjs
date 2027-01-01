@@ -358,6 +358,8 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
     assert(toolsText.includes('process.env.ORDER_UP_STAGING_IMAGE_BUILDS === "1"'));
     assert(toolsText.includes('...(stagingImageBuilds ? ["staging_image_build_status"] : [])'));
     assert(toolsText.includes('...(stagingImageBuilds ? ["build_staging_image"] : [])'));
+    assert(toolsText.includes('status !== "dispatch_uncertain"'));
+    assert(toolsText.includes("without automatic redispatch"));
     assert(!toolsText.includes("approve_staging_image"));
     assert(!toolsText.includes("dispatch_workflow"));
 
@@ -423,7 +425,7 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
     assert.throws(() => stagingImageBuildRequest("staging_image_build_status", [REQ_ID], "{}"));
     assert.throws(() => stagingImageBuildRequest("staging_image_build_status", ["../other"]));
 
-    // Status validation: accepts valid held or clear response; rejects digest mismatch or false hold clearance.
+    // Status validation: accepts valid clean success for buzz_agent and private_worker.
     const clearStatus = {
       request_id: REQ_ID,
       kind: "buzz_agent",
@@ -435,24 +437,285 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
     };
     const parsedClear = JSON.parse(stagingImageBuildStatus(JSON.stringify(clearStatus), REQ_ID, "buzz_agent", { expected_sha: SHA_A }));
     assert.equal(parsedClear.hold, false);
+    assert.equal(parsedClear.status, "succeeded");
     assert.equal(parsedClear.evidence.ecr_digest, DIGEST_1);
+    assert.deepEqual(parsedClear.evidence.scan.severity_counts, {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+      informational: 0,
+      undefined: 0,
+    });
 
-    // Reject digest mismatch.
-    assert.throws(() => stagingImageBuildStatus(
-      JSON.stringify({ ...clearStatus, evidence: validEvidence({ ecr_digest: DIGEST_2 }) }),
+    const privClearStatus = {
+      request_id: REQ_ID_2,
+      kind: "private_worker",
+      status: "succeeded",
+      approval_state: "approved",
+      hold: false,
+      hold_reasons: [],
+      evidence: validEvidence({
+        request_id: REQ_ID_2,
+        kind: "private_worker",
+        repository: "voltagecloud/voltage-terraform",
+        workflow: ".github/workflows/build-private-staging-worker.yml",
+        ref: "refs/heads/master",
+        sha: SHA_B,
+        worker_tree: TREE_C,
+        parent_digest: PARENT_DIGEST,
+      }),
+    };
+    const parsedPrivClear = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(privClearStatus),
+      REQ_ID_2,
+      "private_worker",
+      { expected_sha: SHA_B, expected_worker_tree: TREE_C, expected_parent_digest: PARENT_DIGEST },
+    ));
+    assert.equal(parsedPrivClear.hold, false);
+    assert.equal(parsedPrivClear.evidence.worker_tree, TREE_C);
+    assert.equal(parsedPrivClear.evidence.parent_digest, PARENT_DIGEST);
+
+    // Truthful uncertain dispatch stays held, preserves request_id and sanitized hold_reasons for reconciliation.
+    const uncertainStatus = {
+      request_id: REQ_ID,
+      kind: "buzz_agent",
+      status: "dispatch_uncertain",
+      approval_state: "approved",
+      hold: true,
+      hold_reasons: ["dispatch_uncertain", "github_dispatch_timeout"],
+      evidence: null,
+    };
+    const parsedUncertain = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(uncertainStatus),
       REQ_ID,
       "buzz_agent",
       { expected_sha: SHA_A },
     ));
+    assert.equal(parsedUncertain.request_id, REQ_ID);
+    assert.equal(parsedUncertain.status, "dispatch_uncertain");
+    assert.equal(parsedUncertain.hold, true);
+    assert.deepEqual(parsedUncertain.hold_reasons, ["dispatch_uncertain", "github_dispatch_timeout"]);
+    assert.equal(parsedUncertain.evidence, null);
 
-    // Reject controller claiming hold=false when scan is incomplete, absent, or flagged.
-    for (const badScanStatus of [
+    // Pending build statuses without evidence stay held.
+    for (const pendingState of ["pending_approval", "queued", "dispatched", "running"]) {
+      const pendingRes = JSON.parse(stagingImageBuildStatus(
+        JSON.stringify({
+          request_id: REQ_ID,
+          kind: "buzz_agent",
+          status: pendingState,
+          approval_state: pendingState === "pending_approval" ? "pending" : "approved",
+          hold: true,
+          hold_reasons: ["evidence_pending"],
+          evidence: null,
+        }),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ));
+      assert.equal(pendingRes.hold, true);
+      assert.equal(pendingRes.status, pendingState);
+    }
+
+    // Bounded incomplete scan evidence is accepted ONLY as held, without inferring missing zeroes.
+    const incompleteScanCases = [
+      {
+        name: "null severity_counts",
+        scan: { status: "pending", severity_counts: null, requires_follow_up: true },
+        expectedStatus: "pending",
+        expectedCounts: null,
+      },
+      {
+        name: "omitted severity_counts",
+        scan: { status: "in_progress", requires_follow_up: true },
+        expectedStatus: "in_progress",
+        expectedCounts: null,
+      },
+      {
+        name: "empty severity_counts",
+        scan: { status: "complete", severity_counts: {}, requires_follow_up: false },
+        expectedStatus: "complete",
+        expectedCounts: {},
+      },
+      {
+        name: "sparse severity_counts (missing keys never inferred as 0)",
+        scan: { status: "complete", severity_counts: { critical: 0, high: 0 }, requires_follow_up: false },
+        expectedStatus: "complete",
+        expectedCounts: { critical: 0, high: 0 },
+      },
+      {
+        name: "null count value (never inferred as 0)",
+        scan: {
+          status: "complete",
+          severity_counts: { critical: 0, high: 0, medium: null, low: 0, informational: 0, undefined: 0 },
+          requires_follow_up: false,
+        },
+        expectedStatus: "complete",
+        expectedCounts: { critical: 0, high: 0, medium: null, low: 0, informational: 0, undefined: 0 },
+      },
+      {
+        name: "access_denied scan status",
+        scan: { status: "access_denied", severity_counts: null, requires_follow_up: true },
+        expectedStatus: "access_denied",
+        expectedCounts: null,
+      },
+      {
+        name: "unknown scan status",
+        scan: { status: "unknown", severity_counts: null, requires_follow_up: true },
+        expectedStatus: "unknown",
+        expectedCounts: null,
+      },
+      {
+        name: "malformed literal scan status",
+        scan: { status: "malformed", severity_counts: null, requires_follow_up: true },
+        expectedStatus: "malformed",
+        expectedCounts: null,
+      },
+      {
+        name: "bounded malformed scan status string sanitized to malformed",
+        scan: { status: "AWS_UNEXPECTED_STATE!", severity_counts: {}, requires_follow_up: true },
+        expectedStatus: "malformed",
+        expectedCounts: {},
+      },
+      {
+        name: "empty scan status string sanitized to malformed",
+        scan: { status: "", severity_counts: null, requires_follow_up: true },
+        expectedStatus: "malformed",
+        expectedCounts: null,
+      },
+    ];
+    for (const tc of incompleteScanCases) {
+      const heldPayload = {
+        request_id: REQ_ID,
+        kind: "buzz_agent",
+        status: "held",
+        approval_state: "approved",
+        hold: true,
+        hold_reasons: ["scan_incomplete"],
+        evidence: validEvidence({ scan: tc.scan }),
+      };
+      const parsedHeld = JSON.parse(stagingImageBuildStatus(
+        JSON.stringify(heldPayload),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ));
+      assert.equal(parsedHeld.hold, true, tc.name);
+      assert.equal(parsedHeld.status, "held", tc.name);
+      assert.equal(parsedHeld.evidence.scan.status, tc.expectedStatus, tc.name);
+      assert.deepEqual(parsedHeld.evidence.scan.severity_counts, tc.expectedCounts, tc.name);
+
+      // Same incomplete scan MUST be rejected if claiming succeeded or hold=false.
+      assert.throws(() => stagingImageBuildStatus(
+        JSON.stringify({ ...clearStatus, evidence: validEvidence({ scan: tc.scan }) }),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ), `expected false success rejection for ${tc.name}`);
+      assert.throws(() => stagingImageBuildStatus(
+        JSON.stringify({ ...heldPayload, hold: false }),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ), `expected unheld rejection for ${tc.name}`);
+    }
+
+    // Finding regressions across ALL six canonical severities: accepted only as held, rejected as succeeded/unheld.
+    for (const sev of ["critical", "high", "medium", "low", "informational", "undefined"]) {
+      const findingScan = {
+        status: "complete",
+        severity_counts: { ...validEvidence().scan.severity_counts, [sev]: 1 },
+        requires_follow_up: false,
+      };
+      const heldFinding = JSON.parse(stagingImageBuildStatus(
+        JSON.stringify({
+          request_id: REQ_ID,
+          kind: "buzz_agent",
+          status: "held",
+          approval_state: "approved",
+          hold: true,
+          hold_reasons: [`scan_${sev}_findings`],
+          evidence: validEvidence({ scan: findingScan }),
+        }),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ));
+      assert.equal(heldFinding.hold, true);
+      assert.equal(heldFinding.evidence.scan.severity_counts[sev], 1);
+
+      assert.throws(() => stagingImageBuildStatus(
+        JSON.stringify({ ...clearStatus, evidence: validEvidence({ scan: findingScan }) }),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ), `expected finding regression rejection for ${sev}=1`);
+    }
+
+    // Reject digest mismatch, identity/schema/ref/pin drift, and malformed/unbounded fields.
+    for (const badEvidence of [
+      validEvidence({ ecr_digest: DIGEST_2 }),
+      validEvidence({ sha: SHA_B }),
+      validEvidence({ ref: "refs/heads/other" }),
+      validEvidence({ repository: "voltagecloud/other" }),
+      validEvidence({ workflow: ".github/workflows/other.yml" }),
+      validEvidence({ request_id: REQ_ID_2 }),
+      validEvidence({ extra_field: "nope" }),
+      validEvidence({ scan: null }),
+      validEvidence({ scan: { status: "complete", severity_counts: validEvidence().scan.severity_counts, requires_follow_up: false, extra: 1 } }),
+      validEvidence({ scan: { status: "a".repeat(65), severity_counts: null, requires_follow_up: true } }),
+      validEvidence({ scan: { status: 123, severity_counts: null, requires_follow_up: true } }),
+      validEvidence({ scan: { status: "complete", severity_counts: { unknown_sev: 0 }, requires_follow_up: false } }),
+      validEvidence({ scan: { status: "complete", severity_counts: { critical: -1 }, requires_follow_up: false } }),
+      validEvidence({ scan: { status: "complete", severity_counts: { critical: "0" }, requires_follow_up: false } }),
+      validEvidence({ scan: { status: "complete", severity_counts: [], requires_follow_up: false } }),
+    ]) {
+      assert.throws(() => stagingImageBuildStatus(
+        JSON.stringify({
+          request_id: REQ_ID,
+          kind: "buzz_agent",
+          status: "held",
+          approval_state: "approved",
+          hold: true,
+          hold_reasons: ["test"],
+          evidence: badEvidence,
+        }),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ));
+    }
+
+    // Reject false success and contradictory unheld outcomes.
+    for (const badStatus of [
+      { ...clearStatus, hold: true },
       { ...clearStatus, evidence: null },
+      { ...clearStatus, hold_reasons: ["residual_hold"] },
+      { ...clearStatus, approval_state: "missing" },
+      { ...clearStatus, approval_state: "pending" },
+      { ...clearStatus, approval_state: "expired" },
+      { ...clearStatus, approval_state: "revoked" },
       { ...clearStatus, evidence: validEvidence({ scan: { ...validEvidence().scan, status: "in_progress", requires_follow_up: true } }) },
       { ...clearStatus, evidence: validEvidence({ scan: { ...validEvidence().scan, requires_follow_up: true } }) },
-      { ...clearStatus, evidence: validEvidence({ scan: { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, high: 1 }, requires_follow_up: false } }) },
+      { ...clearStatus, status: "dispatch_uncertain", hold: false },
+      { ...clearStatus, status: "held", hold: false },
+      { ...clearStatus, status: "failed", hold: false },
+      { ...clearStatus, status: "rejected", hold: false },
+      { ...clearStatus, status: "dispatched", hold: false },
+      { ...clearStatus, status: "running", hold: false },
+      { ...clearStatus, status: "queued", hold: false },
+      { ...clearStatus, status: "pending_approval", hold: false },
+      { ...uncertainStatus, hold: false },
+      { ...uncertainStatus, hold_reasons: ["unsanitized prose with spaces"] },
+      { ...uncertainStatus, hold_reasons: Array.from({ length: 17 }, (_, i) => `r_${i}`) },
     ]) {
-      assert.throws(() => stagingImageBuildStatus(JSON.stringify(badScanStatus), REQ_ID, "buzz_agent", { expected_sha: SHA_A }));
+      assert.throws(() => stagingImageBuildStatus(
+        JSON.stringify(badStatus),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ), `expected rejection for ${JSON.stringify({ status: badStatus.status, hold: badStatus.hold, approval: badStatus.approval_state })}`);
     }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
@@ -564,15 +827,39 @@ test("controller fixture: digest mismatch and scan holds never clear hold", () =
   assert.equal(afterMismatch.body.status, "rejected");
   assert.equal(afterMismatch.body.hold, true);
 
-  // Incomplete, absent, failed, or flagged scans never clear hold.
+  // Malformed evidence (null scan or unknown top-level key) is rejected and keeps hold=true without storing raw evidence.
+  assert.equal(evaluateScanHold(null).hold, true);
+  for (const invalidArtifact of [
+    validEvidence({ scan: null }),
+    validEvidence({ unexpected_key: true }),
+  ]) {
+    const rejected = ctrl.ingestEvidence(REQ_ID, invalidArtifact);
+    assert.equal(rejected.ok, false);
+    const statusAfterReject = ctrl.handle("GET", `/v1/staging-image-builds/${REQ_ID}`, { owner: OWNER });
+    assert.equal(statusAfterReject.body.status, "rejected");
+    assert.equal(statusAfterReject.body.hold, true);
+    assert.equal(statusAfterReject.body.evidence, null);
+  }
+
+  // Incomplete, sparse, null-count, access_denied, unknown, malformed, or any-severity flagged scans never clear hold.
   for (const scan of [
-    null,
     { status: "in_progress", severity_counts: validEvidence().scan.severity_counts, requires_follow_up: true },
-    { status: "pending", severity_counts: validEvidence().scan.severity_counts, requires_follow_up: false },
+    { status: "pending", severity_counts: null, requires_follow_up: true },
+    { status: "pending", severity_counts: {}, requires_follow_up: false },
+    { status: "complete", severity_counts: { critical: 0, high: 0 }, requires_follow_up: false },
+    { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, low: null }, requires_follow_up: false },
     { status: "failed", severity_counts: validEvidence().scan.severity_counts, requires_follow_up: false },
     { status: "unavailable", severity_counts: validEvidence().scan.severity_counts, requires_follow_up: false },
+    { status: "access_denied", severity_counts: null, requires_follow_up: true },
+    { status: "unknown", severity_counts: null, requires_follow_up: true },
+    { status: "malformed", severity_counts: null, requires_follow_up: true },
+    { status: "UNEXPECTED_VENDOR_STATE", severity_counts: null, requires_follow_up: true },
     { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, critical: 1 }, requires_follow_up: false },
     { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, high: 1 }, requires_follow_up: false },
+    { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, medium: 1 }, requires_follow_up: false },
+    { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, low: 1 }, requires_follow_up: false },
+    { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, informational: 1 }, requires_follow_up: false },
+    { status: "complete", severity_counts: { ...validEvidence().scan.severity_counts, undefined: 1 }, requires_follow_up: false },
     { status: "complete", severity_counts: validEvidence().scan.severity_counts, requires_follow_up: true },
   ]) {
     assert.equal(evaluateScanHold(scan).hold, true);
@@ -613,4 +900,93 @@ test("controller fixture: digest mismatch and scan holds never clear hold", () =
   assert.equal(verifyEvidenceArtifact(privReq, privEvidence).ok, true);
   assert.equal(verifyEvidenceArtifact(privReq, { ...privEvidence, worker_tree: SHA_A }).ok, false);
   assert.equal(verifyEvidenceArtifact(privReq, { ...privEvidence, parent_digest: DIGEST_2 }).ok, false);
+});
+
+test("controller fixture + patched client: uncertain dispatch stays held for reconciliation without automatic redispatch", async () => {
+  const tempDir = makeTempCopy([
+    "voltage/images/paseo-daemon/order-up.mjs",
+    "voltage/images/paseo-daemon/tools.mjs",
+  ]);
+  try {
+    applyPatchToTemp(tempDir, CLIENT_PATCH);
+    const { stagingImageBuildStatus } = await import(
+      pathToFileURL(path.join(tempDir, "voltage/images/paseo-daemon/order-up.mjs")).href
+    );
+
+    const ctrl = new OfflineStagingBuildController({ enabled: true, now: () => 1000, uncertainDispatch: true });
+    const req = { request_id: REQ_ID, kind: "buzz_agent", expected_sha: SHA_A };
+    ctrl.recordOwnerApproval({ owner: OWNER, request: req, expiresAt: 2000 });
+
+    const first = ctrl.handle("POST", "/v1/staging-image-builds", { owner: OWNER, body: req });
+    assert.equal(first.status, 202);
+    assert.equal(ctrl.dispatches.length, 1);
+
+    const parsedFirst = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(first.body),
+      REQ_ID,
+      "buzz_agent",
+      { expected_sha: SHA_A },
+    ));
+    assert.equal(parsedFirst.request_id, REQ_ID);
+    assert.equal(parsedFirst.status, "dispatch_uncertain");
+    assert.equal(parsedFirst.hold, true);
+    assert.deepEqual(parsedFirst.hold_reasons, ["dispatch_uncertain"]);
+    assert.equal(parsedFirst.evidence, null);
+
+    // Replaying the same request_id returns the held uncertain status without automatic redispatch.
+    const replay = ctrl.handle("POST", "/v1/staging-image-builds", { owner: OWNER, body: req });
+    assert.equal(replay.status, 200);
+    assert.equal(ctrl.dispatches.length, 1);
+    const parsedReplay = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(replay.body),
+      REQ_ID,
+      "buzz_agent",
+      { expected_sha: SHA_A },
+    ));
+    assert.equal(parsedReplay.status, "dispatch_uncertain");
+    assert.equal(parsedReplay.hold, true);
+
+    // Conflicting request_id is still rejected (409) without redispatch.
+    const conflict = ctrl.handle("POST", "/v1/staging-image-builds", {
+      owner: OWNER,
+      body: { ...req, expected_sha: SHA_B },
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(ctrl.dispatches.length, 1);
+
+    // Polling GET preserves uncertain dispatch state until reconciled with verified evidence.
+    const polled = ctrl.handle("GET", `/v1/staging-image-builds/${REQ_ID}`, { owner: OWNER });
+    assert.equal(polled.status, 200);
+    assert.equal(JSON.parse(stagingImageBuildStatus(JSON.stringify(polled.body), REQ_ID, "buzz_agent", { expected_sha: SHA_A })).hold, true);
+
+    // Reconciling with incomplete scan keeps hold=true and does not infer missing zeroes.
+    ctrl.ingestEvidence(REQ_ID, validEvidence({
+      scan: { status: "access_denied", severity_counts: null, requires_follow_up: true },
+    }));
+    const afterIncomplete = ctrl.handle("GET", `/v1/staging-image-builds/${REQ_ID}`, { owner: OWNER });
+    const parsedIncomplete = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(afterIncomplete.body),
+      REQ_ID,
+      "buzz_agent",
+      { expected_sha: SHA_A },
+    ));
+    assert.equal(parsedIncomplete.status, "held");
+    assert.equal(parsedIncomplete.hold, true);
+    assert.equal(parsedIncomplete.evidence.scan.status, "access_denied");
+    assert.equal(parsedIncomplete.evidence.scan.severity_counts, null);
+
+    // Reconciling with a clean complete scan (all 6 canonical severities = 0) clears hold.
+    ctrl.ingestEvidence(REQ_ID, validEvidence());
+    const afterClean = ctrl.handle("GET", `/v1/staging-image-builds/${REQ_ID}`, { owner: OWNER });
+    const parsedClean = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(afterClean.body),
+      REQ_ID,
+      "buzz_agent",
+      { expected_sha: SHA_A },
+    ));
+    assert.equal(parsedClean.status, "succeeded");
+    assert.equal(parsedClean.hold, false);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

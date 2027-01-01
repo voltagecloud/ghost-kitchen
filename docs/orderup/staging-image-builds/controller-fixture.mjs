@@ -9,7 +9,18 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const DECIMAL_RE = /^[1-9][0-9]{0,19}$/;
 const TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
-const SCAN_STATUSES = new Set(["complete", "in_progress", "pending", "failed", "unsupported", "unavailable"]);
+const SCAN_STATUSES = new Set([
+  "complete",
+  "in_progress",
+  "pending",
+  "failed",
+  "unsupported",
+  "unavailable",
+  "access_denied",
+  "unknown",
+  "malformed",
+]);
+const SCAN_ALLOWED_KEYS = new Set(["status", "severity_counts", "requires_follow_up"]);
 const SEVERITY_KEYS = ["critical", "high", "medium", "low", "informational", "undefined"];
 
 export const DISPATCH_CONTRACTS = Object.freeze({
@@ -80,22 +91,30 @@ export function evaluateScanHold(scan) {
   if (!scan || typeof scan !== "object" || Array.isArray(scan)) {
     return { hold: true, reasons: ["scan_missing"] };
   }
-  if (typeof scan.status !== "string" || !SCAN_STATUSES.has(scan.status)) {
-    return { hold: true, reasons: ["scan_status_invalid"] };
+  const reasons = [];
+  if (typeof scan.status !== "string" || Buffer.byteLength(scan.status) > 64 || !SCAN_STATUSES.has(scan.status)) {
+    reasons.push("scan_status:malformed");
+  } else if (scan.status !== "complete") {
+    reasons.push(`scan_status:${scan.status}`);
   }
   const counts = scan.severity_counts;
-  if (!counts || typeof counts !== "object" || Array.isArray(counts)) {
-    return { hold: true, reasons: ["scan_counts_invalid"] };
-  }
-  for (const key of SEVERITY_KEYS) {
-    if (!Number.isSafeInteger(counts[key]) || counts[key] < 0) {
-      return { hold: true, reasons: [`scan_count_invalid:${key}`] };
+  if (counts === null || counts === undefined) {
+    reasons.push("scan_counts_missing");
+  } else if (typeof counts !== "object" || Array.isArray(counts)) {
+    reasons.push("scan_counts_invalid");
+  } else {
+    let missingOrNull = false;
+    for (const key of SEVERITY_KEYS) {
+      if (!Object.hasOwn(counts, key) || counts[key] === null) {
+        missingOrNull = true;
+      } else if (!Number.isSafeInteger(counts[key]) || counts[key] < 0) {
+        reasons.push(`scan_count_invalid:${key}`);
+      } else if (counts[key] > 0) {
+        reasons.push(`scan_${key}_findings`);
+      }
     }
+    if (missingOrNull) reasons.push("scan_counts_incomplete");
   }
-  const reasons = [];
-  if (scan.status !== "complete") reasons.push(`scan_status:${scan.status}`);
-  if (counts.critical > 0) reasons.push("scan_critical_findings");
-  if (counts.high > 0) reasons.push("scan_high_findings");
   if (scan.requires_follow_up !== false) reasons.push("scan_requires_follow_up");
   return { hold: reasons.length > 0, reasons };
 }
@@ -107,6 +126,14 @@ export function verifyEvidenceArtifact(request, artifact) {
   if (!contract) return { ok: false, reason: "unsupported_kind" };
   if (!artifact || typeof artifact !== "object" || Array.isArray(artifact)) {
     return { ok: false, reason: "evidence_missing" };
+  }
+  const allowedKeys = new Set([
+    "schema_version", "request_id", "kind", "repository", "workflow", "ref",
+    "sha", "run_id", "run_attempt", "tag", "digest", "ecr_digest", "scan",
+    ...(request.kind === "private_worker" ? ["worker_tree", "parent_digest"] : []),
+  ]);
+  for (const key of Object.keys(artifact)) {
+    if (!allowedKeys.has(key)) return { ok: false, reason: "unexpected_field" };
   }
   if (artifact.schema_version !== 1) return { ok: false, reason: "schema_version_mismatch" };
   if (artifact.request_id !== request.request_id) return { ok: false, reason: "request_id_mismatch" };
@@ -140,10 +167,33 @@ export function verifyEvidenceArtifact(request, artifact) {
     if (artifact.parent_digest !== request.expected_parent_digest) {
       return { ok: false, reason: "parent_digest_mismatch" };
     }
-  } else if ("worker_tree" in artifact || "parent_digest" in artifact) {
-    return { ok: false, reason: "unexpected_private_pins" };
   }
-  const scanCheck = evaluateScanHold(artifact.scan);
+  const scan = artifact.scan;
+  if (!scan || typeof scan !== "object" || Array.isArray(scan)) {
+    return { ok: false, reason: "invalid_scan" };
+  }
+  for (const key of Object.keys(scan)) {
+    if (!SCAN_ALLOWED_KEYS.has(key)) return { ok: false, reason: "invalid_scan_fields" };
+  }
+  if (!Object.hasOwn(scan, "status") || typeof scan.status !== "string" || Buffer.byteLength(scan.status) > 64) {
+    return { ok: false, reason: "invalid_scan_status" };
+  }
+  if (typeof scan.requires_follow_up !== "boolean") {
+    return { ok: false, reason: "invalid_scan_requires_follow_up" };
+  }
+  if (scan.severity_counts !== null && scan.severity_counts !== undefined) {
+    if (typeof scan.severity_counts !== "object" || Array.isArray(scan.severity_counts)) {
+      return { ok: false, reason: "invalid_scan_severity_counts" };
+    }
+    for (const key of Object.keys(scan.severity_counts)) {
+      if (!SEVERITY_KEYS.includes(key)) return { ok: false, reason: "unexpected_severity_key" };
+      const val = scan.severity_counts[key];
+      if (val !== null && (!Number.isSafeInteger(val) || val < 0)) {
+        return { ok: false, reason: `invalid_severity_count:${key}` };
+      }
+    }
+  }
+  const scanCheck = evaluateScanHold(scan);
   return { ok: true, hold: scanCheck.hold, hold_reasons: scanCheck.reasons };
 }
 
@@ -162,9 +212,10 @@ function canonicalRequestKey(body) {
 // - Immutable request deduplication and conflict rejection
 // - No approval route and no promotion route
 export class OfflineStagingBuildController {
-  constructor({ enabled = false, now = () => 1_800_000_000 } = {}) {
+  constructor({ enabled = false, now = () => 1_800_000_000, uncertainDispatch = false } = {}) {
     this.enabled = enabled;
     this.now = now;
+    this.uncertainDispatch = uncertainDispatch;
     this.approvals = new Map();
     this.requests = new Map();
     this.dispatches = [];
@@ -280,17 +331,28 @@ export class OfflineStagingBuildController {
     }
 
     const token = this.mintDispatcherToken(dispatch.repository);
-    this.dispatches.push({ request_id: body.request_id, dispatch, token });
-    const record = {
-      owner,
-      fingerprint,
-      request: { ...body },
-      status: "dispatched",
-      approval_state: "approved",
-      hold: true,
-      hold_reasons: ["evidence_pending"],
-      evidence: null,
-    };
+    this.dispatches.push({ request_id: body.request_id, dispatch, token, uncertain: this.uncertainDispatch });
+    const record = this.uncertainDispatch
+      ? {
+          owner,
+          fingerprint,
+          request: { ...body },
+          status: "dispatch_uncertain",
+          approval_state: "approved",
+          hold: true,
+          hold_reasons: ["dispatch_uncertain"],
+          evidence: null,
+        }
+      : {
+          owner,
+          fingerprint,
+          request: { ...body },
+          status: "dispatched",
+          approval_state: "approved",
+          hold: true,
+          hold_reasons: ["evidence_pending"],
+          evidence: null,
+        };
     this.requests.set(body.request_id, record);
     return { status: 202, body: this.projectStatus(record) };
   }
