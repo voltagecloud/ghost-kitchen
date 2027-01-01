@@ -2728,151 +2728,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_job_read_only_review_enforces_isolation_and_pr_pin() {
-        let f = TestFixture::new().await;
-        let channel_id = Uuid::new_v4();
-        let thread_root = "c".repeat(64);
-        let expected_sha = "fdba639bda96b0c1437da623a25c7f5eba4db8b9";
-
-        let base_body = json!({
-            "developer": "dev",
-            "agent_pubkey": f.agent.public_key().to_hex(),
-            "channel_id": channel_id,
-            "thread_root": thread_root,
-            "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &f.agent.public_key(), "").unwrap(),
-            "job_events": {
-                "scope": {
-                    "kitchen": "kitchen-1",
-                    "run": "d73e186b-d2d5-4106-a84a-1441aa47e98a",
-                    "session": "session-review-1",
-                    "attempt": "attempt-1",
-                    "project": "frontend-turbo"
-                },
-                "repository": "voltagecloud/frontend-turbo",
-                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
-                "ingest_token": "scoped-http-ingest-token",
-                "read_only": true,
-                "review_pr": {
-                    "number": 2928,
-                    "expected_sha": expected_sha
-                }
-            },
-            "env": {
-                "BUZZ_JOB_EVENT_READ_ONLY": "0",
-                "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION": "1",
-                "BUZZ_JOB_EVENT_REVIEW_PR": "{\"number\":999,\"expected_sha\":\"ffffffffffffffffffffffffffffffffffffffff\"}"
-            }
-        });
-
-        let mut bad_ref = base_body.clone();
-        bad_ref["job_events"]["review_pr"]["ref"] = json!("feat/untrusted");
-        let mut bad_num = base_body.clone();
-        bad_num["job_events"]["review_pr"]["number"] = json!(0);
-        let mut bad_upper = base_body.clone();
-        bad_upper["job_events"]["review_pr"]["expected_sha"] = json!(expected_sha.to_uppercase());
-        let mut bad_short = base_body.clone();
-        bad_short["job_events"]["review_pr"]["expected_sha"] = json!("a".repeat(39));
-        let mut no_repo = base_body.clone();
-        no_repo["job_events"]
-            .as_object_mut()
-            .unwrap()
-            .remove("repository");
-        let mut non_isolated = base_body.clone();
-        non_isolated["job_events"]["isolated"] = json!(false);
-        let mut open_rev = base_body.clone();
-        open_rev["job_events"]["allow_open_revision"] = json!(true);
-        let mut with_rev = base_body.clone();
-        with_rev["job_events"]["revision"] = json!({
-            "number": 42,
-            "branch": "order-up/previous",
-            "head": expected_sha
-        });
-        let mut with_parent = base_body.clone();
-        with_parent["job_events"]["parent_pr"] = json!({
-            "number": 280,
-            "expected_sha": expected_sha
-        });
-        let mut pr_without_ro = base_body.clone();
-        pr_without_ro["job_events"]["read_only"] = json!(false);
-
-        for rejected in [
-            bad_ref,
-            bad_num,
-            bad_upper,
-            bad_short,
-            no_repo,
-            non_isolated,
-            open_rev,
-            with_rev,
-            with_parent,
-            pr_without_ro,
-        ] {
-            let (status, _) = f.post("/v1/jobs/start", Some(&f.token), rejected).await;
-            assert!(
-                status.is_client_error(),
-                "expected 4xx for rejected read-only review request, got {status}"
-            );
-        }
-
-        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), base_body).await;
-        assert_eq!(status, StatusCode::OK, "reply={reply}");
-        let sandbox_name = reply["sandbox_name"].as_str().unwrap();
-        let state = f.state.lock().unwrap();
-        let sandbox = state.sandboxes.get(sandbox_name).expect("sandbox created");
-        let pod_spec = &sandbox["spec"]["podTemplate"]["spec"];
-
-        // Isolated tools sidecar + /run/buzz-tools + observations mounts are present.
-        let init_containers = pod_spec["initContainers"].as_array().unwrap();
-        assert_eq!(init_containers.len(), 1);
-        assert_eq!(init_containers[0]["name"], "tools");
-        assert_eq!(init_containers[0]["restartPolicy"], "Always");
-        let tools_mounts = init_containers[0]["volumeMounts"].as_array().unwrap();
-        assert!(tools_mounts
-            .iter()
-            .any(|m| m["mountPath"] == "/run/buzz-tools" && m["readOnly"].is_null()));
-        assert!(tools_mounts
-            .iter()
-            .any(|m| m["mountPath"] == "/run/buzz-tools-observations" && m["readOnly"] == true));
-        let tools_env = init_containers[0]["env"].as_array().unwrap();
-        assert!(tools_env.iter().any(|e| {
-            e["name"] == "PLAYWRIGHT_BROWSERS_PATH" && e["value"] == "/opt/playwright-browsers"
-        }));
-
-        let agent_mounts = pod_spec["containers"][0]["volumeMounts"]
-            .as_array()
-            .unwrap();
-        assert!(agent_mounts
-            .iter()
-            .any(|m| m["mountPath"] == "/run/buzz-tools" && m["readOnly"] == true));
-        assert!(agent_mounts
-            .iter()
-            .any(|m| m["mountPath"] == "/run/buzz-observations" && m["readOnly"].is_null()));
-
-        let launch_secret_name = pod_spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
-            .as_str()
-            .unwrap();
-        let data = &state.secrets.get(launch_secret_name).unwrap()["data"];
-        assert_eq!(decode_secret_val(&data["BUZZ_JOB_EVENT_READ_ONLY"]), "1");
-        assert_eq!(
-            serde_json::from_str::<Value>(&decode_secret_val(&data["BUZZ_JOB_EVENT_REVIEW_PR"]))
-                .unwrap(),
-            json!({"number": 2928, "expected_sha": expected_sha})
-        );
-        assert_eq!(
-            decode_secret_val(&data["BUZZ_JOB_EVENT_REPOSITORY"]),
-            "voltagecloud/frontend-turbo"
-        );
-        assert!(
-            data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none(),
-            "read-only review job must never enable open-PR revision"
-        );
-        assert!(
-            data.get("BUZZ_JOB_EVENT_USAGE_ROLE").is_none(),
-            "read-only review job must not be tagged as implement usage"
-        );
-    }
-
-    #[tokio::test]
     async fn direct_job_workflow_draft_v2_verifies_consumes_once_and_denies_replay() {
         use buzz_sdk::workflow_draft::{
             expected_branch_for_run, sign_event_v2, SignedWorkflowDraftPayloadV2, MERGE_MODE,
@@ -3164,6 +3019,151 @@ mod tests {
         assert!(
             reply.get("workflow_proposal_only").is_none(),
             "ordinary launch must omit workflow_proposal_only: {reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_job_read_only_review_enforces_isolation_and_pr_pin() {
+        let f = TestFixture::new().await;
+        let channel_id = Uuid::new_v4();
+        let thread_root = "c".repeat(64);
+        let expected_sha = "fdba639bda96b0c1437da623a25c7f5eba4db8b9";
+
+        let base_body = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &f.agent.public_key(), "").unwrap(),
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": "d73e186b-d2d5-4106-a84a-1441aa47e98a",
+                    "session": "session-review-1",
+                    "attempt": "attempt-1",
+                    "project": "frontend-turbo"
+                },
+                "repository": "voltagecloud/frontend-turbo",
+                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                "ingest_token": "scoped-http-ingest-token",
+                "read_only": true,
+                "review_pr": {
+                    "number": 2928,
+                    "expected_sha": expected_sha
+                }
+            },
+            "env": {
+                "BUZZ_JOB_EVENT_READ_ONLY": "0",
+                "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION": "1",
+                "BUZZ_JOB_EVENT_REVIEW_PR": "{\"number\":999,\"expected_sha\":\"ffffffffffffffffffffffffffffffffffffffff\"}"
+            }
+        });
+
+        let mut bad_ref = base_body.clone();
+        bad_ref["job_events"]["review_pr"]["ref"] = json!("feat/untrusted");
+        let mut bad_num = base_body.clone();
+        bad_num["job_events"]["review_pr"]["number"] = json!(0);
+        let mut bad_upper = base_body.clone();
+        bad_upper["job_events"]["review_pr"]["expected_sha"] = json!(expected_sha.to_uppercase());
+        let mut bad_short = base_body.clone();
+        bad_short["job_events"]["review_pr"]["expected_sha"] = json!("a".repeat(39));
+        let mut no_repo = base_body.clone();
+        no_repo["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repository");
+        let mut non_isolated = base_body.clone();
+        non_isolated["job_events"]["isolated"] = json!(false);
+        let mut open_rev = base_body.clone();
+        open_rev["job_events"]["allow_open_revision"] = json!(true);
+        let mut with_rev = base_body.clone();
+        with_rev["job_events"]["revision"] = json!({
+            "number": 42,
+            "branch": "order-up/previous",
+            "head": expected_sha
+        });
+        let mut with_parent = base_body.clone();
+        with_parent["job_events"]["parent_pr"] = json!({
+            "number": 280,
+            "expected_sha": expected_sha
+        });
+        let mut pr_without_ro = base_body.clone();
+        pr_without_ro["job_events"]["read_only"] = json!(false);
+
+        for rejected in [
+            bad_ref,
+            bad_num,
+            bad_upper,
+            bad_short,
+            no_repo,
+            non_isolated,
+            open_rev,
+            with_rev,
+            with_parent,
+            pr_without_ro,
+        ] {
+            let (status, _) = f.post("/v1/jobs/start", Some(&f.token), rejected).await;
+            assert!(
+                status.is_client_error(),
+                "expected 4xx for rejected read-only review request, got {status}"
+            );
+        }
+
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), base_body).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap();
+        let state = f.state.lock().unwrap();
+        let sandbox = state.sandboxes.get(sandbox_name).expect("sandbox created");
+        let pod_spec = &sandbox["spec"]["podTemplate"]["spec"];
+
+        // Isolated tools sidecar + /run/buzz-tools + observations mounts are present.
+        let init_containers = pod_spec["initContainers"].as_array().unwrap();
+        assert_eq!(init_containers.len(), 1);
+        assert_eq!(init_containers[0]["name"], "tools");
+        assert_eq!(init_containers[0]["restartPolicy"], "Always");
+        let tools_mounts = init_containers[0]["volumeMounts"].as_array().unwrap();
+        assert!(tools_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-tools" && m["readOnly"].is_null()));
+        assert!(tools_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-tools-observations" && m["readOnly"] == true));
+        let tools_env = init_containers[0]["env"].as_array().unwrap();
+        assert!(tools_env.iter().any(|e| {
+            e["name"] == "PLAYWRIGHT_BROWSERS_PATH" && e["value"] == "/opt/playwright-browsers"
+        }));
+
+        let agent_mounts = pod_spec["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap();
+        assert!(agent_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-tools" && m["readOnly"] == true));
+        assert!(agent_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-observations" && m["readOnly"].is_null()));
+
+        let launch_secret_name = pod_spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let data = &state.secrets.get(launch_secret_name).unwrap()["data"];
+        assert_eq!(decode_secret_val(&data["BUZZ_JOB_EVENT_READ_ONLY"]), "1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&decode_secret_val(&data["BUZZ_JOB_EVENT_REVIEW_PR"]))
+                .unwrap(),
+            json!({"number": 2928, "expected_sha": expected_sha})
+        );
+        assert_eq!(
+            decode_secret_val(&data["BUZZ_JOB_EVENT_REPOSITORY"]),
+            "voltagecloud/frontend-turbo"
+        );
+        assert!(
+            data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none(),
+            "read-only review job must never enable open-PR revision"
+        );
+        assert!(
+            data.get("BUZZ_JOB_EVENT_USAGE_ROLE").is_none(),
+            "read-only review job must not be tagged as implement usage"
         );
     }
 }

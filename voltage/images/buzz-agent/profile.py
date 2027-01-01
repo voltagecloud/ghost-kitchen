@@ -1101,27 +1101,29 @@ def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
     # Checked non-empty above for a Gemini launch.
     gemini_login = login if gemini else None
     cred_dir = buzz_env.credential_dir(env)
+    if job_events:
+        if deny_only():
+            require('BUZZ_JOB_EVENT_WORKFLOW_DRAFT' not in job_events,
+                    'Workflow draft publication is not allowed in deny-only Sandboxes')
+            require('BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL' not in job_events,
+                    'Workflow proposal launches are not allowed in deny-only Sandboxes')
+        elif 'BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL' in job_events:
+            # Proposal-only launch: never write reusable credentials, SSH signing keys,
+            # GitHub tokens, Depot, Lific, or via/1Password tokens into the Sandbox.
+            env.pop(LIFIC_CONFIG_VARIABLE, None)
+            env.update(GIT_AUTHOR_NAME=profile['git']['name'], GIT_AUTHOR_EMAIL=profile['git']['email'],
+                       GIT_COMMITTER_NAME=profile['git']['name'], GIT_COMMITTER_EMAIL=profile['git']['email'])
+            step('writing credential files')
+            write_file(cred_dir / 'profile.json', json.dumps({
+                'developer': developer,
+                'version_id': version,
+                'workflow_proposal_only': True,
+            }))
+            env = configure_models(profile, env, gemini_login, sign=False, codex_grant=codex_grant)
+            start_job_git(profile, job_events)
+            return env
     if deny_only():
-        require(not (job_events and 'BUZZ_JOB_EVENT_WORKFLOW_DRAFT' in job_events),
-                'Workflow draft publication is not allowed in deny-only Sandboxes')
-        require(not (job_events and 'BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL' in job_events),
-                'Workflow proposal launches are not allowed in deny-only Sandboxes')
         return bootstrap_deny_only(profile, version, env, gemini_login, cred_dir=cred_dir)
-    if job_events and 'BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL' in job_events:
-        # Proposal-only launch: never write reusable credentials, SSH signing keys,
-        # GitHub tokens, Depot, Lific, or via/1Password tokens into the Sandbox.
-        env.pop(LIFIC_CONFIG_VARIABLE, None)
-        env.update(GIT_AUTHOR_NAME=profile['git']['name'], GIT_AUTHOR_EMAIL=profile['git']['email'],
-                   GIT_COMMITTER_NAME=profile['git']['name'], GIT_COMMITTER_EMAIL=profile['git']['email'])
-        step('writing credential files')
-        write_file(cred_dir / 'profile.json', json.dumps({
-            'developer': developer,
-            'version_id': version,
-            'workflow_proposal_only': True,
-        }))
-        env = configure_models(profile, env, gemini_login, sign=False, codex_grant=codex_grant)
-        start_job_git(profile, job_events)
-        return env
     # Commits are signed with the agent-only SSH key; the key file stays out of checkpoints.
     signing_key = cred_dir / 'ssh-signing-key'
     env.update(BUZZ_GIT_IDENTITY='user', BUZZ_GIT_NAME=profile['git']['name'],
