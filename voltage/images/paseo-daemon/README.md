@@ -747,7 +747,8 @@ It is phase 1 of [Ghost Kitchen shared channels in Paseo](../../paseo-shared-cha
 | **Ghost Kitchen mentions** screen | The standard view combines mentions from the inbox CLI with threads where an agent of yours, the daemon owner, waits on a decision by a fresh progress summary (24 hours). Another owner's agent waits on that owner, not on you. Those threads show under **Needs your attention** as `Sam's agent Scout is waiting on a decision`, with **Needs you** and **Open thread**, which opens the thread in the native thread view. They leave once the agents report another state. A mention of such a thread is one card with both lines. Progress summaries come only from public owners, so a private workspace's agents add no card; Paseo's own session attention still shows them |
 | **Mention a channel member** composer item | In a `buzz-threads` session with a recorded channel: a searchable member list. On 0.21+, matching pills appear above the agent composer as you type. See [Mention suggestions](#mention-suggestions) |
 
-The **Board** (`buzz-board`) shows **Needs you**, **In progress** and **Done today**.
+Select **Channels** in the Paseo sidebar to open the **Board** (`buzz-board`).
+It shows **Needs you**, **In progress** and **Done today**.
 Questions, decisions, permissions, your blocked agents and unread owner mentions
 stay in Needs you. Paused threads keep their pause status under Done today
 when updated today. Routine updates never increase the sidebar count.

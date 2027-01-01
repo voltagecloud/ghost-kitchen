@@ -13,6 +13,7 @@ import { openExternalUrl } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import type { ActivitySnapshot, InboxSnapshot } from "../shared/contracts";
 import {
+  BOARD_SIDEBAR_TITLE,
   BUCKET_META,
   type CatchupBucket as Bucket,
   EXPEDITER_SCOPE_LINE,
@@ -1401,7 +1402,7 @@ export function contributeCatchupBoard(
     client.addScreen({ id: BOARD_SCREEN, title: "Board", Component: CatchupBoardScreen }),
     client.addSidebarHeaderItem({
       id: BOARD_SCREEN,
-      title: "Board",
+      title: BOARD_SIDEBAR_TITLE,
       Component: BoardSidebar,
     }),
     () => store.dispose(),
