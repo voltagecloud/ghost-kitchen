@@ -78,26 +78,123 @@ It cannot attest to a completed review or replace a verdict.
   (`{"mode":"checkpoint"}` or `{"mode":"fresh"}`, with optional `ended_before`
   and `unless_stopped`). The provider enforces the same identity, generation,
   journal-pin, and verified-checkpoint checks as mention recovery.
-- **In-flight checkpoint recovery (rollout and rollback):**
+- **In-flight checkpoint recovery (rollout, rollback, and wire contract):**
   - **Controller dependency:** Older Order Up controllers remain wire-compatible
-    (`recovery` omitted). To automatically recover an abruptly lost coding
-    Sandbox into a fresh session via `POST /v1/jobs/start`, the Order Up
-    controller must wait for the reaper tombstone (with `checkpoint` set and
-    `checkpoint-source=listed`) and send `recovery: {"mode":"checkpoint"}` on
-    the same `(channel_id, thread_root)` with matching job scope. Owner mention
-    recovery on the thread also works without controller changes.
+    (`recovery` and `checkpoint_source` omitted). To automatically recover an
+    abruptly lost coding Sandbox across Order Up attempts via
+    `POST /v1/jobs/start`, the Order Up controller (`tee8z/order-up` #414) waits
+    for the reaper tombstone (with a verified `checkpoint` key) and sends
+    `recovery: {"mode":"checkpoint"}` plus top-level `checkpoint_source`
+    naming the prior attempt's `session`, `attempt`, and `checkpoint_key` while
+    binding `job_events.scope` and `job_events.ingest_token` to the immediate
+    next attempt (`attempt = prior + 1`, distinct `session` and token). The
+    manager and Kubernetes provider verify the prior full journal binding
+    (namespace, owner, relay, channel, thread, agent, scope, transport, and
+    isolation mode) against the ended Sandbox tombstone and exact checkpoint
+    key, keeping the new attempt's journal binding and `0400` ingest Secret
+    distinct. Same-scope recovery (without `checkpoint_source`) and owner
+    mention recovery on the thread remain unchanged.
+  - **Hosted bridge checkpoint retry (`buzz acp-bridge`):** Hosted launches keep
+    the existing first control line (`<!-- order-up-bind:<32-lowercase-hex> -->`).
+    Only on a verified direct checkpoint retry, the exact second line is
+    `<!-- order-up-checkpoint-v1 -->` before the worker header (it carries no
+    routing authority). Before signing, `acp-bridge` strips both control lines
+    (never forwarding them to the signed event or replay text), validates
+    single-agent mode and no conflicting session thread, and POSTs
+    `{"op":"resolve_checkpoint","nonce":...,"agent":...,"channel_id":...}` to
+    the authenticated loopback `ORDER_UP_JOB_BIND_URL`. Only a matching
+    unexpired direct checkpoint reservation returns HTTP 200
+    `{"thread_root":"<64 lowercase hex>"}` without consuming the nonce or
+    starting a job. The bridge signs a kind-9 reply on that root, executes the
+    existing final bind callback with the signed root (which consumes the nonce
+    once and starts the recovered Sandbox) before relay submit, and fails
+    closed on any error or mismatch without publishing or silently starting
+    fresh. Follow-up prompts and cancellation in that hosted session target the
+    resolved thread root.
+  - **Exact wire examples:**
+
+    `POST /v1/jobs/start` (cross-attempt direct checkpoint retry):
+    ```json
+    {
+      "developer": "dev",
+      "agent_pubkey": "<64-lowercase-hex>",
+      "channel_id": "11111111-2222-3333-4444-555555555555",
+      "thread_root": "<64-lowercase-hex-prior-thread-root>",
+      "recovery": { "mode": "checkpoint" },
+      "checkpoint_source": {
+        "session": "session-1",
+        "attempt": "1",
+        "checkpoint_key": "dev/<prior-gen>/<uuid>.tar.gz"
+      },
+      "job_events": {
+        "scope": {
+          "kitchen": "kitchen-1",
+          "run": "run-1",
+          "session": "session-2",
+          "attempt": "2",
+          "project": "ghost-kitchen"
+        },
+        "repository": "voltagecloud/ghost-kitchen",
+        "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+        "ingest_token": "<fresh-attempt-2-bearer-token>"
+      }
+    }
+    ```
+
+    Hosted prompt prefix (checkpoint retry only):
+    ```text
+    <!-- order-up-bind:<32-lowercase-hex-nonce> -->
+    <!-- order-up-checkpoint-v1 -->
+    [order-up-worker run=... role=implement]
+    ```
+
+    Loopback `POST $ORDER_UP_JOB_BIND_URL` (pre-sign resolution, non-consuming):
+    ```json
+    // Request (headers: x-order-up-local: 1, Authorization: Bearer <token>)
+    {
+      "op": "resolve_checkpoint",
+      "nonce": "<32-lowercase-hex-nonce>",
+      "agent": "<64-lowercase-hex-agent-pubkey>",
+      "channel_id": "11111111-2222-3333-4444-555555555555"
+    }
+    // Response (HTTP 200)
+    {
+      "thread_root": "<64-lowercase-hex-prior-thread-root>"
+    }
+    ```
+
+    Loopback `POST $ORDER_UP_JOB_BIND_URL` (final bind before relay submit, consumes nonce once):
+    ```json
+    // Request (headers: x-order-up-local: 1, Authorization: Bearer <token>)
+    {
+      "nonce": "<32-lowercase-hex-nonce>",
+      "agent": "<64-lowercase-hex-agent-pubkey>",
+      "channel_id": "11111111-2222-3333-4444-555555555555",
+      "thread_root": "<64-lowercase-hex-prior-thread-root>"
+    }
+    // Response (HTTP 200)
+    { "ok": true }
+    ```
+
   - **Rollout order:** (1) Deploy the updated `buzz-agent` image containing
     `checkpoint.py` (`--intermediate`, `--if-changed-from`) and `buzz-acp`
     (`BUZZ_ACP_CHECKPOINT_IN_TURN_SECS`, default 180s). (2) Deploy the updated
-    `buzz-sandbox-reaper` image adding `recovery` on `POST /v1/jobs/start`.
-    (3) Optionally enable `recovery: {"mode":"checkpoint"}` retries in the Order
-    Up controller. No IAM, S3 bucket, or Kubernetes CRD changes are required.
-  - **Rollback:** Set `BUZZ_ACP_CHECKPOINT_IN_TURN_SECS=0` in launch `env` (or
-    roll back the `buzz-agent` image) to disable in-turn intermediate saves
-    immediately while keeping stop and idle-turn checkpoints intact. Roll back
-    `buzz-sandbox-reaper` after disabling `recovery` requests in the controller.
-    Existing uploaded intermediate archives remain valid standard checkpoints
-    readable by older `buzz-agent` images.
+    `buzz-sandbox-reaper` image (accepting `recovery` and `checkpoint_source`
+    on `POST /v1/jobs/start`) and the updated `buzz-cli` / Paseo daemon image
+    (`buzz acp-bridge` handling `<!-- order-up-checkpoint-v1 -->` and
+    `resolve_checkpoint`). (3) Enable direct checkpoint retries in the Order Up
+    controller (`tee8z/order-up` #414). No IAM, S3 bucket, or Kubernetes CRD
+    changes are required.
+  - **Rollback:** (1) Disable direct checkpoint retries in the Order Up
+    controller first so no new `checkpoint_source` or
+    `<!-- order-up-checkpoint-v1 -->` launches are emitted. (2) Optionally set
+    `BUZZ_ACP_CHECKPOINT_IN_TURN_SECS=0` in launch `env` (or roll back the
+    `buzz-agent` image) to disable in-turn intermediate saves while keeping
+    stop and idle-turn checkpoints intact. (3) Roll back `buzz-sandbox-reaper`
+    and `buzz-cli` / Paseo daemon after in-flight checkpoint retries settle.
+    Old and ordinary launches remain wire-compatible across both directions,
+    and uploaded intermediate archives remain standard checkpoints readable by
+    older `buzz-agent` images.
   - **Limitations:** Edits made after the last verified intermediate save (up
     to `BUZZ_ACP_CHECKPOINT_IN_TURN_SECS`, default 3 minutes) or while a secret
     scan or workspace mutation blocks saving are not in S3. Uncommitted edits

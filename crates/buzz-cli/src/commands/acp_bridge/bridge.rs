@@ -124,6 +124,22 @@ pub(crate) trait BridgeRelay: Send + Sync + 'static {
     /// Store a signed event on the relay.
     fn submit(&self, event: Event) -> impl Future<Output = Result<(), CliError>> + Send;
 
+    /// Optional pre-signing Order Up checkpoint resolution callback invoked
+    /// only when a prompt carries both the bind marker and the checkpoint retry
+    /// marker. Returns the prior attempt's lowercase 64-hex `thread_root`
+    /// without consuming the nonce or starting a job.
+    fn resolve_checkpoint_thread(
+        &self,
+        _channel: uuid::Uuid,
+        _nonce: &str,
+    ) -> impl Future<Output = Result<String, CliError>> + Send {
+        async {
+            Err(CliError::Other(
+                "Order Up checkpoint resolution unavailable".into(),
+            ))
+        }
+    }
+
     /// Optional pre-submit Order Up job-event binding callback invoked strictly
     /// after the event's final `event.id` (`thread_root`) is signed and before
     /// [`Self::submit`] publishes the mention to the relay.
@@ -253,12 +269,12 @@ enum PromptPhase {
     AwaitingRelay {
         prompt: Prompt,
         replay: Option<Prompt>,
-        job_bind_nonce: Option<String>,
+        job_bind: Option<super::OrderUpLaunchMarker>,
     },
     /// Preparing media and signing the event in the background.
     Preparing {
         replay: Option<Prompt>,
-        job_bind_nonce: Option<String>,
+        job_bind: Option<super::OrderUpLaunchMarker>,
         prepare: Option<PrepareTask>,
     },
     /// Signed and submitted (or submitting) to the relay, tracking pickup or a bound turn.
@@ -383,7 +399,7 @@ impl PendingPrompt {
         generation: u64,
         prompt: Prompt,
         replay: Option<Prompt>,
-        job_bind_nonce: Option<String>,
+        job_bind: Option<super::OrderUpLaunchMarker>,
     ) -> Self {
         Self {
             request_id,
@@ -391,7 +407,7 @@ impl PendingPrompt {
             phase: PromptPhase::AwaitingRelay {
                 prompt,
                 replay,
-                job_bind_nonce,
+                job_bind,
             },
         }
     }
@@ -496,15 +512,11 @@ impl PendingPrompt {
         });
         match std::mem::replace(&mut self.phase, next) {
             PromptPhase::Preparing {
-                replay,
-                job_bind_nonce,
-                ..
+                replay, job_bind, ..
             }
             | PromptPhase::AwaitingRelay {
-                replay,
-                job_bind_nonce,
-                ..
-            } => (replay, job_bind_nonce),
+                replay, job_bind, ..
+            } => (replay, job_bind.map(super::OrderUpLaunchMarker::into_nonce)),
             PromptPhase::Resolving { .. } | PromptPhase::Submitted(_) => (None, None),
         }
     }
@@ -655,6 +667,9 @@ enum Op {
         result: Result<Event, CliError>,
         /// Thread mode: the agents among the keys the signed event mentions.
         awaiting: Vec<nostr::PublicKey>,
+        /// Direct checkpoint retry: the verified prior thread root resolved
+        /// before signing, which this reply must bind and confirm.
+        resolved_root: Option<String>,
     },
     Submitted {
         session: String,
@@ -1287,10 +1302,10 @@ impl<R: BridgeRelay> Bridge<R> {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
-        let (bind_nonce, clean_posted) = super::strip_order_up_bind_marker(&posted.text);
-        if bind_nonce.is_some() {
+        let (job_bind, clean_posted) = super::strip_order_up_launch_markers(&posted.text);
+        if job_bind.is_some() {
             posted.text = clean_posted;
-            let (_, clean_user) = super::strip_order_up_bind_marker(&user_text.text);
+            let (_, clean_user) = super::strip_order_up_launch_markers(&user_text.text);
             user_text.text = clean_user;
         }
         session.last_used = tick;
@@ -1304,7 +1319,7 @@ impl<R: BridgeRelay> Bridge<R> {
             session.generation,
             posted,
             replay,
-            bind_nonce,
+            job_bind,
         ));
         if self.relay_live {
             self.start_prepare(session_id.to_owned(), Duration::ZERO);
@@ -1339,19 +1354,19 @@ impl<R: BridgeRelay> Bridge<R> {
         let Some(pending) = session.pending.as_mut() else {
             return;
         };
-        let (prompt, replay, job_bind_nonce) = match std::mem::replace(
+        let (prompt, replay, job_bind) = match std::mem::replace(
             &mut pending.phase,
             PromptPhase::Preparing {
                 replay: None,
-                job_bind_nonce: None,
+                job_bind: None,
                 prepare: None,
             },
         ) {
             PromptPhase::AwaitingRelay {
                 prompt,
                 replay,
-                job_bind_nonce,
-            } => (prompt, replay, job_bind_nonce),
+                job_bind,
+            } => (prompt, replay, job_bind),
             other => {
                 pending.phase = other;
                 return;
@@ -1363,23 +1378,61 @@ impl<R: BridgeRelay> Bridge<R> {
         let prepares = Arc::clone(&self.prepares);
         let (scope, names) = (self.scope.clone(), Arc::clone(&self.names));
         let cache = Arc::clone(&self.workspaces);
+        let prepare_bind = job_bind.clone();
         let task = tokio::spawn(async move {
             // Wait for a slot: every holder is bounded by the timeout below,
             // and a cancel while preparing ends the prompt, whose late result
             // the generation check then discards.
+            let mut resolved_root = None;
             let result = match prepares.acquire_owned().await {
                 Ok(_permit) => {
                     tokio::time::sleep(delay).await;
-                    tokio::time::timeout(
-                        Duration::from_secs(120),
-                        followup::prepare(relay.as_ref(), &scope, &cache, channel, prompt, root),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(CliError::Other(
-                            "image/message preparation timed out; prompt was not sent".into(),
-                        ))
-                    })
+                    let prep = async {
+                        let effective_root = match prepare_bind.as_ref() {
+                            Some(super::OrderUpLaunchMarker::CheckpointRetry(marker)) => {
+                                if scope.agent.is_none() {
+                                    return Err(CliError::Other(
+                                        "Order Up checkpoint retry requires single-agent acp-bridge"
+                                            .into(),
+                                    ));
+                                }
+                                if root.is_some() {
+                                    return Err(CliError::Other(
+                                        "Order Up checkpoint retry conflicts with an existing session thread"
+                                            .into(),
+                                    ));
+                                }
+                                let resolved = relay
+                                    .resolve_checkpoint_thread(channel, &marker.nonce)
+                                    .await?;
+                                if !super::is_lowercase_hex_64(&resolved) {
+                                    return Err(CliError::Other(
+                                        "Order Up checkpoint resolution returned invalid thread_root"
+                                            .into(),
+                                    ));
+                                }
+                                resolved_root = Some(resolved.clone());
+                                Some(resolved)
+                            }
+                            _ => root,
+                        };
+                        followup::prepare(
+                            relay.as_ref(),
+                            &scope,
+                            &cache,
+                            channel,
+                            prompt,
+                            effective_root,
+                        )
+                        .await
+                    };
+                    tokio::time::timeout(Duration::from_secs(120), prep)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(CliError::Other(
+                                "image/message preparation timed out; prompt was not sent".into(),
+                            ))
+                        })
                 }
                 Err(_) => Err(CliError::Other(
                     "message preparation stopped; retry this prompt".into(),
@@ -1402,12 +1455,13 @@ impl<R: BridgeRelay> Bridge<R> {
                     generation,
                     result,
                     awaiting,
+                    resolved_root,
                 })
                 .await;
         });
         pending.phase = PromptPhase::Preparing {
             replay,
-            job_bind_nonce,
+            job_bind,
             prepare: Some(PrepareTask(task.abort_handle())),
         };
     }
@@ -1603,6 +1657,7 @@ impl<R: BridgeRelay> Bridge<R> {
                 generation,
                 result,
                 awaiting,
+                resolved_root,
             } => {
                 if self.current(&session, generation).is_some() {
                     self.flush_peer_messages(&session, true).await?;
@@ -1623,7 +1678,28 @@ impl<R: BridgeRelay> Bridge<R> {
                             .await
                     }
                 };
-                if state.root.is_none() {
+                if let Some(resolved) = resolved_root.as_deref() {
+                    if state.root.is_some() {
+                        return self
+                            .fail(
+                                &session,
+                                "Order Up checkpoint retry conflicts with an existing session thread",
+                            )
+                            .await;
+                    }
+                    let signed_thread = buzz_core::nip10::parse_thread_markers(&event.tags)
+                        .resolve()
+                        .map(|(thread, _)| thread);
+                    if signed_thread.as_deref() != Some(resolved) {
+                        return self
+                            .fail(
+                                &session,
+                                "signed checkpoint retry reply does not match resolved thread root",
+                            )
+                            .await;
+                    }
+                }
+                if state.root.is_none() && resolved_root.is_none() {
                     match prompt::session_identity(
                         event,
                         &session,
@@ -1667,6 +1743,7 @@ impl<R: BridgeRelay> Bridge<R> {
                                 generation,
                                 result,
                                 awaiting,
+                                resolved_root,
                             })
                             .await;
                     });
@@ -1677,19 +1754,25 @@ impl<R: BridgeRelay> Bridge<R> {
                 }
                 let event_id = event.id.to_hex();
                 state.own_events.insert(event.id);
-                let is_root = state.root.is_none();
-                if is_root {
-                    state.root = Some(event_id.clone());
-                }
-                let root = is_root.then(|| event_id.clone());
-                // The thread the relay will check this event against: a reply
-                // is refused unless its root tag matches an existing thread.
-                let thread = if is_root {
-                    Some(event_id.clone())
+                let (is_root, root, thread) = if let Some(resolved) = resolved_root {
+                    state.root = Some(resolved.clone());
+                    (false, Some(resolved.clone()), Some(resolved))
                 } else {
-                    buzz_core::nip10::parse_thread_markers(&event.tags)
-                        .resolve()
-                        .map(|(thread, _)| thread)
+                    let is_root = state.root.is_none();
+                    if is_root {
+                        state.root = Some(event_id.clone());
+                    }
+                    let root = is_root.then(|| event_id.clone());
+                    // The thread the relay will check this event against: a reply
+                    // is refused unless its root tag matches an existing thread.
+                    let thread = if is_root {
+                        Some(event_id.clone())
+                    } else {
+                        buzz_core::nip10::parse_thread_markers(&event.tags)
+                            .resolve()
+                            .map(|(thread, _)| thread)
+                    };
+                    (is_root, root, thread)
                 };
                 // In a healthy thread, /fresh is literal reply text. Give
                 // Paseo the signed route while that reply is still running.

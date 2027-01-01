@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::ProviderConfig,
-    lifecycle::SANDBOX_BINDING_VERSION,
+    lifecycle::{is_checkpoint_key, SANDBOX_BINDING_VERSION},
     naming::{self, AgentIdentity},
     provider::Target,
-    sandbox::Options,
+    sandbox::{Options, Recovery, RecoveryMode},
     wire::{ErrorCode, ProviderError},
 };
 
@@ -31,6 +31,13 @@ pub(crate) const INGEST_TOKEN: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN";
 /// Manager-only secret material for creating the per-Sandbox `0400` ingest
 /// token Secret; always stripped in `Target::confine` before `envFrom`.
 pub(crate) const INGEST_TOKEN_DATA: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN_DATA";
+/// Manager-only prior-attempt journal pin, session, attempt, and checkpoint key
+/// for verified cross-attempt direct checkpoint recovery; always stripped in
+/// `Target::confine` before `envFrom`.
+pub(crate) const PRIOR_PIN: &str = "BUZZ_JOB_EVENT_PRIOR_JOURNAL";
+pub(crate) const PRIOR_SESSION: &str = "BUZZ_JOB_EVENT_PRIOR_SESSION";
+pub(crate) const PRIOR_ATTEMPT: &str = "BUZZ_JOB_EVENT_PRIOR_ATTEMPT";
+pub(crate) const PRIOR_CHECKPOINT_KEY: &str = "BUZZ_JOB_EVENT_PRIOR_CHECKPOINT_KEY";
 const REPORTS: &str = "job-observations";
 const INGEST_VOLUME: &str = "job-ingest-token";
 const ISOLATED_SUFFIX: &str = ":isolated-v1";
@@ -43,6 +50,32 @@ const JOURNAL_SIZE_LIMIT: &str = "4Mi";
 const MAX_INGEST_URL_BYTES: usize = 2048;
 const MAX_INGEST_TOKEN_BYTES: usize = 4096;
 const REFUSED: &str = "managed job journal does not match this launch";
+
+/// Validate that `prior` and `next` are canonical positive base-10 attempt
+/// numbers (`"1"`, `"2"`, ...) where `next` is the immediate next attempt
+/// (`prior + 1`).
+pub fn is_immediate_next_attempt(prior: &str, next: &str) -> bool {
+    let parse = |raw: &str| -> Option<u64> {
+        if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<u64>().ok().filter(|&n| n >= 1)
+    };
+    match (parse(prior), parse(next)) {
+        (Some(p), Some(n)) => p.checked_add(1) == Some(n),
+        _ => false,
+    }
+}
+
+fn format_intent(pin: &str, isolated: bool, has_ingest_token: bool) -> String {
+    let mode = if isolated { ISOLATED_SUFFIX } else { "" };
+    let ingest = if has_ingest_token {
+        HTTP_INGEST_SUFFIX
+    } else {
+        ""
+    };
+    format!("{INTENT_V2_PREFIX}{pin}{mode}{ingest}")
+}
 
 pub(crate) fn is_valid_ingest_url(raw: &str) -> bool {
     if raw.is_empty()
@@ -82,6 +115,10 @@ pub(crate) struct TrustedJournalEnv {
     pin: Option<String>,
     isolated: Option<String>,
     ingest_token_data: Option<String>,
+    prior_pin: Option<String>,
+    prior_session: Option<String>,
+    prior_attempt: Option<String>,
+    prior_checkpoint_key: Option<String>,
     has_ingest_token: bool,
     has_ingest_url: bool,
     has_ingest_token_file: bool,
@@ -90,11 +127,22 @@ pub(crate) struct TrustedJournalEnv {
 }
 
 impl TrustedJournalEnv {
+    fn has_any_prior(&self) -> bool {
+        self.prior_pin.is_some()
+            || self.prior_session.is_some()
+            || self.prior_attempt.is_some()
+            || self.prior_checkpoint_key.is_some()
+    }
+
     pub(crate) fn from_env_ref(env: &BTreeMap<String, String>) -> Self {
         Self {
             pin: env.get(PIN).cloned(),
             isolated: env.get(ISOLATED).cloned(),
             ingest_token_data: env.get(INGEST_TOKEN_DATA).cloned(),
+            prior_pin: env.get(PRIOR_PIN).cloned(),
+            prior_session: env.get(PRIOR_SESSION).cloned(),
+            prior_attempt: env.get(PRIOR_ATTEMPT).cloned(),
+            prior_checkpoint_key: env.get(PRIOR_CHECKPOINT_KEY).cloned(),
             has_ingest_token: env.contains_key(INGEST_TOKEN),
             has_ingest_url: env.contains_key(INGEST_URL),
             has_ingest_token_file: env.contains_key(INGEST_TOKEN_FILE),
@@ -110,6 +158,10 @@ impl TrustedJournalEnv {
             pin: env.remove(PIN),
             isolated: env.remove(ISOLATED),
             ingest_token_data: env.remove(INGEST_TOKEN_DATA),
+            prior_pin: env.remove(PRIOR_PIN),
+            prior_session: env.remove(PRIOR_SESSION),
+            prior_attempt: env.remove(PRIOR_ATTEMPT),
+            prior_checkpoint_key: env.remove(PRIOR_CHECKPOINT_KEY),
             has_ingest_token: env.remove(INGEST_TOKEN).is_some(),
             has_ingest_url: env.contains_key(INGEST_URL),
             has_ingest_token_file: env.contains_key(INGEST_TOKEN_FILE),
@@ -121,10 +173,17 @@ impl TrustedJournalEnv {
     }
 }
 
+struct PriorCheckpointRecovery {
+    prior_intent: String,
+    session: String,
+    checkpoint_key: String,
+}
+
 pub(crate) struct Journal {
     pin: String,
     isolated: bool,
     ingest_token: Option<String>,
+    prior_checkpoint: Option<PriorCheckpointRecovery>,
 }
 
 impl Journal {
@@ -235,6 +294,7 @@ impl Journal {
                 || trusted.has_ingest_token_file
                 || trusted.ingest_token_data.is_some()
                 || trusted.has_ingest_token
+                || trusted.has_any_prior()
             {
                 return Err(REFUSED);
             }
@@ -291,7 +351,7 @@ impl Journal {
 
         let has_grant_env =
             env.contains_key("BUZZ_JOB_EVENT_GRANT") || env.contains_key("BUZZ_JOB_EVENT_OWNER");
-        let key = if has_grant_env || ingest_url.is_none() {
+        let grant_owner = if has_grant_env || ingest_url.is_none() {
             let tag: Vec<String> =
                 serde_json::from_str(get("BUZZ_JOB_EVENT_GRANT")?).map_err(|_| REFUSED)?;
             let grant = ScopeGrant::from_tag(&tag, agent).map_err(|_| REFUSED)?;
@@ -305,32 +365,94 @@ impl Journal {
             {
                 return Err(REFUSED);
             }
-            serde_json::to_vec(&(grant.owner, agent, &ids)).map_err(|_| REFUSED)?
+            Some(grant.owner)
         } else {
-            let url = ingest_url.ok_or(REFUSED)?;
-            serde_json::to_vec(&("http-ingest-v1", agent, &ids, url)).map_err(|_| REFUSED)?
+            None
+        };
+        let key_for_scope = |scope_ids: &ScopeIds| -> Result<Vec<u8>, &'static str> {
+            if let Some(controller) = grant_owner {
+                serde_json::to_vec(&(controller, agent, scope_ids)).map_err(|_| REFUSED)
+            } else {
+                let url = ingest_url.ok_or(REFUSED)?;
+                serde_json::to_vec(&("http-ingest-v1", agent, scope_ids, url)).map_err(|_| REFUSED)
+            }
+        };
+        let relay_url = get("BUZZ_RELAY_URL")?;
+        let pin_for_scope = |scope_ids: &ScopeIds| -> Result<String, &'static str> {
+            let key = key_for_scope(scope_ids)?;
+            let file = hex::encode(Sha256::digest(key));
+            let binding = serde_json::to_vec(&(
+                &cfg.namespace,
+                owner,
+                relay_url,
+                channel_id,
+                thread_root,
+                &file,
+            ))
+            .map_err(|_| REFUSED)?;
+            Ok(format!(
+                "job-{}",
+                &hex::encode(Sha256::digest(binding))[..48]
+            ))
         };
 
         // Bind the manager pin to the full launch context so a binding for one
         // thread, relay, or attempt can never be replayed onto another.
-        let file = hex::encode(Sha256::digest(key));
-        let binding = serde_json::to_vec(&(
-            &cfg.namespace,
-            owner,
-            get("BUZZ_RELAY_URL")?,
-            channel_id,
-            thread_root,
-            &file,
-        ))
-        .map_err(|_| REFUSED)?;
-        let expected_pin = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
+        let expected_pin = pin_for_scope(&ids)?;
         if pin != expected_pin {
             return Err(REFUSED);
         }
+
+        let prior_checkpoint = if trusted.has_any_prior() {
+            if !matches!(
+                scope.recovery(),
+                Some(Recovery {
+                    mode: RecoveryMode::Checkpoint,
+                    ..
+                })
+            ) {
+                return Err(REFUSED);
+            }
+            let (Some(prior_pin), Some(prior_session), Some(prior_attempt), Some(checkpoint_key)) = (
+                trusted.prior_pin.as_deref(),
+                trusted.prior_session.as_deref(),
+                trusted.prior_attempt.as_deref(),
+                trusted.prior_checkpoint_key.as_deref(),
+            ) else {
+                return Err(REFUSED);
+            };
+            if prior_session == ids.session
+                || !is_immediate_next_attempt(prior_attempt, &ids.attempt)
+                || !is_checkpoint_key(checkpoint_key)
+            {
+                return Err(REFUSED);
+            }
+            let prior_ids = ScopeIds {
+                kitchen: ids.kitchen.clone(),
+                run: ids.run.clone(),
+                session: prior_session.to_owned(),
+                attempt: prior_attempt.to_owned(),
+                project: ids.project.clone(),
+            };
+            prior_ids.validate().map_err(|_| REFUSED)?;
+            let expected_prior_pin = pin_for_scope(&prior_ids)?;
+            if prior_pin != expected_prior_pin {
+                return Err(REFUSED);
+            }
+            Some(PriorCheckpointRecovery {
+                prior_intent: format_intent(&expected_prior_pin, isolated, ingest_token.is_some()),
+                session: prior_session.to_owned(),
+                checkpoint_key: checkpoint_key.to_owned(),
+            })
+        } else {
+            None
+        };
+
         Ok(Some(Self {
             pin: expected_pin,
             isolated,
             ingest_token,
+            prior_checkpoint,
         }))
     }
 
@@ -454,14 +576,44 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn verify_recovery_source(
+        previous_pin: Option<&str>,
+        previous_checkpoint: Option<&str>,
+        previous_job_session: Option<&str>,
+        next: Option<&Self>,
+    ) -> Result<(), ProviderError> {
+        if let Some(prior) = next.and_then(|j| j.prior_checkpoint.as_ref()) {
+            let Some(pin) = previous_pin else {
+                return Err(ProviderError::refused(ErrorCode::ConfigDiffers, REFUSED));
+            };
+            if pin != prior.prior_intent {
+                return Err(ProviderError::refused(ErrorCode::ConfigDiffers, REFUSED));
+            }
+            if previous_checkpoint != Some(prior.checkpoint_key.as_str()) {
+                return Err(ProviderError::refused(
+                    ErrorCode::ConfigDiffers,
+                    "checkpoint_source.checkpoint_key does not match the ended Sandbox checkpoint",
+                ));
+            }
+            if let Some(recorded_session) = previous_job_session {
+                if recorded_session != prior.session {
+                    return Err(ProviderError::refused(
+                        ErrorCode::ConfigDiffers,
+                        "checkpoint_source.session does not match the ended Sandbox session",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(pin) = previous_pin {
+            Self::check_previous(pin, next)
+                .map_err(|msg| ProviderError::refused(ErrorCode::ConfigDiffers, msg))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn intent(&self) -> String {
-        let mode = if self.isolated { ISOLATED_SUFFIX } else { "" };
-        let ingest = if self.ingest_token.is_some() {
-            HTTP_INGEST_SUFFIX
-        } else {
-            ""
-        };
-        format!("{INTENT_V2_PREFIX}{}{mode}{ingest}", self.pin)
+        format_intent(&self.pin, self.isolated, self.ingest_token.is_some())
     }
 }
 

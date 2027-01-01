@@ -337,6 +337,10 @@ impl Target {
         user_env.remove(crate::job_journal::ISOLATED);
         user_env.remove(crate::job_journal::INGEST_TOKEN_DATA);
         user_env.remove(crate::job_journal::INGEST_TOKEN);
+        user_env.remove(crate::job_journal::PRIOR_PIN);
+        user_env.remove(crate::job_journal::PRIOR_SESSION);
+        user_env.remove(crate::job_journal::PRIOR_ATTEMPT);
+        user_env.remove(crate::job_journal::PRIOR_CHECKPOINT_KEY);
         let config = request
             .provider_config
             .as_object_mut()

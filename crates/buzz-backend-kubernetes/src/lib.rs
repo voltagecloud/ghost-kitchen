@@ -20,6 +20,8 @@ pub use config::{
     PROFILE_FILE_ENV, PROFILE_FILE_PATH, PROFILE_MOUNT_PATH,
 };
 
+pub use job_journal::is_immediate_next_attempt;
+
 mod classify;
 mod client;
 mod cluster;

@@ -738,3 +738,200 @@ async fn eks_job_identity_is_confined_to_the_agent_and_verified_after_admission(
         .push(serde_json::from_value(mount.clone()).unwrap());
     assert_eq!(verify(Some(&actual), Some(&expected)), Err(REFUSED));
 }
+
+#[test]
+fn immediate_next_attempt_accepts_only_canonical_incremented_integers() {
+    assert!(is_immediate_next_attempt("1", "2"));
+    assert!(is_immediate_next_attempt("9", "10"));
+    assert!(is_immediate_next_attempt("41", "42"));
+
+    for (prior, next) in [
+        ("1", "1"),
+        ("1", "3"),
+        ("2", "1"),
+        ("0", "1"),
+        ("01", "2"),
+        ("1", "02"),
+        ("attempt-1", "attempt-2"),
+        ("", "2"),
+        ("1", ""),
+        ("+1", "2"),
+    ] {
+        assert!(
+            !is_immediate_next_attempt(prior, next),
+            "expected ({prior}, {next}) to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_attempt_checkpoint_recovery_verifies_prior_binding_and_keeps_new_journal_distinct() {
+    let ingest_url = "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+    let compute_pin = |launch: &Launch, ids: &ScopeIds| -> String {
+        let Target::Managed {
+            agent,
+            owner,
+            namespace,
+            ..
+        } = &launch.target
+        else {
+            unreachable!()
+        };
+        let relay = launch.request["agent"]["relay_url"].as_str().unwrap();
+        let channel = launch.request["provider_config"]["sandbox"]["channel_id"]
+            .as_str()
+            .unwrap();
+        let root = launch.request["provider_config"]["sandbox"]["thread_root"]
+            .as_str()
+            .unwrap();
+        let key = serde_json::to_vec(&("http-ingest-v1", agent, ids, ingest_url)).unwrap();
+        let file = hex::encode(Sha256::digest(key));
+        let binding = serde_json::to_vec(&(namespace, owner, relay, channel, root, &file)).unwrap();
+        format!("job-{}", &hex::encode(Sha256::digest(binding))[..48])
+    };
+
+    let mut launch = Launch::new();
+    let scope1 = ScopeIds {
+        kitchen: "kitchen".into(),
+        run: "run-1".into(),
+        session: "session-1".into(),
+        attempt: "1".into(),
+        project: "project".into(),
+    };
+    let pin1 = compute_pin(&launch, &scope1);
+    launch.env().remove("BUZZ_JOB_EVENT_GRANT");
+    launch.env().remove("BUZZ_JOB_EVENT_OWNER");
+    launch.env().insert(ISOLATED.into(), "1".into());
+    launch.env().insert(INGEST_URL.into(), ingest_url.into());
+    launch.env().insert(
+        INGEST_TOKEN_FILE.into(),
+        buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+    );
+    launch
+        .env()
+        .insert(INGEST_TOKEN_DATA.into(), "token-attempt-1".into());
+    launch.env().insert(
+        "BUZZ_JOB_EVENT_SCOPE".into(),
+        serde_json::to_string(&scope1).unwrap(),
+    );
+    launch.env().insert(PIN.into(), pin1.clone());
+    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
+
+    // Tombstone attempt 1 with a verified checkpoint key and job-session-id.
+    let (sandbox_name, gen1, checkpoint_key) = {
+        let mut state = launch.state.lock().unwrap();
+        let (name, sb) = state.sandboxes.iter_mut().next().unwrap();
+        let name = name.clone();
+        sb["spec"]["operatingMode"] = json!("Suspended");
+        let annotations = sb["metadata"]["annotations"].as_object_mut().unwrap();
+        let gen1 = annotations["sandbox.voltage.cloud/generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let key = format!("dev/{gen1}/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.tar.gz");
+        annotations.insert("sandbox.voltage.cloud/lifecycle".into(), json!("ended"));
+        annotations.insert("sandbox.voltage.cloud/ended-reason".into(), json!("lost"));
+        annotations.insert(
+            "sandbox.voltage.cloud/ended-at".into(),
+            json!("2027-01-01T19:00:00Z"),
+        );
+        annotations.insert("sandbox.voltage.cloud/checkpoint".into(), json!(key));
+        annotations.insert(
+            "sandbox.voltage.cloud/checkpoint-source".into(),
+            json!("listed"),
+        );
+        annotations.insert(
+            "sandbox.voltage.cloud/job-session-id".into(),
+            json!("session-1"),
+        );
+        state.pods.remove(&name);
+        (name, gen1, key)
+    };
+
+    let scope2 = ScopeIds {
+        kitchen: "kitchen".into(),
+        run: "run-1".into(),
+        session: "session-2".into(),
+        attempt: "2".into(),
+        project: "project".into(),
+    };
+    let pin2 = compute_pin(&launch, &scope2);
+    assert_ne!(pin1, pin2);
+
+    // Attempt 2 without prior proof fails with ConfigDiffers.
+    launch.request["provider_config"]["sandbox"]["recovery"] = json!({"mode": "checkpoint"});
+    launch.env().insert(
+        "BUZZ_JOB_EVENT_SCOPE".into(),
+        serde_json::to_string(&scope2).unwrap(),
+    );
+    launch.env().insert(PIN.into(), pin2.clone());
+    launch
+        .env()
+        .insert(INGEST_TOKEN_DATA.into(), "token-attempt-2".into());
+    let Response::Error(err) = launch.deploy().await else {
+        panic!("expected refusal without prior proof");
+    };
+    assert_eq!(err.code, Some(ErrorCode::ConfigDiffers));
+
+    // Attempt 2 with mismatched checkpoint key fails without modifying the tombstone.
+    launch.env().insert(PRIOR_PIN.into(), pin1.clone());
+    launch
+        .env()
+        .insert(PRIOR_SESSION.into(), "session-1".into());
+    launch.env().insert(PRIOR_ATTEMPT.into(), "1".into());
+    launch.env().insert(
+        PRIOR_CHECKPOINT_KEY.into(),
+        format!("dev/{gen1}/99999999-bbbb-4ccc-8ddd-eeeeeeeeeeee.tar.gz"),
+    );
+    let Response::Error(err) = launch.deploy().await else {
+        panic!("expected refusal on checkpoint key mismatch");
+    };
+    assert_eq!(err.code, Some(ErrorCode::ConfigDiffers));
+
+    // Attempt 2 with exact verified prior proof succeeds with distinct journal & ingest token.
+    launch
+        .env()
+        .insert(PRIOR_CHECKPOINT_KEY.into(), checkpoint_key.clone());
+    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
+
+    let state = launch.state.lock().unwrap();
+    let sb = state.sandboxes.get(&sandbox_name).unwrap();
+    let annotations = sb["metadata"]["annotations"].as_object().unwrap();
+    let gen2 = annotations["sandbox.voltage.cloud/generation"]
+        .as_str()
+        .unwrap();
+    assert_ne!(gen2, gen1);
+    assert_eq!(annotations["sandbox.voltage.cloud/recovered-from"], gen1);
+    assert_eq!(
+        annotations["sandbox.voltage.cloud/restore-checkpoint"],
+        checkpoint_key
+    );
+    assert_eq!(
+        annotations["sandbox.voltage.cloud/job-journal"],
+        format!("job-journal-v2:{pin2}:isolated-v1:http-ingest-v1")
+    );
+    let ingest_secret = state
+        .secrets
+        .get(&Journal::ingest_secret_name(gen2))
+        .expect("attempt 2 ingest secret");
+    assert_eq!(
+        base64_decode_secret_field(&ingest_secret["data"]["token"]),
+        "token-attempt-2"
+    );
+    // Manager-only prior keys never leak into the launch Secret.
+    let launch_secret_name = sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"][0]
+        ["secretRef"]["name"]
+        .as_str()
+        .unwrap();
+    let launch_data = state.secrets.get(launch_secret_name).unwrap()["data"]
+        .as_object()
+        .unwrap();
+    for key in [
+        PRIOR_PIN,
+        PRIOR_SESSION,
+        PRIOR_ATTEMPT,
+        PRIOR_CHECKPOINT_KEY,
+    ] {
+        assert!(!launch_data.contains_key(key), "leaked {key}");
+    }
+}
