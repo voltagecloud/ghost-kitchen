@@ -970,5 +970,269 @@ with tempfile.TemporaryDirectory() as tmp:
         assert subprocess.run(['git', '-C', str(ft_forge.root), 'cat-file', '-e', src_oid],
                               stderr=subprocess.DEVNULL).returncode
 
+    # --- Base-branch sync PR history (#2928 shape) ---
+    # Shape: older history O -> initial fork A -> two PR commits (P1, P2), while master advances
+    # (M1 -> B), then merge B into PR (H), then master advances again (M2).
+    # Unique merge base B; rev-list --boundary H ^B shows {A, B}.
+    sync_work = root / 'sync-work'
+    sync_work.mkdir()
+    git(sync_work, 'init', '-q', '-b', 'master')
+    (sync_work / 'shared.txt').write_text('older\n')
+    (sync_work / 'only-older.txt').write_text('must-not-export-older\n')
+    sync_older = commit(sync_work, 'older history O')
+    older_blob = sha(sync_work, 'rev-parse', f'{sync_older}:only-older.txt')
+
+    (sync_work / 'only-older.txt').unlink()
+    (sync_work / 'shared.txt').write_text('fork-A\n')
+    (sync_work / 'only-fork.txt').write_text('must-not-export-fork-A\n')
+    sync_fork_a = commit(sync_work, 'initial fork A')
+    fork_blob = sha(sync_work, 'rev-parse', f'{sync_fork_a}:only-fork.txt')
+
+    # PR branch from A with two commits (P1, P2)
+    git(sync_work, 'checkout', '-q', '-b', 'feat/sync-2928')
+    (sync_work / 'only-fork.txt').unlink()
+    (sync_work / 'pr-feature.txt').write_text('pr commit 1\n')
+    (sync_work / 'pr-binary.bin').write_bytes(b'\x00\xff\x10\x20' * 128)
+    sync_p1 = commit(sync_work, 'PR commit 1')
+    (sync_work / 'pr-feature.txt').write_text('pr commit 1\npr commit 2\n')
+    sync_p2 = commit(sync_work, 'PR commit 2')
+
+    # Master advances through M1 to B
+    git(sync_work, 'checkout', '-q', 'master')
+    (sync_work / 'only-fork.txt').unlink()
+    (sync_work / 'only-m1.txt').write_text('must-not-export-intermediate-M1\n')
+    sync_m1 = commit(sync_work, 'master intermediate M1')
+    m1_blob = sha(sync_work, 'rev-parse', f'{sync_m1}:only-m1.txt')
+
+    (sync_work / 'only-m1.txt').unlink()
+    (sync_work / 'master-b.txt').write_text('base B content\n')
+    sync_base_b = commit(sync_work, 'master base B')
+
+    # Merge B into the PR -> H (exact #2928 shape)
+    git(sync_work, 'checkout', '-q', 'feat/sync-2928')
+    git(sync_work, *IDENT, 'merge', '-q', '--no-ff', '-m', 'Merge master B into PR', sync_base_b)
+    sync_head = sha(sync_work, 'rev-parse', 'HEAD')
+
+    # Also a post-sync PR commit on top of the merge (P1 -> P2 -> H -> P3)
+    git(sync_work, 'checkout', '-q', '-b', 'feat/sync-2929', sync_head)
+    (sync_work / 'pr-after-sync.txt').write_text('after sync\n')
+    sync_after_head = commit(sync_work, 'PR commit after sync')
+
+    # Double-sync PR (unsupported: S1 has mixed parents P1 in-range and B1 excluded)
+    git(sync_work, 'checkout', '-q', '-b', 'feat/double-sync-2930', sync_fork_a)
+    (sync_work / 'only-fork.txt').unlink()
+    (sync_work / 'dbl1.txt').write_text('dbl1\n')
+    commit(sync_work, 'double sync P1')
+    git(sync_work, *IDENT, 'merge', '-q', '--no-ff', '-m', 'first sync M1', sync_m1)
+    (sync_work / 'dbl2.txt').write_text('dbl2\n')
+    commit(sync_work, 'double sync P2')
+    git(sync_work, *IDENT, 'merge', '-q', '--no-ff', '-m', 'second sync B', sync_base_b)
+    double_sync_head = sha(sync_work, 'rev-parse', 'HEAD')
+
+    # Master advances again after B -> M2
+    git(sync_work, 'checkout', '-q', 'master')
+    (sync_work / 'only-newer-master.txt').write_text('must-not-export-newer-M2\n')
+    sync_master_tip = commit(sync_work, 'master advances M2')
+    m2_blob = sha(sync_work, 'rev-parse', f'{sync_master_tip}:only-newer-master.txt')
+
+    # Verify the fixture reproduces the exact boundary shape: unique merge base B, boundary {A, B}.
+    assert sha(sync_work, 'merge-base', '--all', 'master', sync_head).split() == [sync_base_b]
+    raw_boundary = {
+        line[1:] for line in git(sync_work, 'rev-list', '--boundary', sync_head, '^' + sync_base_b).decode().splitlines()
+        if line.startswith('-')
+    }
+    assert raw_boundary == {sync_fork_a, sync_base_b}
+
+    sync_bare = root / 'sync.git'
+    publish_bare(sync_work, sync_bare)
+    git(sync_bare, 'update-ref', 'refs/pull/2928/head', sync_head)
+    git(sync_bare, 'update-ref', 'refs/pull/2929/head', sync_after_head)
+    git(sync_bare, 'update-ref', 'refs/pull/2930/head', double_sync_head)
+
+    sync_repo = 'voltagecloud/sync-fixture'
+    Local.remotes[sync_repo] = sync_bare
+
+    def sync_pr_record(number, head_sha, head_ref):
+        return dict(
+            state='open', draft=False, merged=False, number=number,
+            user={'id': 99},
+            base={'ref': 'master', 'sha': sync_base_b, 'repo': {'full_name': sync_repo}},
+            head={'sha': head_sha, 'ref': head_ref, 'repo': {'full_name': sync_repo}},
+        )
+
+    Local.prs[(sync_repo, 2928)] = sync_pr_record(2928, sync_head, 'feat/sync-2928')
+    Local.prs[(sync_repo, 2929)] = sync_pr_record(2929, sync_after_head, 'feat/sync-2929')
+    Local.prs[(sync_repo, 2930)] = sync_pr_record(2930, double_sync_head, 'feat/double-sync-2930')
+
+    def make_sync(name, **settings):
+        private = root / ('private-sync-' + name)
+        private.mkdir()
+        base = dict(expires=int(time.time()) + 3600, repository=sync_repo, base='master',
+                    branch='order-up/pa-2928-2928', token='default-tok',
+                    identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=ft_key.read_text()))
+        f = Local(private, dict(base, **settings))
+        f.url = sync_bare.as_uri()
+        f.remote = sync_bare
+        return f
+
+    sync_forge = make_sync('main')
+
+    # Real pack + materialization round trip via CLI socket for #2928.
+    pr2928_dir = root / 'sync-2928'
+    r2928 = json.loads(run_cli('source-pr', '2928', str(pr2928_dir), '--expected-sha', sync_head, forge=sync_forge))
+    assert r2928['repository'] == sync_repo and r2928['number'] == 2928
+    assert r2928['head'] == sync_head and r2928['merge_base'] == sync_base_b
+    assert r2928['base_commit'] == sync_master_tip and r2928['commits'] == 3
+    assert r2928['shallow'] == [sync_base_b, sync_p1]
+    assert sha(pr2928_dir, 'rev-parse', 'HEAD') == sync_head
+    assert sha(pr2928_dir, 'rev-parse', 'refs/source/merge-base') == sync_base_b
+    assert sha(pr2928_dir, 'rev-list', '--count', 'refs/source/head', '^refs/source/merge-base') == '3'
+    assert sha(pr2928_dir, 'rev-list', '--count', '--all') == '4'
+    assert not git(pr2928_dir, 'remote')
+    assert sha(pr2928_dir, 'config', 'core.hooksPath') == '/dev/null'
+    # Strict fsck on materialized shallow repo must pass cleanly.
+    git(pr2928_dir, 'fsck', '--full', '--strict')
+
+    # Inspect the exact unpacked object set: ONLY PR commits + verified merge base;
+    # NO older history O, older fork A, intermediate M1, newer master M2, or their exclusive blobs/trees.
+    all_objects = {}
+    for line in git(pr2928_dir, 'cat-file', '--batch-check=%(objecttype) %(objectname)', '--batch-all-objects').decode().splitlines():
+        otype, oid = line.split()
+        all_objects[oid] = otype
+    packed_commits = {oid for oid, otype in all_objects.items() if otype == 'commit'}
+    assert packed_commits == {sync_head, sync_p2, sync_p1, sync_base_b}
+    for excluded_oid in (
+        sync_older, sync_fork_a, sync_m1, sync_master_tip,
+        older_blob, fork_blob, m1_blob, m2_blob,
+        sha(sync_bare, 'rev-parse', sync_older + '^{tree}'),
+        sha(sync_bare, 'rev-parse', sync_fork_a + '^{tree}'),
+        sha(sync_bare, 'rev-parse', sync_m1 + '^{tree}'),
+        sha(sync_bare, 'rev-parse', sync_master_tip + '^{tree}'),
+    ):
+        assert excluded_oid not in all_objects, f'excluded object leaked into pack: {excluded_oid}'
+    # Source objects never entered the signing repo.
+    for oid in (sync_head, sync_p1, sync_p2, sync_base_b, sync_fork_a):
+        assert subprocess.run(['git', '-C', str(sync_forge.root), 'cat-file', '-e', oid],
+                              stderr=subprocess.DEVNULL).returncode
+
+    # Diff parity with full-graph three-dot diff, binary bytes, and clean application onto newer master M2.
+    diff2928 = git(pr2928_dir, 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
+                   'refs/source/merge-base', 'refs/source/head')
+    assert hashlib.sha256(diff2928).hexdigest() == r2928['diff_sha256'] and len(diff2928) == r2928['diff_bytes']
+    assert git(sync_bare, 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
+               sync_master_tip + '...' + sync_head) == diff2928
+    apply_sync = root / 'sync-apply-master'
+    git(root, 'clone', '-q', '--branch', 'master', str(sync_bare), str(apply_sync))
+    subprocess.run(['git', '-C', str(apply_sync), 'apply', '--binary', '--index', '-'], input=diff2928, check=True)
+    assert (apply_sync / 'only-newer-master.txt').read_text() == 'must-not-export-newer-M2\n'
+    assert (apply_sync / 'pr-feature.txt').read_text() == 'pr commit 1\npr commit 2\n'
+    assert (apply_sync / 'pr-binary.bin').read_bytes() == b'\x00\xff\x10\x20' * 128
+
+    # Post-sync PR commit (P1 -> P2 -> H -> P3) also works with exact commit set and shallow cuts.
+    pr2929_dir = root / 'sync-2929'
+    r2929 = json.loads(run_cli('source-pr', '2929', str(pr2929_dir), '--expected-sha', sync_after_head, forge=sync_forge))
+    assert r2929['commits'] == 4 and r2929['shallow'] == [sync_base_b, sync_p1]
+    assert sha(pr2929_dir, 'rev-list', '--count', '--all') == '5'
+    git(pr2929_dir, 'fsck', '--full', '--strict')
+
+    # Drift rejection on synced PR: wrong expected-sha and head movement after pin both fail closed.
+    refused(run_cli, 'source-pr', '2928', str(root / 'sync-2928-bad-sha'),
+            '--expected-sha', sync_after_head, forge=sync_forge)
+    saved_2928 = Local.prs[(sync_repo, 2928)]
+    Local.prs[(sync_repo, 2928)] = dict(saved_2928, head=dict(saved_2928['head'], sha=sync_after_head))
+    try:
+        refused(run_cli, 'source-pr', '2928', str(root / 'sync-2928-drifted'), forge=sync_forge)
+    finally:
+        Local.prs[(sync_repo, 2928)] = saved_2928
+    assert not (root / 'sync-2928-drifted').exists()
+
+    # Double-sync PR (mixed-parent merge S1 with in-range P1 and excluded older base M1) fails closed.
+    try:
+        run_cli('source-pr', '2930', str(root / 'sync-2930'), forge=sync_forge)
+    except Refused as error:
+        assert 'unsupported pull request history' in str(error)
+    else:
+        raise AssertionError('mixed-parent double-sync history accepted')
+    assert not (root / 'sync-2930').exists()
+
+    # Bounds on synced PR: commit cap and boundary byte cap fail closed.
+    bounded_sync = make_sync('bounds')
+    with patch.dict(Forge._pack_pull.__globals__, {'MAX_SOURCE_COMMITS': 2}):
+        refused(bounded_sync.dispatch, {'action': 'source_pr', 'number': 2928}, b'', tempfile.TemporaryFile())
+    with patch.dict(Forge._pack_pull.__globals__, {'MAX_BOUNDARY_BYTES': 120}):
+        refused(bounded_sync.dispatch, {'action': 'source_pr', 'number': 2928}, b'', tempfile.TemporaryFile())
+
+    # Client-side shallow verification refuses missing merge_base, empty, duplicate, or oversized shallow lists.
+    sync_pack = tempfile.TemporaryFile()
+    sync_info = make_sync('client-tamper').dispatch({'action': 'source_pr', 'number': 2928}, b'', sync_pack)
+    for bad_shallow in ([], [sync_p1], [sync_base_b, sync_base_b], ['a' * 40] * (lib['MAX_SOURCE_COMMITS'] + 2)):
+        sync_pack.seek(0)
+        refused(install_source, root / 'bad-shallow', dict(sync_info, shallow=bad_shallow), sync_pack)
+        assert not (root / 'bad-shallow').exists()
+
+    # Deep base-branch sync where initial fork A is a root commit and master advanced > 64 commits to B:
+    # covered() must deepen past 64 instead of leaking root A into the PR range, and fail closed if
+    # SOURCE_DEPTHS is capped at (64,).
+    deep_sync = root / 'deep-sync-work'
+    deep_sync.mkdir()
+    git(deep_sync, 'init', '-q', '-b', 'master')
+    (deep_sync / 'root.txt').write_text('root A\n')
+    ds_root_a = commit(deep_sync, 'root fork A')
+    git(deep_sync, 'checkout', '-q', '-b', 'feat/deep-sync')
+    (deep_sync / 'pr.txt').write_text('pr1\n')
+    ds_p1 = commit(deep_sync, 'ds P1')
+    (deep_sync / 'pr.txt').write_text('pr2\n')
+    ds_p2 = commit(deep_sync, 'ds P2')
+    git(deep_sync, 'checkout', '-q', 'master')
+    for i in range(70):
+        (deep_sync / 'm.txt').write_text(f'm{i}\n')
+        commit(deep_sync, f'master {i}')
+    ds_base_b = sha(deep_sync, 'rev-parse', 'HEAD')
+    git(deep_sync, 'checkout', '-q', 'feat/deep-sync')
+    git(deep_sync, *IDENT, 'merge', '-q', '--no-ff', '-m', 'sync B', ds_base_b)
+    ds_head = sha(deep_sync, 'rev-parse', 'HEAD')
+    git(deep_sync, 'checkout', '-q', 'master')
+    (deep_sync / 'after.txt').write_text('after B\n')
+    commit(deep_sync, 'master after B')
+    ds_bare = root / 'deep-sync.git'
+    publish_bare(deep_sync, ds_bare)
+    git(ds_bare, 'update-ref', 'refs/pull/2931/head', ds_head)
+    ds_repo = 'voltagecloud/deep-sync'
+    Local.remotes[ds_repo] = ds_bare
+    Local.prs[(ds_repo, 2931)] = dict(
+        state='open', draft=False, merged=False, number=2931, user={'id': 99},
+        base={'ref': 'master', 'sha': ds_base_b, 'repo': {'full_name': ds_repo}},
+        head={'sha': ds_head, 'ref': 'feat/deep-sync', 'repo': {'full_name': ds_repo}},
+    )
+    ds_priv = root / 'private-ds'
+    ds_priv.mkdir()
+    ds_forge = Local(ds_priv, dict(
+        expires=int(time.time()) + 3600, repository=ds_repo, base='master',
+        branch='order-up/pa-2931-2931', token='default-tok',
+        identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=ft_key.read_text())))
+    ds_forge.url, ds_forge.remote = ds_bare.as_uri(), ds_bare
+    # Capped at depth 64: cannot prove root A is an ancestor of B -> must fail closed.
+    with patch.dict(Forge._pack_pull.__globals__, {'SOURCE_DEPTHS': (64,)}):
+        refused(run_cli, 'source-pr', '2931', str(root / 'ds-short'), forge=ds_forge)
+    assert not (root / 'ds-short').exists()
+    # Full depth ladder (64 -> 512): deepens, proves A < B, exports ONLY {ds_head, ds_p2, ds_p1, ds_base_b}.
+    ds_out = root / 'ds-ok'
+    r2931 = json.loads(run_cli('source-pr', '2931', str(ds_out), '--expected-sha', ds_head, forge=ds_forge))
+    assert r2931['merge_base'] == ds_base_b and r2931['commits'] == 3 and r2931['shallow'] == [ds_base_b, ds_p1]
+    assert subprocess.run(['git', '-C', str(ds_out), 'cat-file', '-e', ds_root_a],
+                          stderr=subprocess.DEVNULL).returncode
+    git(ds_out, 'fsck', '--full', '--strict')
+
+    # Ambiguous merge base via source-pr fails closed.
+    cc_priv = root / 'private-cc-spr'
+    cc_priv.mkdir()
+    cc_spr = Local(cc_priv, dict(
+        expires=int(time.time()) + 3600, repository='org/cc', base='master',
+        branch='order-up/pa-cc-cc', token='default-tok',
+        identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=ft_key.read_text())))
+    cc_spr.url, cc_spr.remote = Local.remotes['org/cc'].as_uri(), Local.remotes['org/cc']
+    refused(run_cli, 'source-pr', '7', str(root / 'cc-spr-out'), forge=cc_spr)
+    assert not (root / 'cc-spr-out').exists()
+
     server.close()
     print('PASS: read-only source snapshots, pinned PR import, three-dot PR equivalence, default deny, scope, bounds and publication isolation')
