@@ -46,6 +46,7 @@ Order Up jobs differ.
 | Document | Covers |
 |---|---|
 | [order-up.md](order-up.md) | The Order Up target, direct job control and telemetry, and verification stages |
+| [workflow-draft-publisher.md](workflow-draft-publisher.md) | Authenticated HTTP contract for the isolated trusted workflow draft publisher (`POST /v1/workflow-proposals/publish`) |
 | [GHOST-KITCHEN-WORK-AGENTS.md](GHOST-KITCHEN-WORK-AGENTS.md) | Starting worker tasks in a fresh checkout |
 
 ## Design records in `voltage/`
