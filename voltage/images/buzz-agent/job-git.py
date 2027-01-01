@@ -568,7 +568,11 @@ class Forge:
                 if not edge:
                     return True
                 stdin = ''.join(item + '\n' for item in edge) + '^' + merge_base + '\n'
-                return not g('rev-list', '--max-count=1', '--stdin', data=stdin.encode())
+                if g('rev-list', '--max-count=1', '--stdin', data=stdin.encode()):
+                    return False
+                # While base ancestry is truncated, an apparent root commit in the PR range
+                # could be an older base ancestor whose link to merge_base was cut off.
+                return not g('rev-list', '--max-parents=0', '--max-count=1', 'refs/snapshot/head', '^' + merge_base)
 
             g('init', '--bare', '--quiet')
             for name, value in [('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),
@@ -603,19 +607,58 @@ class Forge:
                   and (compare.get('base_commit') or {}).get('sha') == tip,
                   'merge base could not be verified or base moved')
             with tempfile.TemporaryFile() as ranged:
-                self.git('rev-list', '--boundary', f'--max-count={MAX_SOURCE_COMMITS + 1}', 'refs/snapshot/head',
-                         '^' + merge_base, cwd=work, output=ranged, limit=MAX_BOUNDARY_BYTES)
+                self.git('rev-list', '--parents', '--boundary', f'--max-count={MAX_SOURCE_COMMITS + 1}',
+                         'refs/snapshot/head', '^' + merge_base, cwd=work, output=ranged,
+                         limit=MAX_BOUNDARY_BYTES)
                 ranged.seek(0)
                 listing = ranged.read(MAX_BOUNDARY_BYTES + 1)
             check(len(listing) <= MAX_BOUNDARY_BYTES, 'unsupported pull request history')
-            listing = listing.decode('ascii', 'strict').split()
-            commits = [item for item in listing if not item.startswith('-')]
-            check({item[1:] for item in listing if item.startswith('-')} == {merge_base}
-                  and 0 < len(commits) <= MAX_SOURCE_COMMITS, 'unsupported pull request history')
-            # Always cut at the merge base. Its older ancestry is never shipped.
-            shallow = [merge_base]
+            commit_parents = {}
+            boundary = set()
+            for raw_line in listing.decode('ascii', 'strict').splitlines():
+                parts = raw_line.split()
+                check(parts, 'unsupported pull request history')
+                first = parts[0]
+                if first.startswith('-'):
+                    oid = first[1:]
+                    check(re.fullmatch(OID, oid) and all(re.fullmatch(OID, p) for p in parts[1:]),
+                          'unsupported pull request history')
+                    boundary.add(oid)
+                else:
+                    check(re.fullmatch(OID, first) and all(re.fullmatch(OID, p) for p in parts[1:])
+                          and first not in commit_parents, 'unsupported pull request history')
+                    commit_parents[first] = parts[1:]
+            check(0 < len(commit_parents) <= MAX_SOURCE_COMMITS and len(boundary) <= MAX_BOUNDARY
+                  and merge_base in boundary and head_sha in commit_parents,
+                  'unsupported pull request history')
+            allowed = set(commit_parents) | {merge_base}
+            extra_shallow = set()
+            for oid, parents in commit_parents.items():
+                out_of_range = [p for p in parents if p not in allowed]
+                if not out_of_range:
+                    continue
+                # Ordinary base-branch syncs leave fork-root PR commits whose parent(s) are
+                # older boundary ancestors of merge_base. Because .git/shallow drops all
+                # parents of a listed commit, only commits whose parents are all excluded
+                # boundary commits can be cut without losing in-range PR ancestry or
+                # exporting older base commits; mixed-parent commits fail closed.
+                check(all(p in boundary for p in out_of_range) and len(out_of_range) == len(parents),
+                      'unsupported pull request history')
+                extra_shallow.add(oid)
+            # Always cut at the merge base and any fork-root PR commits. Older ancestry is never shipped.
+            shallow = [merge_base, *sorted(extra_shallow)]
+            check(len(shallow) <= MAX_SOURCE_COMMITS + 1, 'unsupported pull request history')
             # Pack only the PR range and its merge base, with no older history.
             (work / 'shallow').write_text(''.join(item + '\n' for item in shallow))
+            try:
+                g('merge-base', '--is-ancestor', merge_base, head_sha)
+            except Refused:
+                raise Refused('unsupported pull request history') from None
+            packed_commits = g('rev-list', f'--max-count={MAX_SOURCE_COMMITS + 2}',
+                               head_sha, merge_base).decode('ascii', 'strict').split()
+            check(len(packed_commits) == len(commit_parents) + 1 and set(packed_commits) == allowed
+                  and g('rev-list', '--count', head_sha, '^' + merge_base).decode().strip() == str(len(commit_parents)),
+                  'unsupported pull request history')
             with tempfile.TemporaryFile() as diff:
                 g('diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
                   merge_base, head_sha, output=diff)
@@ -625,7 +668,7 @@ class Forge:
                 for block in iter(lambda: diff.read(262144), b''):
                     digest.update(block)
             info = dict(repository=repo, kind='pull', number=number, head=head_sha, base=base_ref,
-                        base_commit=tip, merge_base=merge_base, commits=len(commits),
+                        base_commit=tip, merge_base=merge_base, commits=len(commit_parents),
                         tree=g('rev-parse', head_sha + '^{tree}').decode().strip(),
                         merge_base_tree=g('rev-parse', merge_base + '^{tree}').decode().strip(),
                         diff_sha256=digest.hexdigest(), diff_bytes=size, shallow=shallow)
@@ -1696,8 +1739,14 @@ def check_tree(listing):
 
 def install_source(path, info, stream):
     """Materialize a verified read-only snapshot. Nothing here can publish."""
+    shallow = info.get('shallow')
     check(re.fullmatch(OID, info.get('tree', '')) and info.get('kind') in ('commit', 'pull')
-          and all(re.fullmatch(OID, item) for item in info['shallow']), 'invalid source response')
+          and isinstance(shallow, list) and 0 < len(shallow) <= MAX_SOURCE_COMMITS + 1
+          and len(set(shallow)) == len(shallow)
+          and all(isinstance(item, str) and re.fullmatch(OID, item) for item in shallow)
+          and (info['kind'] != 'pull' or (re.fullmatch(OID, info.get('merge_base', ''))
+                                          and info['merge_base'] in shallow)),
+          'invalid source response')
     parent = path.resolve().parent
     check(parent.is_dir(), 'target directory parent is missing')
     inside = subprocess.run(['git', '-C', str(parent), 'rev-parse', '--is-inside-work-tree'],
@@ -1739,8 +1788,10 @@ def materialize_source(path, info, stream):
         check_tree(listing.read(MAX_TREE_LISTING + 1))
     if info['kind'] == 'pull':
         base = info['merge_base']
-        check(re.fullmatch(OID, base) and git('rev-parse', base + '^{tree}').decode().strip() == info['merge_base_tree']
-              and git('rev-list', '--count', head, '^' + base).decode().strip() == str(info['commits']),
+        check(re.fullmatch(OID, base) and base in info['shallow']
+              and git('rev-parse', base + '^{tree}').decode().strip() == info['merge_base_tree']
+              and git('rev-list', '--count', head, '^' + base).decode().strip() == str(info['commits'])
+              and git('rev-list', '--count', head, base).decode().strip() == str(info['commits'] + 1),
               'source verification failed')
         execute(['git', 'merge-base', '--is-ancestor', base, head], env, path)
         git('update-ref', 'refs/source/merge-base', base)
