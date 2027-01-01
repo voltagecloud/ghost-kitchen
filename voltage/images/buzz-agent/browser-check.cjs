@@ -5,11 +5,21 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const https = require('node:https');
 const { once } = require('node:events');
+
+const BUNDLED_BROWSERS_PATH = '/opt/playwright-browsers';
+// Pin the trusted bundled Playwright runtime to its root-owned pre-installed
+// browsers before Playwright loads and caches its registry, even if the shell
+// left PLAYWRIGHT_BROWSERS_PATH unset or spoofed.
+process.env.PLAYWRIGHT_BROWSERS_PATH = BUNDLED_BROWSERS_PATH;
 const { chromium } = require('/opt/playwright/node_modules/playwright');
 
 async function check() {
   assert.notEqual(process.getuid(), 0, 'run as the session user');
   assert.notEqual(process.env.PLAYWRIGHT_NO_SANDBOX, '1', 'sandbox disabled by environment');
+  assert.ok(
+    chromium.executablePath().startsWith(`${BUNDLED_BROWSERS_PATH}/`),
+    `bundled Chromium must resolve under ${BUNDLED_BROWSERS_PATH}`
+  );
   const [, , dir = 'packages/web/.etc', screenshot] = process.argv;
   const server = https.createServer({
     cert: fs.readFileSync(`${dir}/localhost.crt`),

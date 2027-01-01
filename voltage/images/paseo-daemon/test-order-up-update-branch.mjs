@@ -394,9 +394,12 @@ test("updateBranchResult rejects malformed, mismatched, and contradictory bodies
   }
 });
 
-test("tools.mjs end-to-end validates update_branch over stubbed transport without retries or leaking errors, preserving other actions", async () => {
+test("tools.mjs end-to-end validates update_branch and close_pr over stubbed transport without retries or leaking errors, preserving other actions", async () => {
   const requests = [];
-  let nextUpdateReply = { status: 200, body: JSON.stringify(validUpdated()) };
+  const redirectedRequests = [];
+  const redirectSentinelPath = "/api/v1/close-pr-redirect-sentinel";
+  let runStage = "pr_open";
+  let nextReply = { status: 200, body: JSON.stringify(validUpdated()) };
 
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -410,15 +413,43 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         headers: req.headers,
         body,
       });
+      if (req.url === redirectSentinelPath) {
+        redirectedRequests.push({ method: req.method, url: req.url, headers: req.headers, body });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, sentinel: true }));
+        return;
+      }
+      if (req.method === "GET" && req.url === `/api/v1/runs/${runId}/pr-status`) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: runId, head, stage: runStage }));
+        return;
+      }
       if (req.method === "GET" && req.url === `/api/v1/runs/${runId}`) {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ run: { id: runId, head, stage: "pr_open" } }));
+        res.end(JSON.stringify({ run: { id: runId, head, stage: runStage } }));
         return;
       }
       if (req.method === "POST" && req.url === "/api/v1/rpc") {
-        if (body?.action === "update_branch") {
-          res.writeHead(nextUpdateReply.status, { "Content-Type": "application/json" });
-          res.end(nextUpdateReply.body);
+        if (body?.action === "update_branch" || body?.action === "close_pr") {
+          if (nextReply.disconnect) return res.destroy();
+          if (nextReply.partialBody !== undefined) {
+            const { socket } = req;
+            const partial = nextReply.partialBody;
+            const headers = { "Content-Type": "application/json" };
+            if (nextReply.chunked) {
+              headers["Transfer-Encoding"] = "chunked";
+            } else {
+              headers["Content-Length"] = String(Buffer.byteLength(partial) + 64);
+            }
+            res.writeHead(nextReply.status ?? 200, headers);
+            res.write(partial, () => socket.end());
+            return;
+          }
+          res.writeHead(nextReply.status, {
+            "Content-Type": "application/json",
+            ...(nextReply.headers ?? {}),
+          });
+          res.end(nextReply.body);
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -441,6 +472,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
       async ({ callTool }) => {
         const res = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(res.isError, true);
+        assert.equal((await callTool("order_up_write", "close_pr", [runId, head])).isError, true);
         assert.equal(requests.length, 0);
       },
     );
@@ -454,7 +486,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
       },
       async ({ callTool }) => {
         // 1. Valid updated response
-        nextUpdateReply = {
+        nextReply = {
           status: 200,
           body: JSON.stringify({ ...validUpdated({ is_draft: true }), untrusted_extra: "drop-me" }),
         };
@@ -468,21 +500,21 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         assert.deepEqual(requests[0].body, { action: "update_branch", run_id: runId, head });
 
         // 2. Valid up_to_date response
-        nextUpdateReply = { status: 200, body: JSON.stringify(validUpToDate({ is_draft: false })) };
+        nextReply = { status: 200, body: JSON.stringify(validUpToDate({ is_draft: false })) };
         const upToDateRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(upToDateRes.isError, undefined);
         assert.deepEqual(JSON.parse(upToDateRes.content[0].text), expectedUpToDate({ is_draft: false }));
         assert.equal(requests.length, 2);
 
         // 3. HTTP 200 pending fails closed with no retry
-        nextUpdateReply = { status: 200, body: JSON.stringify(validPending()) };
+        nextReply = { status: 200, body: JSON.stringify(validPending()) };
         const pendingRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(pendingRes.isError, true);
         assert.match(pendingRes.content[0].text, /pending confirmation/);
         assert.equal(requests.length, 3);
 
         // 4. Bare HTTP 202 fails closed with no retry and no raw body leakage
-        nextUpdateReply = { status: 202, body: '{"message":"ACCEPTED_RAW_SECRET"}' };
+        nextReply = { status: 202, body: '{"message":"ACCEPTED_RAW_SECRET"}' };
         const acceptedRes = await callTool("order_up_write", "update_branch", [runId, head]);
         assert.equal(acceptedRes.isError, true);
         assert.match(acceptedRes.content[0].text, /unconfirmed HTTP 202/);
@@ -492,7 +524,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
         // 5. HTTP 403/500 refusals fail closed with no retry and no raw error body leakage
         for (const code of [403, 409, 500]) {
           const before = requests.length;
-          nextUpdateReply = { status: code, body: JSON.stringify({ error: `SECRET_REFUSAL_${code}`, token: apiToken }) };
+          nextReply = { status: code, body: JSON.stringify({ error: `SECRET_REFUSAL_${code}`, token: apiToken }) };
           const errRes = await callTool("order_up_write", "update_branch", [runId, head]);
           assert.equal(errRes.isError, true);
           assert.match(errRes.content[0].text, new RegExp(`HTTP ${code}`));
@@ -527,7 +559,7 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
           JSON.stringify(validUpToDate({ is_draft: false, draft: true, secret: "RAW_BODY_LEAK_DRAFT_UPTODATE" })),
         ]) {
           const before = requests.length;
-          nextUpdateReply = { status: 200, body: badBody };
+          nextReply = { status: 200, body: badBody };
           const badRes = await callTool("order_up_write", "update_branch", [runId, head]);
           assert.equal(badRes.isError, true, `expected error for ${badBody}`);
           assert.match(badRes.content[0].text, /Invalid Order Up update_branch response/);
@@ -537,12 +569,125 @@ test("tools.mjs end-to-end validates update_branch over stubbed transport withou
           assert.equal(requests.length, before + 1);
         }
 
+        const close = (args, text) => callTool("order_up_write", "close_pr", args, text);
+        const beforeClose = requests.length;
+        for (const args of [[], [runId], [runId, head, "force"], ["42", head],
+          [runId.toUpperCase(), head], ["00000000-0000-0000-0000-000000000000", head],
+          [runId, head.toUpperCase()], [runId, head.slice(1)], [runId, head + "a"]]) {
+          assert.equal((await close(args)).isError, true);
+        }
+        assert.equal((await close([runId, head], "")).isError, true);
+        assert.equal((await close([runId, head], '{"pr":42}')).isError, true);
+        assert.equal((await callTool("order_up_read", "close_pr", [runId, head])).isError, true);
+        assert.equal(requests.length, beforeClose);
+
+        // tee8z/order-up #389 includes PR metadata. Keep the tool output allowlisted.
+        const pr = { pr_url: "https://github.com/org/demo/pull/42", branch: "order-up/demo" };
+        const closed = { ok: true, action: "close_pr", run_id: runId, head,
+          confirmed: true, status: "closed", changed: true, merged: false };
+        for (const outcome of [closed, { ...closed, status: "already_closed", changed: false }]) {
+          nextReply = { status: 200, body: JSON.stringify({ ...pr, ...outcome }) };
+          const result = await close([runId, head]);
+          assert.equal(result.isError, undefined);
+          assert.deepEqual(JSON.parse(result.content[0].text), outcome);
+          const req = requests.at(-1);
+          assert.equal(req.method, "POST");
+          assert.equal(req.url, "/api/v1/rpc");
+          assert.deepEqual(req.body, { action: "close_pr", run_id: runId, head });
+          assert.equal(req.headers["x-order-up-origin-context"], originContext);
+          assert.equal(req.headers["x-order-up-origin-proof"], originProof);
+          assert.equal(req.headers["x-order-up-token"], apiToken);
+        }
+        assert.equal(requests.length, beforeClose + 2);
+        for (const reply of [
+          { disconnect: true }, { status: 200, body: "RAW_BODY_LEAK" },
+          { status: 200, body: '{"ok":true}' },
+          ...[202, 400, 403, 409, 500].map(status => ({ status, body: JSON.stringify({ ...pr, ...closed }) })),
+          ...[{ ok: false }, { run_id: otherRunId }, { head: newHead }, { action: "merge_pr" },
+            { status: "pending" }, { changed: false }, { status: "already_closed" },
+            { changed: undefined }, { changed: "true" }, { confirmed: false },
+            { confirmed: undefined }, { confirmed: "true" }, { merged: true },
+            { merged: undefined }, { closed: false }, { state: "open" }, { operation: "cancel" },
+            { error: "RAW_BODY_LEAK" }, { errors: [apiToken] }]
+            .map(fields => ({ status: 200, body: JSON.stringify({ ...pr, ...closed, ...fields }) })),
+        ]) {
+          nextReply = reply;
+          const before = requests.length;
+          const failed = await close([runId, head]);
+          assert.equal(failed.isError, true);
+          assert.match(failed.content[0].text, /unconfirmed.*run_pr/);
+          assert.doesNotMatch(failed.content[0].text, /RAW_BODY_LEAK|order-up-secret-token-test/);
+          assert.equal(requests.length, before + 1);
+        }
+
+        // HTTP 200 headers followed by a partial body and premature EOF must
+        // fail closed through boundedText's catch without retrying or leaking.
+        const partialLeak = `{"ok":true,"action":"close_pr","secret":"RAW_BODY_LEAK_PARTIAL","token":"${apiToken}"`;
+        for (const reply of [
+          { status: 200, partialBody: partialLeak, chunked: false },
+          { status: 200, partialBody: partialLeak, chunked: true },
+        ]) {
+          nextReply = reply;
+          const before = requests.length;
+          const failed = await close([runId, head]);
+          assert.equal(failed.isError, true);
+          assert.match(failed.content[0].text, /unconfirmed.*run_pr.*Do not repeat the write/);
+          assert.doesNotMatch(
+            failed.content[0].text,
+            /RAW_BODY_LEAK|order-up-secret-token-test|terminated|UND_ERR_SOCKET/,
+          );
+          assert.deepEqual(
+            requests.slice(before).map(req => [req.method, req.url, req.body]),
+            [["POST", "/api/v1/rpc", { action: "close_pr", run_id: runId, head }]],
+          );
+          assert.equal(redirectedRequests.length, 0);
+        }
+
+        // HTTP 307/308 redirects must fail closed without replaying POST to Location.
+        for (const status of [307, 308]) {
+          nextReply = {
+            status,
+            headers: { Location: redirectSentinelPath },
+            body: JSON.stringify({ error: `RAW_BODY_LEAK_REDIRECT_${status}`, token: apiToken }),
+          };
+          const before = requests.length;
+          const failed = await close([runId, head]);
+          assert.equal(failed.isError, true);
+          assert.match(failed.content[0].text, /unconfirmed.*run_pr.*Do not repeat the write/);
+          assert.doesNotMatch(
+            failed.content[0].text,
+            /RAW_BODY_LEAK|order-up-secret-token-test|close-pr-redirect-sentinel|redirect/i,
+          );
+          assert.deepEqual(
+            requests.slice(before).map(req => [req.method, req.url, req.body]),
+            [["POST", "/api/v1/rpc", { action: "close_pr", run_id: runId, head }]],
+          );
+          assert.equal(redirectedRequests.length, 0);
+        }
+
+        // A lost response can leave reconciliation pending. A read of the same
+        // head is not proof of closure, even after earlier successful calls.
+        const beforeFailure = requests.length;
+        nextReply = { disconnect: true };
+        const uncertain = await close([runId, head]);
+        assert.equal(uncertain.isError, true);
+        assert.match(uncertain.content[0].text, /unconfirmed.*Do not repeat the write/);
+        runStage = "pending";
+        const pending = await callTool("order_up_read", "run_pr", [runId]);
+        assert.equal(pending.isError, undefined);
+        assert.deepEqual(JSON.parse(pending.content[0].text), { id: runId, head, stage: "pending" });
+        assert.deepEqual(requests.slice(beforeFailure).map(req => [req.method, req.url, req.body]), [
+          ["POST", "/api/v1/rpc", { action: "close_pr", run_id: runId, head }],
+          ["GET", `/api/v1/runs/${runId}/pr-status`, null],
+        ]);
+        runStage = "pr_open";
+
         // 7. Other OrderUp read/write actions remain compatible
         const runPrRes = await callTool("order_up_read", "run_pr", [runId]);
         assert.equal(runPrRes.isError, undefined);
         assert.equal(JSON.parse(runPrRes.content[0].text).head, head);
 
-        for (const action of ["publish_pr", "merge_pr", "resume_pr"]) {
+        for (const action of ["publish_pr", "merge_pr", "resume_pr", "verify_pr"]) {
           const otherRes = await callTool("order_up_write", action, [runId, head]);
           assert.equal(otherRes.isError, undefined);
           assert.deepEqual(JSON.parse(otherRes.content[0].text), { ok: true, action });

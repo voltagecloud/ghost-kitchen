@@ -88,6 +88,32 @@ pub(crate) fn validate_repository(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+/// Controller-pinned pull request for an isolated read-only review job.
+///
+/// The PR head commit is verified server-side against GitHub before releasing
+/// any source pack; callers never supply a writable branch or signing lease.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPrPin {
+    /// Positive GitHub pull request number in the assigned repository.
+    pub number: u64,
+    /// Full lowercase 40-character hex commit SHA of the pinned review PR head.
+    pub expected_sha: String,
+}
+
+impl ReviewPrPin {
+    /// Validate that the PR number is a positive GitHub PR integer and
+    /// `expected_sha` is a full lowercase 40-hex commit SHA.
+    pub fn is_valid(&self) -> bool {
+        (1..10_000_000_000).contains(&self.number)
+            && self.expected_sha.len() == 40
+            && self
+                .expected_sha
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
 /// Signed `Op::JobBind` payload sent by a developer's configured job controller.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +132,10 @@ pub(crate) struct JobBindRequest {
     pub repository: Option<String>,
     #[serde(default)]
     pub parent_pr: Option<ParentPrPin>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub review_pr: Option<ReviewPrPin>,
 }
 
 fn default_isolated() -> bool {
@@ -134,6 +164,10 @@ struct StoredBinding {
     repository: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_pr: Option<ParentPrPin>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_pr: Option<ReviewPrPin>,
 }
 
 fn refused(code: &str, error: &str) -> Value {
@@ -282,10 +316,30 @@ async fn bind_inner(
     if let Some(parent_pr) = &request.parent_pr {
         if !request.isolated
             || request.allow_open_revision
+            || request.read_only
             || request.repository.is_none()
             || !parent_pr.is_valid()
         {
             return Err(refused("job_bind_invalid", "invalid parent_pr scope"));
+        }
+    }
+    if request.read_only
+        && (!request.isolated
+            || request.allow_open_revision
+            || request.parent_pr.is_some()
+            || request.repository.is_none())
+    {
+        return Err(refused("job_bind_invalid", "invalid read_only scope"));
+    }
+    if let Some(review_pr) = &request.review_pr {
+        if !request.read_only
+            || !request.isolated
+            || request.allow_open_revision
+            || request.parent_pr.is_some()
+            || request.repository.is_none()
+            || !review_pr.is_valid()
+        {
+            return Err(refused("job_bind_invalid", "invalid review_pr scope"));
         }
     }
     let grant = validate_grant(
@@ -327,6 +381,8 @@ async fn bind_inner(
                     && prev.allow_open_revision == request.allow_open_revision
                     && prev.repository == request.repository
                     && prev.parent_pr == request.parent_pr
+                    && prev.read_only == request.read_only
+                    && prev.review_pr == request.review_pr
                 {
                     let mut reply = json!({
                         "ok": true,
@@ -340,6 +396,12 @@ async fn bind_inner(
                     }
                     if let Some(parent_pr) = &prev.parent_pr {
                         reply["parent_pr"] = json!(parent_pr);
+                    }
+                    if prev.read_only {
+                        reply["read_only"] = json!(true);
+                    }
+                    if let Some(review_pr) = &prev.review_pr {
+                        reply["review_pr"] = json!(review_pr);
                     }
                     return Ok(reply);
                 }
@@ -371,6 +433,8 @@ async fn bind_inner(
         allow_open_revision: request.allow_open_revision,
         repository: request.repository.clone(),
         parent_pr: request.parent_pr.clone(),
+        read_only: request.read_only,
+        review_pr: request.review_pr.clone(),
     };
     save_binding_secret(
         manager.client(),
@@ -393,6 +457,12 @@ async fn bind_inner(
     }
     if let Some(parent_pr) = &request.parent_pr {
         reply["parent_pr"] = json!(parent_pr);
+    }
+    if request.read_only {
+        reply["read_only"] = json!(true);
+    }
+    if let Some(review_pr) = &request.review_pr {
+        reply["review_pr"] = json!(review_pr);
     }
     Ok(reply)
 }
@@ -571,7 +641,11 @@ pub(crate) async fn apply(
     };
     let (defaults, env) = managed.defaults_and_env_mut();
 
-    configure_usage(env, &stored.scope.kitchen);
+    if !stored.read_only {
+        configure_usage(env, &stored.scope.kitchen);
+    } else {
+        env.remove("BUZZ_JOB_EVENT_USAGE_ROLE");
+    }
     env.insert("BUZZ_JOB_EVENT_OWNER".into(), controller.to_hex());
     env.insert("BUZZ_JOB_EVENT_GRANT".into(), grant_json);
     env.insert("BUZZ_JOB_EVENT_SCOPE".into(), scope_json);
@@ -595,6 +669,7 @@ pub(crate) async fn apply(
     if let Some(parent_pr) = &stored.parent_pr {
         if !stored.isolated
             || stored.allow_open_revision
+            || stored.read_only
             || stored.repository.is_none()
             || !parent_pr.is_valid()
         {
@@ -606,6 +681,36 @@ pub(crate) async fn apply(
         let parent_json = serde_json::to_string(parent_pr)
             .map_err(|_| refused("job_bind_invalid", "could not serialize parent_pr"))?;
         env.insert("BUZZ_JOB_EVENT_PARENT_PR".into(), parent_json);
+    }
+    if stored.read_only {
+        if !stored.isolated
+            || stored.allow_open_revision
+            || stored.parent_pr.is_some()
+            || stored.repository.is_none()
+        {
+            return Err(refused(
+                "job_bind_invalid",
+                "stored job binding read_only scope is invalid",
+            ));
+        }
+        env.insert("BUZZ_JOB_EVENT_READ_ONLY".into(), "1".into());
+    }
+    if let Some(review_pr) = &stored.review_pr {
+        if !stored.read_only
+            || !stored.isolated
+            || stored.allow_open_revision
+            || stored.parent_pr.is_some()
+            || stored.repository.is_none()
+            || !review_pr.is_valid()
+        {
+            return Err(refused(
+                "job_bind_invalid",
+                "stored job binding review_pr is invalid",
+            ));
+        }
+        let review_json = serde_json::to_string(review_pr)
+            .map_err(|_| refused("job_bind_invalid", "could not serialize review_pr"))?;
+        env.insert("BUZZ_JOB_EVENT_REVIEW_PR".into(), review_json);
     }
 
     // Enable tool isolation and disable subagents per-launch so job observations
@@ -769,6 +874,8 @@ mod tests {
             allow_open_revision: false,
             repository: None,
             parent_pr: None,
+            read_only: false,
+            review_pr: None,
         };
         let claim = journal_pin(&test_dev, controller.public_key(), &bind_req_1, relay).unwrap();
 
@@ -1334,6 +1441,219 @@ mod tests {
                 json!({"number": 280, "expected_sha": expected_sha})
             );
             assert!(!env.contains_key("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn job_bind_enforces_read_only_review_scope_and_pr_pin() {
+        let mgr_keys = Keys::generate();
+        let owner = Keys::generate();
+        let controller = Keys::generate();
+        let agent = Keys::generate();
+        let now_ts = Timestamp::now();
+        let now = now_ts.as_secs();
+
+        let state = sandbox_fake::Shared::default();
+        let client = sandbox_fake::client(&state);
+        let cfg =
+            ManagerConfig::parse(&test_config(&owner, Some(&controller)).to_string()).unwrap();
+        let image = format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64));
+        let defaults: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "image": image,
+            "service_account": "agent-workspace",
+            "pod_options": {"active_deadline_seconds": 3600, "enable_subagents": true}
+        }))
+        .unwrap();
+        let manager = Manager::new(
+            mgr_keys.clone(),
+            cfg,
+            client.clone(),
+            crate::enroll::tests::offline(Default::default()),
+        )
+        .with_sandbox_defaults(defaults.clone());
+
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0xde; 32]);
+        let relay = "wss://relay.example.invalid";
+        let grant = ScopeGrant::sign(
+            &controller,
+            &agent.public_key(),
+            ("kitchen-1", "run-review-1", "session-1", "attempt-1"),
+            &["frontend-turbo"],
+            now + 3600,
+        )
+        .unwrap();
+        let scope = grant.ids_for("frontend-turbo").unwrap();
+        let grant_tag = grant.to_tag().unwrap().to_vec();
+        let expected_sha = "fdba639bda96b0c1437da623a25c7f5eba4db8b9";
+
+        let valid_payload = json!({
+            "agent": agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root.to_hex(),
+            "relay_url": relay,
+            "scope": scope,
+            "grant_tag": grant_tag,
+            "isolated": true,
+            "read_only": true,
+            "repository": "voltagecloud/frontend-turbo",
+            "review_pr": {
+                "number": 2928,
+                "expected_sha": expected_sha,
+            }
+        });
+
+        let mut bad_non_isolated = valid_payload.clone();
+        bad_non_isolated["isolated"] = json!(false);
+        let mut bad_open_rev = valid_payload.clone();
+        bad_open_rev["allow_open_revision"] = json!(true);
+        let mut bad_no_repo = valid_payload.clone();
+        bad_no_repo.as_object_mut().unwrap().remove("repository");
+        let mut bad_parent = valid_payload.clone();
+        bad_parent["parent_pr"] = json!({"number": 2927, "expected_sha": expected_sha});
+        let mut bad_pr_without_ro = valid_payload.clone();
+        bad_pr_without_ro["read_only"] = json!(false);
+        let mut bad_num = valid_payload.clone();
+        bad_num["review_pr"]["number"] = json!(0);
+        let mut bad_upper = valid_payload.clone();
+        bad_upper["review_pr"]["expected_sha"] = json!(expected_sha.to_uppercase());
+        let mut bad_short = valid_payload.clone();
+        bad_short["review_pr"]["expected_sha"] = json!("a".repeat(39));
+
+        for (idx, bad) in [
+            bad_non_isolated,
+            bad_open_rev,
+            bad_no_repo,
+            bad_parent,
+            bad_pr_without_ro,
+            bad_num,
+            bad_upper,
+            bad_short,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ev = build_request(
+                &controller,
+                &mgr_keys.public_key(),
+                None,
+                &Envelope::new(Op::JobBind, format!("req-ro-bad-{idx}"), bad),
+                now_ts,
+            )
+            .unwrap();
+            let reply = match manager.admit(&ev, now_ts) {
+                Admission::Done { response, .. } => response,
+                Admission::Start { job, .. } => job.work.run(&manager).await,
+                Admission::Ignore { .. } | Admission::Joined { .. } => {
+                    panic!("unexpected admission for case {idx}")
+                }
+            };
+            assert_eq!(
+                reply["ok"], false,
+                "expected refusal for case {idx}: {reply}"
+            );
+            assert_eq!(reply["code"], "job_bind_invalid");
+        }
+
+        // Valid bind succeeds and is idempotent.
+        for req_id in ["req-ro-1", "req-ro-2"] {
+            let ev = build_request(
+                &controller,
+                &mgr_keys.public_key(),
+                None,
+                &Envelope::new(Op::JobBind, req_id, valid_payload.clone()),
+                now_ts,
+            )
+            .unwrap();
+            let Admission::Start { job, .. } = manager.admit(&ev, now_ts) else {
+                panic!("expected admit");
+            };
+            let reply = job.work.run(&manager).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["read_only"], true);
+            assert_eq!(
+                reply["review_pr"],
+                json!({"number": 2928, "expected_sha": expected_sha})
+            );
+        }
+
+        // Conflicting review_pr on the same thread returns job_binding_conflict.
+        let mut conflict = valid_payload.clone();
+        conflict["review_pr"]["number"] = json!(2929);
+        let ev_conflict = build_request(
+            &controller,
+            &mgr_keys.public_key(),
+            None,
+            &Envelope::new(Op::JobBind, "req-ro-conflict", conflict),
+            now_ts,
+        )
+        .unwrap();
+        let Admission::Start { job, .. } = manager.admit(&ev_conflict, now_ts) else {
+            panic!("expected admit");
+        };
+        let conflict_reply = job.work.run(&manager).await;
+        assert_eq!(conflict_reply["code"], "job_binding_conflict");
+
+        let developer = Developer {
+            id: "dev".into(),
+            owner: owner.public_key(),
+            namespace: "agent-ns-dev".into(),
+            profile_secret_arn: "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf".into(),
+            region: "us-west-2".into(),
+            deny_only: None,
+            job_controller: Some(controller.public_key()),
+        };
+        let deploy_req: Request = serde_json::from_value(json!({
+            "op": "deploy",
+            "agent": {
+                "relay_url": relay,
+                "private_key_nsec": agent.secret_key().to_bech32().unwrap(),
+                "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap(),
+                "launch": { "owner_pubkey": owner.public_key().to_hex(), "env": {} }
+            },
+            "provider_config": {
+                "sandbox": {
+                    "channel_id": channel_id.to_string(),
+                    "thread_root": thread_root.to_hex()
+                }
+            }
+        }))
+        .unwrap();
+        let mut target = Target::Managed {
+            client: client.clone(),
+            namespace: "agent-ns-dev".into(),
+            agent: agent.public_key(),
+            owner: owner.public_key(),
+            defaults,
+            env: BTreeMap::from([
+                ("BUZZ_DEVELOPER_ID".into(), "dev".into()),
+                ("BUZZ_JOB_EVENT_USAGE_ROLE".into(), "implement".into()),
+            ]),
+            gate: None,
+        };
+        apply(&developer, &deploy_req, &mut target).await.unwrap();
+        if let Target::Managed { env, defaults, .. } = target {
+            assert_eq!(
+                env.get("BUZZ_JOB_EVENT_READ_ONLY").map(String::as_str),
+                Some("1")
+            );
+            assert_eq!(
+                env.get("BUZZ_JOB_EVENT_ISOLATED").map(String::as_str),
+                Some("1")
+            );
+            assert_eq!(
+                env.get("BUZZ_JOB_EVENT_REPOSITORY").map(String::as_str),
+                Some("voltagecloud/frontend-turbo")
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(env.get("BUZZ_JOB_EVENT_REVIEW_PR").unwrap())
+                    .unwrap(),
+                json!({"number": 2928, "expected_sha": expected_sha})
+            );
+            assert!(!env.contains_key("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION"));
+            assert!(!env.contains_key("BUZZ_JOB_EVENT_USAGE_ROLE"));
+            assert_eq!(defaults["pod_options"]["tool_isolation"], true);
+            assert_eq!(defaults["pod_options"]["enable_subagents"], false);
         }
     }
 }

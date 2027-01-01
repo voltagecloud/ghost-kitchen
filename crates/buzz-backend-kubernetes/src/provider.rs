@@ -945,6 +945,8 @@ mod tests {
             "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION",
             "BUZZ_JOB_EVENT_REVISION",
             "BUZZ_JOB_EVENT_PARENT_PR",
+            "BUZZ_JOB_EVENT_READ_ONLY",
+            "BUZZ_JOB_EVENT_REVIEW_PR",
             "BUZZ_JOB_EVENT_REPOSITORY",
         ];
         if let Target::Managed { env, .. } = &mut configured {

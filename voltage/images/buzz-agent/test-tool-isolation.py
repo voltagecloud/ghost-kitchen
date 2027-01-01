@@ -417,6 +417,118 @@ class ToolIsolation(unittest.TestCase):
                             profile.start_job_git(record, invalid, policy)
                         spawn.assert_not_called()
 
+    def test_profile_start_job_git_read_only_review_scope(self):
+        import io
+        import time
+        from unittest.mock import patch
+        profile = load('agent_profile', 'profile.py')
+        controller = 'a' * 64
+        run_id = 'd73e186b-1111-2222-3333-444444444444'
+        sha = 'fdba639bda96b0c1437da623a25c7f5eba4db8b9'
+        scope = dict(kitchen='k', run=run_id, session='s', attempt='1', project='frontend-turbo')
+        fields = (f'v=1&kitchen=k&run={run_id}&session=s&attempt=1&projects=frontend-turbo'
+                  f'&exp={int(time.time()) + 120}')
+        grant = json.dumps(['scope', controller, fields, 'sig'])
+        events = dict(
+            BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+            BUZZ_JOB_EVENT_OWNER=controller,
+            BUZZ_JOB_EVENT_GRANT=grant,
+            BUZZ_JOB_EVENT_SCOPE=json.dumps(scope),
+            BUZZ_JOB_EVENT_REPOSITORY='voltagecloud/frontend-turbo',
+            BUZZ_JOB_EVENT_READ_ONLY='1',
+        )
+        review_pin = {'number': 2928, 'expected_sha': sha}
+        pinned_events = dict(events, BUZZ_JOB_EVENT_REVIEW_PR=json.dumps(review_pin))
+        record = dict(
+            developer='dev',
+            git={'name': 'A', 'email': 'a@b', 'ssh_signing_key': 'secret-signing-key'},
+            github={'token': 'ro-github-token'},
+        )
+        policy = Path(self.dir.name) / 'job-repositories-ro.json'
+        # Even if the project policy enables allow_open_revision, read_only forces it False.
+        policy.write_text(json.dumps({
+            'dev': {
+                'controller': controller,
+                'projects': {
+                    'frontend-turbo': {
+                        'repository': 'voltagecloud/frontend-turbo',
+                        'base': 'main',
+                        'allow_open_revision': True,
+                    },
+                },
+            },
+        }))
+
+        def spawn_recorder():
+            sent = []
+
+            class Child:
+                def __init__(self, argv, **kw):
+                    self.stdin = io.BytesIO()
+                    self.stdin.close = lambda: sent.append(json.loads(self.stdin.getvalue()))
+                    self.stdout = io.BytesIO(b'ready\n')
+                    self.kill = lambda: None
+                    self.wait = lambda: 0
+
+            return Child, sent
+
+        with patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}, clear=True), \
+                patch.object(profile.os.path, 'ismount',
+                             side_effect=lambda p: p in ('/run/buzz-observations', '/run/buzz-job')):
+            Child, sent = spawn_recorder()
+            with patch.object(profile.subprocess, 'Popen', side_effect=Child):
+                profile.start_job_git(record, pinned_events, policy)
+            self.assertEqual(len(sent), 1)
+            self.assertIs(sent[0]['read_only'], True)
+            self.assertIs(sent[0]['allow_open_revision'], False)
+            self.assertEqual(sent[0]['review_pr'], review_pin)
+            self.assertNotIn('identity', sent[0])
+
+            # Invalid read_only flags, missing/wrong repo, write leases, or malformed review_pr fail closed.
+            for invalid in (
+                dict(events, BUZZ_JOB_EVENT_READ_ONLY='true'),
+                dict(events, BUZZ_JOB_EVENT_READ_ONLY='0'),
+                dict(pinned_events, BUZZ_JOB_EVENT_REPOSITORY='voltagecloud/other'),
+                {k: v for k, v in pinned_events.items() if k != 'BUZZ_JOB_EVENT_REPOSITORY'},
+                dict(pinned_events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'),
+                dict(pinned_events, BUZZ_JOB_EVENT_REVISION=json.dumps({'number': 1, 'branch': 'order-up/x', 'head': sha})),
+                dict(pinned_events, BUZZ_JOB_EVENT_PARENT_PR=json.dumps({'number': 1, 'expected_sha': sha})),
+                dict(events, BUZZ_JOB_EVENT_REVIEW_PR='{not-json'),
+                dict(events, BUZZ_JOB_EVENT_REVIEW_PR=json.dumps({'number': 2928, 'expected_sha': sha, 'ref': 'x'})),
+                dict(events, BUZZ_JOB_EVENT_REVIEW_PR=json.dumps({'number': 2928, 'expected_sha': sha.upper()})),
+                dict(events, BUZZ_JOB_EVENT_REVIEW_PR=json.dumps({'number': 0, 'expected_sha': sha})),
+                {k: v for k, v in pinned_events.items() if k != 'BUZZ_JOB_EVENT_READ_ONLY'},
+            ):
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, invalid, policy)
+                    spawn.assert_not_called()
+
+            # Read-only review jobs also reject ORDER_UP_PUBLISH_POLICY.
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': '{}'}), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, pinned_events, policy)
+                spawn.assert_not_called()
+
+            # Read-only instructions omit checkout/publish guidance.
+            ro_home = Path(self.dir.name) / 'ro-home'
+            claude = ro_home / '.claude/CLAUDE.md'
+            codex_home = ro_home / '.codex'
+            ro_env = {
+                'HOME': str(ro_home),
+                'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock',
+                'CODEX_HOME': str(codex_home),
+            }
+            with patch.object(profile, 'CLAUDE_INSTRUCTIONS', claude), \
+                    patch.object(profile.Path, 'is_file', return_value=True):
+                profile.install_sandbox_instructions(ro_env, primary=True, read_only=True)
+            for target_file in (claude, codex_home / 'AGENTS.md'):
+                text = target_file.read_text()
+                self.assertIn('read-only review sandbox', text)
+                self.assertIn('buzz-job-git source-pr', text)
+                self.assertNotIn('buzz-job-git publish', text)
+
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())
 
@@ -605,6 +717,23 @@ class CodexSettings(unittest.TestCase):
             buzz_gemini.runtime_env({'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'})['HOME'],
             '/home/agent-provider',
         )
+        # Bundled Playwright and walkthrough caches are pinned even when unset or spoofed,
+        # while credentials and proxy/loader overrides stay filtered out.
+        for raw_env in (
+            {},
+            {
+                'PLAYWRIGHT_BROWSERS_PATH': '/tmp/spoofed-browsers',
+                'WALKTHROUGH_CACHE': '/tmp/spoofed-walkthrough',
+                'OPENAI_API_KEY': 'synthetic-secret',
+                'HTTPS_PROXY': 'http://spoof.invalid:8080',
+                'LD_PRELOAD': '/tmp/evil.so',
+            },
+        ):
+            filtered = buzz_gemini.runtime_env(raw_env)
+            self.assertEqual(filtered['PLAYWRIGHT_BROWSERS_PATH'], '/opt/playwright-browsers')
+            self.assertEqual(filtered['WALKTHROUGH_CACHE'], '/opt/walkthrough-video')
+            for forbidden in ('OPENAI_API_KEY', 'HTTPS_PROXY', 'LD_PRELOAD'):
+                self.assertNotIn(forbidden, filtered)
         encoded = base64.b64encode(json.dumps({
             'token': {'access_token': 'synthetic'},
             'id_token_email': 'dev@voltage.cloud',

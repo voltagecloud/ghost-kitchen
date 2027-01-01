@@ -41,7 +41,8 @@ for action in ('run', 'work'):
         step=lambda message: None, bootstrap=lambda *, gemini, job_events=None, claude_token=None: env, restore_checkpoint=lambda: None,
         install_cluster_access=lambda env: env.update(KUBECONFIG=str(settings['DIRECTORY'] / 'staging-kubeconfig.json')),
         install_skills=lambda env: None,
-        install_sandbox_instructions=lambda env, *, primary: (events.append('guide'), install(env, primary=primary)))
+        install_sandbox_instructions=lambda env, *, primary, read_only=False: (
+            events.append('guide'), install(env, primary=primary, read_only=read_only)))
     settings['os'].execvpe = launch
     sys.argv = ['profile', action]
     try: main()

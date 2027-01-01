@@ -571,18 +571,28 @@ For a `pull` entry the provider fetches the base branch and the exact head SHA
 with bounded depth (64, 512, then 4096 commits), requires exactly one merge base
 and cross-checks it, and the base tip, against GitHub's compare API. A base is
 accepted only when every commit hidden by the shallow boundary is an ancestor of
-it, so no unseen common ancestor can be a better base; otherwise it deepens and,
-at the limit, refuses. It refuses an ambiguous base, a base that moved during the
-request and history that is not a plain range above the merge base (at most 1000
-commits, and the listing is read through a 1 MiB size limit). The open PR,
-repository, base branch and head are checked again after packing and before the
-pack is released, so a PR that advances mid-request is refused. The pack always
-cuts at the merge base, even when it has older parents. The snapshot holds the head, every commit from
-the merge base to the head, and the merge base commit with its trees, but no
-older history and none of the newer base commits. Newer base commits stay
-available through `checkout`. The reply carries the head, base branch, base tip
-at verification, merge base, both tree IDs, commit count and the SHA-256 and
-size of `git diff --binary --full-index --no-renames MERGE_BASE HEAD`. The client
+it (and, while base ancestry is truncated, no apparent root commit remains in
+the PR range), so no unseen common ancestor can be a better base or leak an
+older base commit; otherwise it deepens and, at the limit, refuses. It refuses
+an ambiguous base, a base that moved during the request, and histories that
+cannot be cut cleanly to the PR range (`head ^merge_base`, at most 1000 commits,
+with the `--parents --boundary` listing read through a 1 MiB size limit).
+Ordinary base-branch syncs are supported: when a PR forks from an older ancestor
+of the unique merge base and later merges the base branch, each fork-root PR
+commit whose parent(s) are all verified boundary ancestors of the merge base is
+added to `.git/shallow` alongside the merge base. Mixed-parent commits (such
+as multiple base-branch syncs where an earlier merge commit has both an in-range
+PR parent and an excluded older base parent that `.git/shallow` cannot drop
+selectively) fail closed. The open PR, repository, base branch and head are
+checked again after packing and before the pack is released, so a PR that
+advances mid-request is refused. The pack always cuts at the merge base (and any
+fork-root PR commits) and verifies the exact post-cut commit set before packing.
+The snapshot holds only the head, every commit in `head ^merge_base`, and the
+merge base commit with its trees — never older fork commits, older history, or
+newer base commits. Newer base commits stay available through `checkout`. The
+reply carries the head, base branch, base tip at verification, merge base, both
+tree IDs, commit count, bounded shallow list and the SHA-256 and size of
+`git diff --binary --full-index --no-renames MERGE_BASE HEAD`. The client
 recomputes all of it from the received objects before it checks out, and refuses
 on any difference. To verify the base independently, compare with GitHub:
 `gh api repos/OWNER/REPO/compare/BASE...HEAD --jq .merge_base_commit.sha`.
@@ -642,9 +652,11 @@ Static `sources` entries and their checks remain unchanged.
   the merge base and diff.
 - **Isolation and bounds:** every `source-pr` call uses a fresh throwaway bare
   repository (never the signing repository), enforces the same depth ladder,
-  commit/diff/pack/checkout limits, grant expiry checks, and non-blocking
-  transfer bounds as static `source`, and never pushes to, comments on, or
-  closes the source PR.
+  bounded shallow-cut contract (supporting ordinary base-branch syncs while
+  exporting only PR commits and the verified merge base, and failing closed on
+  ambiguous or mixed-parent histories), commit/diff/pack/checkout limits, grant
+  expiry checks, and non-blocking transfer bounds as static `source`, and never
+  pushes to, comments on, or closes the source PR.
 
 Example workflow (picking up `frontend-turbo #2903` onto a new branch and
 opening a draft):
