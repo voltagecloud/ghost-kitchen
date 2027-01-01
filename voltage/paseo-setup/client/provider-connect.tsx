@@ -18,8 +18,8 @@ export function formatExpiryDate(unixSeconds: number): string {
 }
 
 /**
- * Unified inline browser/device sign-in for one hosted account across all 3
- * providers (Claude, Codex/ChatGPT, Gemini):
+ * Unified inline browser/device sign-in for one hosted account across all 4
+ * providers (Claude, Codex/ChatGPT, Gemini, Grok):
  * - Claude: opens authorize link + 1 code field (claude setup-token); shows
  *   `token_expires_at` ("Sign-in ends <date>") + Renew (also for legacy
  *   volume accounts).
@@ -27,6 +27,9 @@ export function formatExpiryDate(unixSeconds: number): string {
  *   (`needs_code: false`, zero paste; polls automatically until ready) +
  *   Reconnect.
  * - Gemini: opens Google authorize link + 1 code field + Reconnect.
+ * - Grok: opens xAI device-code link + copyable `user_code`
+ *   (`needs_code: false`, zero paste; polls automatically until ready) +
+ *   Reconnect.
  */
 export function ProviderConnect({ account, targetRevision, locked, perform, poll, active, changed, initial, onSigningIn }: {
   account: HostedAccount; targetRevision: string; locked: boolean; perform: Perform; poll: Perform;
@@ -112,7 +115,7 @@ export function ProviderConnect({ account, targetRevision, locked, perform, poll
     {row.state !== "idle" && row.state !== "ready" && <SettingsRow label={`${name}: ${row.label}`} />}
     {reply?.state === "waiting_for_browser" && reply.user_code && <>
       <SettingsRow label={`Device code: ${reply.user_code}`}
-        hint="Open the ChatGPT sign-in page below and enter this code. Setup checks automatically until sign-in finishes." />
+        hint={`Open the ${account.provider === "codex" ? "ChatGPT" : provider} sign-in page below and enter this code. Setup checks automatically until sign-in finishes.`} />
       <SettingsAction label={`Copy device code ${reply.user_code}`} actionLabel="Copy code"
         onPress={() => void copyText(reply.user_code!).then(
           () => setNotice({ message: "Device code copied.", error: false }),

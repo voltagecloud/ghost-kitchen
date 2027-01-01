@@ -758,6 +758,108 @@ class CodexSettings(unittest.TestCase):
             self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
             self.assertEqual(seen['env']['HOME'], str(provider))
 
+    def test_isolated_grok_uses_provider_home_and_validates_credentials(self):
+        import base64
+        from unittest.mock import patch
+        profile = load('agent_profile', 'profile.py')
+        buzz_grok = load('buzz_grok', 'buzz_grok.py')
+
+        # runtime_env switches HOME/GROK_HOME under BUZZ_TOOLS_SOCKET, forwards only XAI_API_KEY,
+        # and scrubs unrelated credentials and proxy/loader overrides.
+        plain_env = buzz_grok.runtime_env({'XAI_API_KEY': 'xai-synthetic'})
+        self.assertEqual(plain_env['HOME'], '/home/agent')
+        self.assertEqual(plain_env['GROK_HOME'], '/home/agent/.grok')
+        self.assertEqual(plain_env['XAI_API_KEY'], 'xai-synthetic')
+
+        iso_env = buzz_grok.runtime_env({
+            'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock',
+            'XAI_API_KEY': 'xai-synthetic',
+            'OPENAI_API_KEY': 'sk-must-drop',
+            'HTTPS_PROXY': 'http://spoof.invalid:8080',
+            'LD_PRELOAD': '/tmp/evil.so',
+            'GROK_HOME': '/tmp/spoof-grok',
+        })
+        self.assertEqual(iso_env['HOME'], '/home/agent-provider')
+        self.assertEqual(iso_env['GROK_HOME'], '/home/agent-provider/.grok')
+        self.assertEqual(iso_env['XAI_API_KEY'], 'xai-synthetic')
+        for forbidden in ('OPENAI_API_KEY', 'HTTPS_PROXY', 'LD_PRELOAD'):
+            self.assertNotIn(forbidden, iso_env)
+        self.assertNotIn('XAI_API_KEY', buzz_grok.runtime_env({}))
+
+        # grok_sign_in enforces 6144-byte raw / 8192-byte canonical base64 and non-whitespace tokens.
+        valid_json = json.dumps({'https://auth.x.ai::u': {'key': 'xai-tok', 'email': 'dev@voltage.cloud'}})
+        encoded = base64.b64encode(valid_json.encode()).decode('ascii')
+        self.assertEqual(profile.grok_sign_in(encoded), valid_json)
+        for bad in (
+            '',
+            'not-base64!!!',
+            base64.b64encode(b'{}').decode('ascii'),
+            base64.b64encode(b'{"access_token": "   "}').decode('ascii'),
+            base64.b64encode(json.dumps({'access_token': 'x' * 6200}).encode()).decode('ascii'),
+            encoded + '\n',
+        ):
+            with self.assertRaises(profile.Refused):
+                profile.grok_sign_in(bad)
+
+        # configure_grok writes 0600 auth.json under provider_home()/.grok.
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = Path(tmp)
+            with patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}), \
+                 patch.object(profile.buzz_env, 'PROVIDER_HOME', provider):
+                profile.configure_grok(encoded)
+            auth_file = provider / '.grok/auth.json'
+            self.assertTrue(auth_file.is_file())
+            self.assertEqual(auth_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(auth_file.read_text(), valid_json)
+
+        # INHERITED_MODEL_VARIABLES includes XAI_API_KEY, GROK_API_KEY, GROK_TOKEN and bootstrap refuses them.
+        stub_profile = lambda: {
+            'version': 1, 'developer': 'dev', 'owner_pubkey': 'a' * 64,
+            'git': {'name': 'Dev', 'email': 'dev@voltage.cloud', 'ssh_signing_key': 'k'},
+            'github': {'login': 'dev', 'token': 'ghp_x'},
+            'via': {'op_token': 'ops_x', 'profile': 'version = 1\n'},
+            'models': {'xai_api_key': 'xai-profile-key'},
+        }
+        for var in ('XAI_API_KEY', 'GROK_API_KEY', 'GROK_TOKEN'):
+            self.assertIn(var, profile.INHERITED_MODEL_VARIABLES)
+            with patch.dict(os.environ, {var: 'leaked-secret'}, clear=False), \
+                 patch.object(profile, 'verified_profile', return_value=(stub_profile(), 'v1')):
+                with self.assertRaises(profile.Refused):
+                    profile.bootstrap(gemini=False, grok=True)
+
+        # bootstrap refuses BUZZ_ROUTED_GROK_LOGIN on non-Grok launches, and clears profile['models'] on Grok launches.
+        with patch.dict(os.environ, {'BUZZ_ROUTED_GROK_LOGIN': encoded}, clear=False):
+            with self.assertRaises(profile.Refused):
+                profile.bootstrap(gemini=False, grok=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = Path(tmp)
+            with patch.dict(os.environ, {
+                'BUZZ_ROUTED_GROK_LOGIN': encoded,
+                'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock',
+            }, clear=False), \
+                 patch.object(profile.buzz_env, 'PROVIDER_HOME', provider), \
+                 patch.object(profile, 'verified_profile', return_value=(stub_profile(), 'v1')), \
+                 patch.object(profile, 'depot', return_value=None), \
+                 patch.object(profile, 'command'):
+                env_out = profile.bootstrap(gemini=False, grok=True)
+            self.assertNotIn('XAI_API_KEY', env_out)
+            auth_file = provider / '.grok/auth.json'
+            self.assertTrue(auth_file.is_file())
+            self.assertEqual(auth_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(auth_file.read_text(), valid_json)
+
+        # Unrouted configure_models exports xai_api_key as XAI_API_KEY.
+        model_env = {}
+        profile.configure_models({'models': {'xai_api_key': 'xai-dev-key'}}, model_env, None, sign=False)
+        self.assertEqual(model_env['XAI_API_KEY'], 'xai-dev-key')
+
+        # work action refuses BUZZ_ROUTED_GROK_LOGIN.
+        with patch.dict(os.environ, {'BUZZ_ROUTED_GROK_LOGIN': encoded}, clear=False), \
+             patch.object(sys, 'argv', ['profile', 'work']):
+            with self.assertRaises(profile.Refused):
+                profile.main()
+
 
 class JobEnvironment(unittest.TestCase):
     socket = {'BUZZ_JOB_EVENT_SOCKET': '/fixture/events.sock'}

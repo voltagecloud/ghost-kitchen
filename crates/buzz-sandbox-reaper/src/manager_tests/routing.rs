@@ -50,6 +50,7 @@ async fn routed() -> (Manager, sandbox_fake::Shared) {
         status: Status::Ready,
         created_at: 1,
         gemini_login: None,
+        grok_login: None,
         codex_worker: Some(crate::work_accounts::CodexWorker::Active(
             serde_json::from_value(json!("at-test")).unwrap(),
         )),

@@ -644,6 +644,7 @@ fn stored_account(c: char, provider: &str, status: Status, created_at: u64) -> S
         status,
         created_at,
         gemini_login: None,
+        grok_login: None,
         codex_worker: (provider == "codex" && status == Status::Ready).then(|| {
             crate::work_accounts::CodexWorker::Active(
                 serde_json::from_value(json!("at-fixture")).unwrap(),
@@ -947,4 +948,60 @@ async fn revoking_a_broker_backed_codex_account_preserves_revoked_worker_tombsto
     assert_eq!(entry.status, Status::Revoked);
     assert!(entry.codex_grant.is_none());
     assert_eq!(entry.codex_worker, Some(CodexWorker::Revoked));
+}
+
+#[tokio::test]
+async fn grok_login_validation_redaction_hosted_projection_and_revoke_clearing() {
+    let valid_b64 = STANDARD.encode(
+        json!({"https://auth.x.ai::user-1": {"key": "xai-synthetic-token", "email": "dev@voltage.cloud"}})
+            .to_string(),
+    );
+    let login = GrokLogin::new(valid_b64.clone());
+    assert!(login.allowed());
+    assert_eq!(format!("{login:?}"), "GrokLogin(redacted)");
+    assert!(!format!("{login:?}").contains("xai-synthetic-token"));
+
+    // Reject empty, whitespace-only token, non-canonical base64, and >8192 base64 (>6144 raw).
+    assert!(!GrokLogin::new(String::new()).allowed());
+    assert!(!GrokLogin::new(STANDARD.encode(r#"{"access_token":"   "}"#)).allowed());
+    assert!(!GrokLogin::new(STANDARD.encode(r#"{"a":{"key":"\t\n"}}"#)).allowed());
+    assert!(!GrokLogin::new(format!("{valid_b64}\n")).allowed());
+    let oversized_raw = json!({"access_token": "x".repeat(6200)}).to_string();
+    assert!(!GrokLogin::new(STANDARD.encode(oversized_raw)).allowed());
+
+    let state = fresh();
+    let client = sandbox_fake::client(&state);
+    let mut grok = stored_account('g', "grok", Status::Ready, 1);
+    grok.grok_login = Some(GrokLogin::new(valid_b64.clone()));
+    let store = Store {
+        accounts: vec![grok.clone()],
+        ..Default::default()
+    };
+    let hosted_text = hosted_accounts_at(&store, 1_500).unwrap().unwrap();
+    let hosted: Value = serde_json::from_str(&hosted_text).unwrap();
+    assert_eq!(hosted["version"], 2);
+    assert_eq!(hosted["accounts"][0]["provider"], "grok");
+    assert_eq!(hosted["accounts"][0]["login"], valid_b64);
+
+    let written = Store::write(
+        client.clone(),
+        NS,
+        owner().public_key(),
+        "",
+        vec![grok.clone()],
+        Pool::default(),
+    )
+    .await
+    .unwrap();
+    let reply = call(
+        &state,
+        json!({"action": "revoke", "revision": written.revision, "account": grok.id}),
+        true,
+    )
+    .await;
+    assert_eq!(reply["ok"], true);
+    let reloaded = load(&state).await;
+    let entry = reloaded.get(&grok.id).unwrap();
+    assert_eq!(entry.status, Status::Revoked);
+    assert!(entry.grok_login.is_none());
 }

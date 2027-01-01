@@ -87,7 +87,7 @@ function readSpool(path) {
     try {
       const entry = JSON.parse(line);
       const ok = entry && typeof entry.key === "string" && typeof entry.account === "string" &&
-        [entry.at, entry.tokens].every(valid) && ["claude", "codex", "gemini"].includes(entry.provider) &&
+        [entry.at, entry.tokens].every(valid) && ["claude", "codex", "gemini", "grok"].includes(entry.provider) &&
         (entry.provider !== "codex" || (typeof entry.counter === "string" && valid(entry.last)));
       return { line, entry: ok ? entry : null };
     } catch { return { line, entry: null }; }
@@ -244,8 +244,8 @@ export function recordTurn(agent, turn, measurement, env = process.env, now = Da
   const { provider, tokens, session, result, last, fresh } = measurement;
   const work = /^wa-[a-z2-7]{26}$/.test(agent.provider);
   if (!work && agent.provider !== provider) return;
-  if (!["claude", "codex", "gemini"].includes(provider) || !valid(tokens)) return;
-  if (provider === "gemini" && !work) return;
+  if (!["claude", "codex", "gemini", "grok"].includes(provider) || !valid(tokens)) return;
+  if ((provider === "gemini" || provider === "grok") && !work) return;
   if (provider === "codex" && (!session || !valid(last) || last > tokens)) return;
   const path = file(env);
   if (!path) return;

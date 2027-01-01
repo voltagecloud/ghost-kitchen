@@ -41,8 +41,8 @@ export const SHARED_LAUNCHER = "/usr/local/lib/paseo-buzz/shared-login.mjs";
 export const SHARED_GRANT = `${DEFAULT_CREDENTIALS_DIR}/codex-login.json`;
 
 const TOKEN_PREFIX = Object.freeze({ claude: "sk-ant-oat01-", codex: "at-" });
-export const WORK_ACCOUNT_PROVIDERS = Object.freeze(["claude", "codex", "gemini"]);
-const BRAND = Object.freeze({ claude: "Claude", codex: "ChatGPT", gemini: "Gemini" });
+export const WORK_ACCOUNT_PROVIDERS = Object.freeze(["claude", "codex", "gemini", "grok"]);
+const BRAND = Object.freeze({ claude: "Claude", codex: "ChatGPT", gemini: "Gemini", grok: "Grok" });
 const GEMINI_EMAIL = /^[^@\s\p{Cc}]+@voltage\.cloud$/u;
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const exactKeys = (value, keys) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
@@ -89,10 +89,37 @@ export function decodeGeminiLogin(login) {
   return text;
 }
 
+/** Maximum decoded UTF-8 JSON bytes for a Grok Build CLI `auth.json` login. */
+const MAX_GROK_RAW_BYTES = 6144;
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
+
+/**
+ * Validate and decode a base64-encoded Grok Build CLI (`auth.json`) sign-in
+ * payload. Returns the UTF-8 JSON text on success, or null when invalid.
+ */
+export function decodeGrokLogin(login) {
+  if (typeof login !== "string" || !login.length || login.length > MAX_TOKEN_CHARS || /[\s\p{Cc}]/u.test(login)) {
+    return null;
+  }
+  const raw = Buffer.from(login, "base64");
+  if (!raw.length || raw.length > MAX_GROK_RAW_BYTES || raw.toString("base64") !== login) return null;
+  let text;
+  try { text = UTF8_STRICT.decode(raw); } catch { return null; }
+  let saved;
+  try { saved = JSON.parse(text); } catch { return null; }
+  if (!record(saved) || Object.keys(saved).length === 0) return null;
+  const hasTopLevelToken = typeof saved.access_token === "string" && saved.access_token.trim().length > 0;
+  const hasNestedKey = Object.values(saved).some(
+    (entry) => record(entry) && typeof entry.key === "string" && entry.key.trim().length > 0,
+  );
+  if (!hasTopLevelToken && !hasNestedKey) return null;
+  return text;
+}
+
 /** Compare parsed mounts in memory. Alias changes do not replace a login. */
 export function sameWorkAccountCredential(a, b) {
   if (!a || !b || a.id !== b.id || a.provider !== b.provider) return false;
-  if (a.provider === "gemini") return typeof a.login === "string" && a.login === b.login;
+  if (a.provider === "gemini" || a.provider === "grok") return typeof a.login === "string" && a.login === b.login;
   if (a.provider === "codex" && (a.grant || b.grant)) {
     return Boolean(a.grant && b.grant) &&
       a.grant.url === b.grant.url &&
@@ -187,8 +214,14 @@ export function parseWorkAccounts(text) {
     if (!exactKeys(account, ["id", "provider", "alias", "login"])) {
       throw new Error(`${where} must have only id, provider, alias and login`);
     }
-    if (decodeGeminiLogin(account.login) === null) {
-      throw new Error(`${where}.login is not a valid Gemini sign-in`);
+    if (provider === "gemini") {
+      if (decodeGeminiLogin(account.login) === null) {
+        throw new Error(`${where}.login is not a valid Gemini sign-in`);
+      }
+      return { id, provider, alias, login: account.login };
+    }
+    if (decodeGrokLogin(account.login) === null) {
+      throw new Error(`${where}.login is not a valid Grok sign-in`);
     }
     return { id, provider, alias, login: account.login };
   });

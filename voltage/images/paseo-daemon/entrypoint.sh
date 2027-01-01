@@ -35,7 +35,7 @@ export HOME PASEO_HOME
 umask 077
 # Hosted Paseo has no verified approval policy for agy's write and shell tools.
 # Drop any legacy enrollment variable before starting the daemon or its helpers.
-unset ANTIGRAVITY_OAUTH_TOKEN
+unset ANTIGRAVITY_OAUTH_TOKEN XAI_API_KEY GROK_API_KEY GROK_TOKEN GROK_HOME GROK_AGENT_SECRET
 # Work account tokens are read only from the mounted file, by the account
 # launcher. Never pass the Secret key to a child as an environment variable.
 unset BUZZ_PASEO_WORK_ACCOUNTS codex_login CODEX_REFRESH_TOKEN_URL_OVERRIDE CODEX_CA_CERTIFICATE
@@ -272,7 +272,7 @@ const write = (target, content) => {
   renameSync(temporary, target);
 };
 // Deny rules win over any allow rule and apply to Grep and Glob as well.
-const credentialPaths = ["//tmp/paseo-codex/**", "//tmp/paseo-gemini/**", "//proc/**", "//sys/**", "//etc/**", "//run/**", "//var/run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.gemini/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
+const credentialPaths = ["//tmp/paseo-codex/**", "//tmp/paseo-gemini/**", "//tmp/paseo-grok/**", "//proc/**", "//sys/**", "//etc/**", "//run/**", "//var/run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.gemini/**", "~/.grok/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
 write(path.join(env.HOME, ".claude", "settings.json"), `${JSON.stringify({ permissions: {
   disableBypassPermissionsMode: "disable",
   deny: credentialPaths.map((pattern) => `Read(${pattern})`),

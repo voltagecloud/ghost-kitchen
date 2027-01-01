@@ -99,11 +99,11 @@ export function limit(report, now) {
 }
 
 // Reuse the installed subscription collectors, including brokered Codex
-// and Claude's rate-limit backoff. Gemini uses the manager marks alone.
+// and Claude's rate-limit backoff. Gemini and Grok use the manager marks alone.
 function usageReader(env) {
   const sources = { claude: createHostedClaudeUsageSource({ env }), codex: createHostedUsageSource({ env }) };
   return async ({ provider, kind }, entry) => {
-    if (kind === "gemini") return;
+    if (kind === "gemini" || kind === "grok") return;
     const [command, ...args] = entry.command ?? [kind];
     const launch = { command, args, env: { ...env, ...entry.env } };
     if (provider === kind && entry.command && !(kind === "codex" && isSharedCodexLaunch(launch))) throw unavailable();

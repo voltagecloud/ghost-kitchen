@@ -86,6 +86,67 @@ impl GeminiLogin {
     }
 }
 
+/// One Grok Build CLI `auth.json` sign-in, stored only in the manager's Secret.
+/// Never format the value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct GrokLogin(String);
+
+impl std::fmt::Debug for GrokLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GrokLogin(redacted)")
+    }
+}
+
+impl Drop for GrokLogin {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl GrokLogin {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn allowed(&self) -> bool {
+        if self.0.is_empty()
+            || self.0.len() > 8192
+            || self.0.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return false;
+        }
+        let Ok(raw) = STANDARD.decode(&self.0) else {
+            return false;
+        };
+        let raw = zeroize::Zeroizing::new(raw);
+        if raw.is_empty() || raw.len() > 6144 || STANDARD.encode(&*raw) != self.0 {
+            return false;
+        }
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw) else {
+            return false;
+        };
+        if map
+            .get("access_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        map.values().any(|entry| {
+            entry
+                .as_object()
+                .and_then(|obj| obj.get("key"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    }
+}
+
 /// A subscription token for the hosted assistant or a separately enabled
 /// Codex worker. Never format the value. Only assistant tokens are included
 /// in [`hosted_accounts`].
@@ -197,6 +258,8 @@ pub(crate) struct Stored {
     pub(crate) created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) gemini_login: Option<GeminiLogin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grok_login: Option<GrokLogin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_worker: Option<CodexWorker>,
     /// Per-account K8s-CAS Codex broker grant (`wa_<26>.<32hex>.seed`) for
@@ -389,6 +452,15 @@ impl Store {
                     ) {
                         ("gemini", Status::Ready | Status::OnHold, Some(login)) => login.allowed(),
                         ("gemini", Status::Ready, None) | (_, _, Some(_)) => false,
+                        (_, _, None) => true,
+                    }
+                    && match (
+                        account.provider.as_str(),
+                        account.status,
+                        &account.grok_login,
+                    ) {
+                        ("grok", Status::Ready | Status::OnHold, Some(login)) => login.allowed(),
+                        ("grok", Status::Ready, None) | (_, _, Some(_)) => false,
                         (_, _, None) => true,
                     }
                     && match (
@@ -693,6 +765,7 @@ pub(crate) fn default_alias(provider: &str) -> &'static str {
         Some(crate::routing::Provider::Claude) => "Claude Code",
         Some(crate::routing::Provider::Codex) => "Codex",
         Some(crate::routing::Provider::Gemini) => "Gemini",
+        Some(crate::routing::Provider::Grok) => "Grok",
         None => "Work account",
     }
 }
@@ -933,6 +1006,7 @@ impl Request {
                             status: Status::Pending,
                             created_at: nostr::Timestamp::now().as_secs(),
                             gemini_login: None,
+                            grok_login: None,
                             codex_worker: None,
                             codex_grant: None,
                             token: None,
@@ -951,6 +1025,7 @@ impl Request {
                                 && a.status == Status::Pending
                                 && a.token.is_none()
                                 && a.gemini_login.is_none()
+                                && a.grok_login.is_none()
                                 && a.codex_grant.is_none()
                                 && a.codex_worker.is_none()
                         }) else {
@@ -1081,6 +1156,7 @@ impl Request {
                             .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                         entry.status = Status::Revoked;
                         entry.gemini_login = None;
+                        entry.grok_login = None;
                         if entry.codex_worker.is_some() || entry.codex_grant.is_some() {
                             entry.codex_worker = Some(CodexWorker::Revoked);
                         }
@@ -1262,6 +1338,17 @@ pub(crate) fn hosted_accounts_at(
                         provider: &account.provider,
                         alias: &account.alias,
                         login: account.gemini_login.as_ref()?.value(),
+                    }
+                }
+                crate::routing::Provider::Grok => {
+                    if account.status != Status::Ready {
+                        return None;
+                    }
+                    Hosted::Login {
+                        id: &account.id,
+                        provider: &account.provider,
+                        alias: &account.alias,
+                        login: account.grok_login.as_ref()?.value(),
                     }
                 }
             };

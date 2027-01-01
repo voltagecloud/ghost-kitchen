@@ -434,7 +434,12 @@ async fn isolated_observations_need_a_manager_pin_and_read_only_tools_mount() {
 
 #[tokio::test]
 async fn all_routed_subscriptions_work_uniformly_with_job_journal_and_isolated_observations() {
-    for account_field in ["claude_account", "codex_account", "gemini_account"] {
+    for account_field in [
+        "claude_account",
+        "codex_account",
+        "gemini_account",
+        "grok_account",
+    ] {
         let mut launch = Launch::new();
         launch.env().insert(ISOLATED.into(), "1".into());
         if let Target::Managed { defaults, .. } = &mut launch.target {

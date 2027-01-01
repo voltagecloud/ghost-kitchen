@@ -73,6 +73,8 @@ pub const CLAUDE_ACCOUNT_PATH: &str = "/var/lib/buzz/claude-account";
 pub const CLAUDE_ACCOUNT_CLAIM_PREFIX: &str = "claude-account-";
 /// The resolved generation credential populated by the managed routing target.
 pub const GEMINI_LAUNCH_LOGIN: &str = "BUZZ_ROUTED_GEMINI_LOGIN";
+/// The resolved Grok Build sign-in credential populated by the managed routing target.
+pub const GROK_LAUNCH_LOGIN: &str = "BUZZ_ROUTED_GROK_LOGIN";
 /// The Codex token in a manager-authorized generation's launch Secret.
 pub const CODEX_LAUNCH_TOKEN: &str = "BUZZ_ROUTED_CODEX_TOKEN";
 /// The Codex broker grant JSON in a manager-authorized generation's launch Secret.
@@ -87,6 +89,8 @@ pub const CLAUDE_RUNNER: &str = "BUZZ_CLAUDE_SUBSCRIPTION_RUNNER";
 pub const CODEX_ACCOUNT_LABEL: &str = "buzz.voltage.cloud/codex-account";
 /// Label binding the Pod to its named Gemini account.
 pub const GEMINI_ACCOUNT_LABEL: &str = "buzz.voltage.cloud/gemini-account";
+/// Label binding the Pod to its named Grok account.
+pub const GROK_ACCOUNT_LABEL: &str = "buzz.voltage.cloud/grok-account";
 /// Label binding a Pod to the one Claude account volume it mounts.
 pub const CLAUDE_ACCOUNT_LABEL: &str = "buzz.voltage.cloud/claude-account";
 
@@ -312,6 +316,8 @@ pub struct ProviderConfig {
     pub gemini_account: Option<String>,
     /// The Codex work account key, without its provider prefix.
     pub codex_account: Option<String>,
+    /// The Grok work account key, without its provider prefix.
+    pub grok_account: Option<String>,
 }
 
 /// Read an optional boolean field.
@@ -595,8 +601,23 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
         }
     }
 
+    let grok_account = optional_string(cfg, "grok_account")?;
+    if let Some(key) = &grok_account {
+        if !is_claude_account_key(key)
+            || claude_account.is_some()
+            || gemini_account.is_some()
+            || codex_account.is_some()
+            || pod_options.enable_subagents
+        {
+            return Err("invalid Grok account launch configuration".into());
+        }
+    }
+
     // Keep unrelated sessions' fingerprints stable as the allowlist changes.
-    let routed = claude_account.is_some() || codex_account.is_some() || gemini_account.is_some();
+    let routed = claude_account.is_some()
+        || codex_account.is_some()
+        || gemini_account.is_some()
+        || grok_account.is_some();
     pod_options.brain_reader_accounts.retain(|entry| {
         routed
             && service_account.as_deref().is_some_and(|sa| {
@@ -620,6 +641,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
         claude_account_volume,
         gemini_account,
         codex_account,
+        grok_account,
     })
 }
 
@@ -1377,5 +1399,34 @@ mod tests {
             let err = parse(&cfg).unwrap_err();
             assert!(err.contains("shm_size_limit"), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn grok_account_rejects_mutual_exclusion_and_subagents() {
+        let mut cfg = minimal();
+        cfg["grok_account"] = serde_json::json!("g".repeat(26));
+        assert_eq!(
+            parse(&cfg).unwrap().grok_account.as_deref(),
+            Some("g".repeat(26).as_str())
+        );
+
+        for other in ["claude_account", "gemini_account", "codex_account"] {
+            let mut mixed = minimal();
+            mixed["grok_account"] = serde_json::json!("g".repeat(26));
+            mixed[other] = serde_json::json!("a".repeat(26));
+            assert!(
+                parse(&mixed).is_err(),
+                "grok_account + {other} must be rejected"
+            );
+        }
+
+        let mut with_subagents = minimal();
+        with_subagents["service_account"] = serde_json::json!("agent-sa");
+        with_subagents["grok_account"] = serde_json::json!("g".repeat(26));
+        with_subagents["pod_options"] = serde_json::json!({"enable_subagents": true});
+        assert!(
+            parse(&with_subagents).is_err(),
+            "grok_account + enable_subagents must be rejected"
+        );
     }
 }

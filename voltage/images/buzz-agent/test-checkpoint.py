@@ -12,11 +12,13 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 checkpoint = importlib.util.module_from_spec(spec)
 loader.exec_module(checkpoint)
 
-# The Gemini sign-in and agy's state never enter a checkpoint, wherever they sit.
+# The Gemini sign-in and agy/grok state never enter a checkpoint, wherever they sit.
 for private in ('.gemini/antigravity-cli/antigravity-oauth-token', 'example/antigravity-oauth-token',
-                '.gemini/antigravity-cli/conversations/c.pb'):
+                '.gemini/antigravity-cli/conversations/c.pb',
+                '.grok/auth.json', '.grok/sessions/s.json'):
     assert checkpoint.excluded(Path(private)), private
 assert not checkpoint.excluded(Path('example/src/gemini.rs'))
+assert not checkpoint.excluded(Path('example/src/grok.rs'))
 
 def git(repo, *args):
     return subprocess.check_output(['git','-c','commit.gpgsign=false','-C',str(repo),*args],stderr=subprocess.DEVNULL).decode().strip()

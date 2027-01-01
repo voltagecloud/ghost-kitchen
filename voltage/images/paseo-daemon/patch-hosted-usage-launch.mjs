@@ -56,9 +56,12 @@ patch("agent/providers/claude/agent.js", [
                         message.usage?.cache_read_input_tokens ?? 0, message.usage?.cache_creation_input_tokens ?? 0]
                         .reduce((sum, n) => Number.isSafeInteger(n) && n >= 0 ? sum + n : NaN, 0)}`],
 ]);
+if (!readFileSync(new URL("agent/providers/acp-agent.js", server), "utf8").includes("this.defaultCommand = options.defaultCommand;")) {
+  throw new Error("Review hosted ACP command attribution in agent/providers/acp-agent.js");
+}
 patch("agent/providers/acp-agent.js", [
   ["usage: this.currentTurnUsage,", `usage: this.currentTurnUsage,
-                    hostedMeasurement: {provider: "gemini", tokens: response.usage?.totalTokens},`],
+                    hostedMeasurement: {provider: this.defaultCommand?.[1] === "/usr/local/lib/paseo-buzz/work-account-launch.mjs" && this.defaultCommand[3] === "grok" ? "grok" : "gemini", tokens: response.usage?.totalTokens},`],
 ]);
 patch("agent/agent-manager.js", [
   ["const event = withTurnMetrics(params);", `const event = withTurnMetrics(params);

@@ -202,10 +202,11 @@ pub(super) fn parse_plan(input: &str) -> Result<Plan, CliError> {
         "codex" => "codex",
         "claude" => "claude",
         "gemini" => "gemini",
+        "grok" => "grok",
         "buzz-agent" => "buzz-agent",
         _ => {
             return Err(invalid(
-                "harness must be codex, claude, gemini or buzz-agent",
+                "harness must be codex, claude, gemini, grok or buzz-agent",
             ))
         }
     };

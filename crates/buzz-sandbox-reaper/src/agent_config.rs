@@ -57,6 +57,7 @@ fn projection(payload: &Value) -> Result<(Stored, Option<Recovery>), Value> {
         Some("codex-acp" | "codex") => "codex",
         Some("claude-agent-acp" | "claude") => "claude",
         Some("agy") => "gemini",
+        Some("grok") => "grok",
         Some("buzz-agent") => "buzz-agent",
         _ => return Err(failed("unsupported_agent_settings")),
     };
@@ -122,6 +123,7 @@ fn update(payload: &mut Value, settings: &Settings) -> Result<(), Value> {
         "codex" => ("codex-acp", "BUZZ_ACP_MODEL"),
         "claude" => ("claude-agent-acp", "ANTHROPIC_MODEL"),
         "gemini" => ("agy", "BUZZ_ACP_MODEL"),
+        "grok" => ("grok", "BUZZ_ACP_MODEL"),
         _ => ("buzz-agent", "BUZZ_AGENT_MODEL"),
     };
     launch.insert("command".into(), command.into());

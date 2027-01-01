@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { coverageGap, pendingTurns, recorded } from "./ledger.mjs";
 import { SHARED_GRANT, loginGroups, loginLabel, providerIdFor, readWorkAccounts, workAccountsFile } from "./work-accounts.mjs";
 
-const brands = { codex: "ChatGPT", claude: "Claude", gemini: "Gemini" };
+const brands = { codex: "ChatGPT", claude: "Claude", gemini: "Gemini", grok: "Grok" };
 const measured = n => Number.isSafeInteger(n) && n >= 0;
 const format = n => measured(n) ? n.toLocaleString("en-US") : "Not recorded";
 function sum(values) {
@@ -75,7 +75,7 @@ export function summary(rows, accounts, remote, env, pending = 0, gap = null) {
       return value;
     };
     const profileToken = provider === "codex" ? env.CODEX_ACCESS_TOKEN : env.CLAUDE_CODE_OAUTH_TOKEN;
-    const profile = provider !== "gemini" && Boolean(profileToken ||
+    const profile = provider !== "gemini" && provider !== "grok" && Boolean(profileToken ||
       remaining.has("profile-" + env.BUZZ_USAGE_EPOCH) || (provider === "codex" && existsSync(SHARED_GRANT)));
     for (const group of loginGroups(provider, accounts, profile, profileToken)) {
       const ids = group.work.map(a => providerIdFor(a.id));

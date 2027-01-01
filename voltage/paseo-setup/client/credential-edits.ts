@@ -7,6 +7,7 @@ const modelFields = [
   "codex_access_token",
   "openai_api_key",
   "openrouter_api_key",
+  "xai_api_key",
 ] as const;
 
 export type ModelField = typeof modelFields[number];

@@ -165,6 +165,8 @@ spec:
               mountPath: /home/agent/.claude
             - name: provider-gemini
               mountPath: /home/agent/.gemini
+            - name: provider-grok
+              mountPath: /home/agent/.grok
             {{- end }}
             {{- if .Values.warmPool.gitMirrorClaim }}
             - name: buzz-git-mirror
@@ -226,6 +228,9 @@ spec:
           emptyDir:
             sizeLimit: 64Mi
         - name: provider-gemini
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: provider-grok
           emptyDir:
             sizeLimit: 64Mi
         {{- end }}

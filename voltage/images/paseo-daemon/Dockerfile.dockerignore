@@ -133,6 +133,7 @@ voltage/
 !voltage/images/buzz-agent/package-lock.json
 !voltage/images/buzz-agent/claude-signin.py
 !voltage/images/buzz-agent/install-agy.sh
+!voltage/images/buzz-agent/install-grok.sh
 
 !voltage/images/paseo-daemon/uploaded-files.mjs
 !voltage/images/paseo-daemon/read-uploaded-document.py

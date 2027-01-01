@@ -25,6 +25,7 @@ const MODEL_FIELDS: &[&str] = &[
     "anthropic_api_key",
     "claude_oauth_token",
     "openrouter_api_key",
+    "xai_api_key",
 ];
 
 /// Top-level fields a full profile may also hold. Only the manager writes
