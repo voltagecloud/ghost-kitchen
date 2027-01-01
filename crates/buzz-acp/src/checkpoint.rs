@@ -538,19 +538,28 @@ async fn run_checkpoint(
         CheckpointError::Io(std::io::Error::other("checkpoint output is missing"))
     })?;
     let result = tokio::time::timeout(timeout, async {
-        let mut output = Vec::new();
-        stdout
-            .take(RECEIPT_BUDGET as u64 + 1)
-            .read_to_end(&mut output)
-            .await
-            .map_err(CheckpointError::Io)?;
-        if output.len() > RECEIPT_BUDGET {
-            return Err(CheckpointError::ReceiptOversized);
-        }
-        let status = child.wait().await.map_err(CheckpointError::Io)?;
-        if !status.success() {
-            return Err(CheckpointError::ExitStatus(status));
-        }
+        // A descendant can keep stdout open after the helper fails. Observe
+        // failure immediately, but require both EOF and a clean exit for success.
+        let read_output = async {
+            let mut output = Vec::new();
+            stdout
+                .take(RECEIPT_BUDGET as u64 + 1)
+                .read_to_end(&mut output)
+                .await
+                .map_err(CheckpointError::Io)?;
+            if output.len() > RECEIPT_BUDGET {
+                return Err(CheckpointError::ReceiptOversized);
+            }
+            Ok(output)
+        };
+        let wait_for_success = async {
+            let status = child.wait().await.map_err(CheckpointError::Io)?;
+            if !status.success() {
+                return Err(CheckpointError::ExitStatus(status));
+            }
+            Ok(())
+        };
+        let (output, ()) = tokio::try_join!(read_output, wait_for_success)?;
         receipt(&output)
     })
     .await
@@ -725,6 +734,25 @@ mod tests {
         let failed = observer.snapshot().last().unwrap().clone();
         assert_eq!(failed.kind, "checkpoint_failed");
         assert_eq!(failed.payload, serde_json::json!({"reason":"spawn"}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_helper_reports_exit_code_while_descendant_holds_stdout() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 & exit 11"]);
+        let error = save_with_command(
+            None,
+            command,
+            Duration::from_secs(5),
+            Some(Path::new(NO_LOG_PATH)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CheckpointError::ExitStatus(status) if status.code() == Some(11)),
+            "unexpected checkpoint error: {error:?}"
+        );
     }
 
     /// The helper is already reaped when its exit status is known, so the
