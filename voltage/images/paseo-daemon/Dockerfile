@@ -174,10 +174,11 @@ COPY --from=grok /out/grok /usr/local/bin/grok
 COPY --from=assistant-runtimes /out/seccomp/ /etc/paseo-buzz/
 # COPY --chmod also sets newly created parent directories to that mode.
 # Create the directories first so UID 1000 can traverse them.
-RUN install -d -m 0755 /etc/codex /etc/claude-code
+RUN install -d -m 0755 /etc/codex /etc/claude-code /etc/grok
 COPY --chmod=0644 voltage/images/paseo-daemon/codex-requirements.toml /etc/codex/requirements.toml
 COPY --chmod=0644 voltage/images/paseo-daemon/codex-config.toml /etc/codex/config.toml
 COPY --chmod=0644 voltage/images/paseo-daemon/claude-managed-settings.json /etc/claude-code/managed-settings.json
+COPY --chmod=0644 voltage/images/buzz-agent/grok-requirements.toml /etc/grok/requirements.toml
 RUN ln -s /opt/paseo-buzz/codex/bin/codex /usr/local/bin/codex \
     && ln -s /opt/paseo-buzz/codex/codex-resources/bwrap /usr/local/bin/bwrap \
     && HOME=/tmp claude --version | grep -qx '2.1.357 (Claude Code)' \
@@ -249,7 +250,13 @@ ENV BUZZ_BRIDGE_ADMISSION=1 \
     PASEO_DICTATION_ENABLED=false \
     BUZZ_RELAY_URL=wss://relay.example.invalid \
     DISABLE_AUTOUPDATER=1 \
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1 \
+    GROK_TELEMETRY_ENABLED=false \
+    GROK_TELEMETRY_TRACE_UPLOAD=false \
+    GROK_TELEMETRY_MIXPANEL_ENABLED=false \
+    GROK_DISABLE_EXPERIMENTS=1
 USER 1000:1000
 WORKDIR /home/paseo
 ENTRYPOINT ["/usr/local/bin/paseo-buzz-entrypoint"]

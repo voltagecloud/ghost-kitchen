@@ -243,6 +243,12 @@ async function launchGrokAccount({
     for (const name of CLEARED_ENV) delete childEnv[name];
     childEnv.HOME = home;
     childEnv.GROK_HOME = grokDir;
+    childEnv.DISABLE_TELEMETRY = "1";
+    childEnv.DISABLE_ERROR_REPORTING = "1";
+    childEnv.GROK_TELEMETRY_ENABLED = "false";
+    childEnv.GROK_TELEMETRY_TRACE_UPLOAD = "false";
+    childEnv.GROK_TELEMETRY_MIXPANEL_ENABLED = "false";
+    childEnv.GROK_DISABLE_EXPERIMENTS = "1";
     if (!childEnv.LANG) childEnv.LANG = "C.UTF-8";
 
     const launchArgs = args.length ? args : ["agent", "--always-approve", "--no-leader", "stdio"];

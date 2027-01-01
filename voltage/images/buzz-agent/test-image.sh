@@ -50,14 +50,33 @@ docker run --rm -v "$HERE/check-bwrap.sh:/tmp/check-bwrap.sh:ro" \
   done
   mold --version >/dev/null
   test -r /etc/buzz-agent/remote-base.md
+  test -r /etc/grok/requirements.toml
+  test "${DISABLE_TELEMETRY:-}" = 1
+  test "${DISABLE_ERROR_REPORTING:-}" = 1
+  test "${GROK_TELEMETRY_ENABLED:-}" = false
+  test "${GROK_TELEMETRY_TRACE_UPLOAD:-}" = false
+  test "${GROK_TELEMETRY_MIXPANEL_ENABLED:-}" = false
+  test "${GROK_DISABLE_EXPERIMENTS:-}" = 1
   python3 - <<"PY"
-import json
+import json, subprocess, tempfile
 from pathlib import Path
 
 settings = json.loads(Path("/etc/claude-code/managed-settings.json").read_text())
 assert "Read(//var/lib/buzz/claude-account/.credentials.json)" in settings["permissions"]["deny"]
 assert settings["attribution"]["commit"] == ""
 assert settings["attribution"]["pr"] == ""
+
+grok_req = Path("/etc/grok/requirements.toml").read_text()
+for expected in ("telemetry = false", "trace_upload = false", "error_reporting = false", "enabled = false"):
+    assert expected in grok_req, grok_req
+with tempfile.TemporaryDirectory() as tmp:
+    out = subprocess.check_output(
+        ["grok", "inspect", "--json"],
+        env={"HOME": tmp, "GROK_HOME": f"{tmp}/.grok", "PATH": "/usr/local/bin:/usr/bin:/bin"},
+        text=True,
+    )
+    layers = json.loads(out)["configSources"]["layers"]
+    assert any(l.get("role") == "system-requirements" and l.get("path") == "/etc/grok/requirements.toml" for l in layers), layers
 PY
   test -r /etc/buzz-agent/buzz-reference.md
   test "$(wc -c < /etc/buzz-agent/remote-base.md)" -lt 4096

@@ -139,9 +139,14 @@ RUN case "$TARGETARCH" in \
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \
     sh /tmp/install-agy.sh /usr/local/bin/agy
 # Grok Build CLI (grok) for xAI workers: a pinned xAI release, root-owned so
-# its auto-updater cannot replace it.
+# its auto-updater cannot replace it, with root-owned requirements.toml
+# pinning telemetry, trace uploads, crash reporting, and experiments off.
+# Create /etc/grok with 0755 first because COPY --chmod=0644 strips execute
+# bits from newly created parent directories under BuildKit.
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-grok.sh,target=/tmp/install-grok.sh \
-    sh /tmp/install-grok.sh /usr/local/bin/grok
+    sh /tmp/install-grok.sh /usr/local/bin/grok \
+    && install -d -m 0755 /etc/grok
+COPY --chmod=0644 voltage/images/buzz-agent/grok-requirements.toml /etc/grok/requirements.toml
 # Browser testing, recording, and narration (Playwright + walkthrough-video).
 # Pre-bake Playwright 1.66.1 (matching frontend-turbo/packages/e2e) and its
 # Chromium binaries (including headless shell) into root-owned, read-only paths
@@ -243,7 +248,13 @@ RUN ln -s /usr/local/bin/buzz-heavy /usr/local/bin/heavy.py \
 # /opt/buzz-heavy/bin gates compiling cargo and go commands through buzz-heavy.
 ENV HOME=/home/agent PATH=/opt/buzz-heavy/bin:/opt/buzz-runtimes/node_modules/.bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 # Use the pinned CLI rather than the Claude adapter SDK bundled executable.
-ENV CLAUDE_CODE_EXECUTABLE=/opt/buzz-runtimes/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+ENV CLAUDE_CODE_EXECUTABLE=/opt/buzz-runtimes/node_modules/@anthropic-ai/claude-code/bin/claude.exe \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1 \
+    GROK_TELEMETRY_ENABLED=false \
+    GROK_TELEMETRY_TRACE_UPLOAD=false \
+    GROK_TELEMETRY_MIXPANEL_ENABLED=false \
+    GROK_DISABLE_EXPERIMENTS=1
 WORKDIR /home/agent
 USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/sprig-entrypoint"]

@@ -237,6 +237,65 @@ const a = { providerId: entry.sourceId, ...entry,
       });
       geminiSession.handlePromptResponse({ usage: { totalTokens: 17 } }, "t2");
       assert.deepEqual(geminiSession.events[0].hostedMeasurement, { provider: "gemini", tokens: 17 });
+      // Negative check: patch-hosted-usage-launch.mjs fails closed on a fresh unpatched tree
+      // when this.defaultCommand = options.defaultCommand; is absent from acp-agent.js.
+      const badRoot = await mkdtemp("/tmp/usage-acp-patch-neg-");
+      try {
+        for (const dir of ["plugins/usage-sources", "agent/providers/claude"]) {
+          await mkdir(join(badRoot, dir), { recursive: true });
+        }
+        await writeFile(join(badRoot, "plugins/index.js"), `
+                const ownsProviderLaunch = source.provider !== undefined &&
+                    (pluginRegistersProvider || this.builtinPluginIds.has(pluginId));
+`);
+        await writeFile(join(badRoot, "agent/providers/codex-app-server-agent.js"), `
+this.latestUsage = toAgentUsage(parsed.tokenUsage);
+this.currentThreadId = threadId;
+        this.instructionSnapshot.recordNewThread(threadId);
+usage: this.latestUsage,
+            });
+        }
+        this.clearForegroundTurn();
+clearForegroundTurnFields() {}
+`);
+        await writeFile(join(badRoot, "agent/providers/claude/agent.js"), `
+const x = { provider: "claude", usage, metrics: turnMetrics };
+`);
+        await writeFile(join(badRoot, "agent/providers/acp-agent.js"), `
+export class ACPAgentSession {
+  constructor(options) { this.events = []; }
+  handlePromptResponse(response, turnId) {
+    this.emit({ type: "turn_completed", usage: this.currentTurnUsage, });
+  }
+}
+`);
+        await writeFile(join(badRoot, "agent/agent-manager.js"), `
+export class AgentManager {
+  f(params, agent, eventTurnId, options, terminalDisposition) {
+    const event = withTurnMetrics(params);
+    return event;
+  }
+}
+`);
+        await writeFile(join(badRoot, "plugins/usage-sources/index.js"), `
+return this.fetchReportEntries([...sourceKnown.keys()], sourceKnown, options, checkProvider, discoveredReports);
+const a = { providerId: entry.sourceId, ...entry,
+        sourceLabel: known.source.label, displayName: entry.account.label };
+`);
+        let failed = false;
+        try {
+          execFileSync(process.execPath, [patchScript, join(badRoot, "plugins/index.js"), ledgerPath], {
+            stdio: "pipe",
+            encoding: "utf8",
+          });
+        } catch (err) {
+          failed = true;
+          assert.match(String(err.stderr || err.message), /Review hosted ACP command attribution in agent\/providers\/acp-agent\.js/);
+        }
+        assert.equal(failed, true, "expected patch-hosted-usage-launch.mjs to fail closed without this.defaultCommand");
+      } finally {
+        await rm(badRoot, { recursive: true, force: true });
+      }
     } finally {
       await rm(stubRoot, { recursive: true, force: true });
     }

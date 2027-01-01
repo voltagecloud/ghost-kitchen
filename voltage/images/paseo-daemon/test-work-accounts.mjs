@@ -455,6 +455,14 @@ writeFileSync(process.env.FAKE_REPORT, JSON.stringify({
   homeMode: statSync(process.env.HOME).mode & 0o777,
   authMode: statSync(authPath).mode & 0o777,
   hasKey: Boolean(saved["https://auth.x.ai::user-1"]?.key),
+  telemetryPins: {
+    DISABLE_TELEMETRY: process.env.DISABLE_TELEMETRY,
+    DISABLE_ERROR_REPORTING: process.env.DISABLE_ERROR_REPORTING,
+    GROK_TELEMETRY_ENABLED: process.env.GROK_TELEMETRY_ENABLED,
+    GROK_TELEMETRY_TRACE_UPLOAD: process.env.GROK_TELEMETRY_TRACE_UPLOAD,
+    GROK_TELEMETRY_MIXPANEL_ENABLED: process.env.GROK_TELEMETRY_MIXPANEL_ENABLED,
+    GROK_DISABLE_EXPERIMENTS: process.env.GROK_DISABLE_EXPERIMENTS,
+  },
   cleared: ["XAI_API_KEY", "GROK_API_KEY", "GROK_TOKEN", "GROK_AGENT_SECRET", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"].filter((k) => k in process.env),
 }));
 if (args[0] === "agent") process.exit(0);
@@ -481,6 +489,14 @@ setInterval(() => {}, 1000);
   assert.equal(grokInfo.homeMode, 0o700);
   assert.equal(grokInfo.authMode, 0o600);
   assert.equal(grokInfo.hasKey, true);
+  assert.deepEqual(grokInfo.telemetryPins, {
+    DISABLE_TELEMETRY: "1",
+    DISABLE_ERROR_REPORTING: "1",
+    GROK_TELEMETRY_ENABLED: "false",
+    GROK_TELEMETRY_TRACE_UPLOAD: "false",
+    GROK_TELEMETRY_MIXPANEL_ENABLED: "false",
+    GROK_DISABLE_EXPERIMENTS: "1",
+  });
   assert.deepEqual(grokInfo.cleared, []);
   assert.deepEqual(await readdir(grokRoot), [], "temp Grok HOME removed on exit");
 
