@@ -47,12 +47,21 @@ class RichLocal(Forge):
         self.env.update(PATH=os.environ['PATH'], GIT_ALLOW_PROTOCOL='file')
         return super().git(*args, **kw)
 
+    def source_url(self, repo):
+        return self.remote.as_uri()
+
     def api(self, path, body=None):
         self.live()
         if path == 'user':
             return {'id': 23}
         if body:
             return {'number': 31}
+        if path.startswith('repos/org/project/compare/'):
+            spec = path.split('/compare/', 1)[1]
+            left, right = spec.split('...', 1)
+            left_sha = git(self.remote, 'rev-parse', left).decode().strip()
+            mb = git(self.remote, 'merge-base', left_sha, right).decode().strip()
+            return {'merge_base_commit': {'sha': mb}, 'base_commit': {'sha': left_sha}}
         assert path == 'repos/org/project/pulls/31'
         base_sha = git(self.remote, 'rev-parse', 'main').decode().strip()
         head_sha = git(self.remote, 'rev-parse', self.branch).decode().strip()
@@ -328,5 +337,82 @@ with tempfile.TemporaryDirectory() as tmp:
                 extra={'correlation_id': 'abcdef012345', 'push_confirmed': False})
     )
     assert formatted == 'body missing [code=missing_body_file retryable=false cid=abcdef012345 push_confirmed=false]'
+
+    # 8. Pinned read-only review_pr: enforces PR number + expected SHA, rejects wrong PR / stale SHA / writes,
+    #    and delivers an expected-SHA source-pr checkout over a real UNIX socket.
+    current_head = git(remote, 'rev-parse', ro_settings['branch']).decode().strip()
+    expect_refused(RichLocal, ro_dir, dict(ro_settings, read_only=False,
+                                           identity=dict(name='Fixture', email='fixture@example.com',
+                                                         ssh_signing_key=key.read_text()),
+                                           review_pr={'number': 31, 'expected_sha': current_head}),
+                   code='policy_denied')
+    pinned_dir = root / 'ro-pinned'
+    pinned_dir.mkdir()
+    pinned_forge = RichLocal(pinned_dir, dict(ro_settings, review_pr={'number': 31, 'expected_sha': current_head}))
+    pinned_forge.remote = remote
+    pinned_forge.url = remote.as_uri()
+
+    # Seed refs/pull/31/head in the bare fixture origin so source_pr can fetch it.
+    git(remote, 'update-ref', 'refs/pull/31/head', current_head)
+
+    p_status, _ = dispatch(pinned_forge, {'action': 'status'})
+    assert p_status['write_lease']['mode'] == 'read_only'
+    assert p_status['write_lease']['active'] is False
+    assert p_status['write_lease']['assigned_pr'] == 31
+    assert p_status['write_lease']['expected_head'] == current_head
+    assert p_status['review_assignment'] == {'number': 31, 'expected_head': current_head, 'head_matches': None}
+
+    p_pr_status, _ = dispatch(pinned_forge, {'action': 'status', 'pr': 31})
+    assert p_pr_status['head_matches'] is True
+    expect_refused(dispatch, pinned_forge, {'action': 'status', 'pr': 32}, code='policy_denied')
+    expect_refused(dispatch, pinned_forge, {'action': 'source_pr', 'number': 32, 'expected_sha': current_head},
+                   code='policy_denied')
+    expect_refused(dispatch, pinned_forge, {'action': 'source_pr', 'number': 31, 'expected_sha': '0' * 40},
+                   code='head_drift')
+    expect_refused(dispatch, pinned_forge, {'action': 'checkout'}, code='read_only_sandbox')
+    expect_refused(dispatch, pinned_forge, {'action': 'publish', 'pr': 31}, code='read_only_sandbox')
+
+    # Full UNIX socket round-trip for status + source-pr import with expected-sha.
+    ro_sock = root / 'ro-review.sock'
+    ro_server = socket.socket(socket.AF_UNIX)
+    ro_server.bind(str(ro_sock))
+    ro_server.listen(4)
+
+    def serve_n(count):
+        for _ in range(count):
+            conn, _ = ro_server.accept()
+            with conn:
+                with patch.dict(lib['handle'].__globals__, {'peer': lambda c, u: None}):
+                    lib['handle'](conn, pinned_forge)
+
+    srv_thread = threading.Thread(target=serve_n, args=(2,))
+    srv_thread.start()
+    review_dest = root / 'review-checkout'
+    with patch.dict(lib['client'].__globals__, {'CLIENT': str(ro_sock), 'peer': lambda c, u: None}):
+        out_status = io.StringIO()
+        with patch.object(sys, 'argv', ['buzz-job-git', 'status']), contextlib.redirect_stdout(out_status):
+            lib['client']()
+        status_json = json.loads(out_status.getvalue())
+        assert status_json['write_lease']['mode'] == 'read_only'
+        assert status_json['review_assignment']['number'] == 31
+
+        out_src = io.StringIO()
+        with patch.object(sys, 'argv', ['buzz-job-git', 'source-pr', '31', str(review_dest),
+                                        '--expected-sha', current_head]), contextlib.redirect_stdout(out_src):
+            lib['client']()
+        src_json = json.loads(out_src.getvalue())
+        assert src_json['head'] == current_head
+    srv_thread.join(timeout=10)
+    ro_server.close()
+    assert git(review_dest, 'rev-parse', 'HEAD').decode().strip() == current_head
+    assert git(review_dest, 'rev-parse', 'refs/source/head').decode().strip() == current_head
+
+    # Drifted live PR head is rejected even when caller omits --expected-sha.
+    drifted_dir = root / 'ro-drifted'
+    drifted_dir.mkdir()
+    drifted_forge = RichLocal(drifted_dir, dict(ro_settings, review_pr={'number': 31, 'expected_sha': 'f' * 40}))
+    drifted_forge.remote = remote
+    drifted_forge.url = remote.as_uri()
+    expect_refused(dispatch, drifted_forge, {'action': 'source_pr', 'number': 31}, code='head_drift')
 
 print('PASS: read-only review mode, authoritative PR status, head drift, body validation, ambiguous push recovery, and structured diagnostics')

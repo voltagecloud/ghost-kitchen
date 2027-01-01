@@ -4,12 +4,15 @@ import os
 
 AGY = '/usr/local/bin/agy'
 ACP = '/usr/local/lib/buzz-gemini/agy'
-# The image supplies the system CA bundle. No inherited provider, proxy,
-# keyring, loader, or settings variables reach agy.
+# The image supplies the system CA bundle and root-owned browser/narration
+# assets. No inherited provider, proxy, keyring, loader, or settings variables
+# reach agy.
 GOOGLE_ENV = {
     'HOME': '/home/agent',
     'PATH': '/usr/local/bin:/usr/bin:/bin',
     'LANG': 'C.UTF-8',
+    'PLAYWRIGHT_BROWSERS_PATH': '/opt/playwright-browsers',
+    'WALKTHROUGH_CACHE': '/opt/walkthrough-video',
 }
 GIT_IDENTITY = ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL')
 
