@@ -24,6 +24,7 @@ mod classify;
 mod client;
 mod cluster;
 mod config;
+mod diagnostics;
 mod env;
 mod gc;
 mod identity;

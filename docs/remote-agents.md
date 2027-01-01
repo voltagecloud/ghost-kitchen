@@ -1545,9 +1545,10 @@ keys (`buzz-backend-kubernetes` library, `lifecycle.rs`):
 | Annotation | Values |
 | --- | --- |
 | `sandbox.voltage.cloud/lifecycle` | `ending` (a stop is draining), `ended` (a tombstone) |
-| `sandbox.voltage.cloud/ended-reason` | `stopped`, `completed`, `replaced`, `lost`, `binding-failed`, `bind-abandoned` |
+| `sandbox.voltage.cloud/ended-reason` | `stopped`, `completed`, `failed`, `replaced`, `lost`, `binding-failed`, `bind-abandoned` |
 | `sandbox.voltage.cloud/ended-at` | RFC 3339 apiserver time at which the tombstone was written |
 | `sandbox.voltage.cloud/checkpoint` | an S3 key that the reaper confirmed exists (see `checkpoint-source`), `missing`, or `unconfigured` |
+| `sandbox.voltage.cloud/failure-diagnostics` | bounded (<= 1024 B) sanitized JSON v1 failure evidence captured before Pod cleanup for `failed`, `binding-failed`, or `lost` tombstones |
 | `sandbox.voltage.cloud/recovered-from` | the generation of the tombstone that a recovered session replaced |
 
 The reaper lists each namespace in pages of 128 Sandboxes. It reads metadata
@@ -1588,6 +1589,51 @@ version `2`, and an owner annotation equal to the owner that its
 configuration lists for the namespace. It records a Warning Event for a
 managed Sandbox that it leaves alone (foreign owner, foreign Pod,
 inconsistent lifecycle).
+
+**Failure diagnostics.** Before a failed Sandbox is suspended and its Pod is
+deleted, `buzz-sandbox-reaper reconcile` persists bounded, sanitized JSON
+evidence in `sandbox.voltage.cloud/failure-diagnostics` (schema version `1`,
+capped at `1024` bytes) inside the same tombstone CAS merge patch. Only failed
+endings (`failed`, `binding-failed`, `lost`) persist diagnostics; non-failure
+endings (`completed`, `stopped`, `replaced`, `bind-abandoned`) clear the
+annotation (`null`). The Pod watch also caches per-Pod-UID failure snapshots in
+bounded memory so eviction or crash evidence survives if the Pod disappears
+before the reconcile pass runs. Diagnostics never block cleanup: if encoding
+exceeds the byte cap, optional fields are dropped or the annotation is omitted.
+
+Persisted fields (`FailureDiagnostics`, v1):
+
+- `version`: `1`.
+- `generation`, `pod_uid`: bound to the Sandbox's `sandbox.voltage.cloud/generation`
+  and `sandbox.voltage.cloud/initial-pod-uid`. Readers reject diagnostics whose
+  `generation` (or `pod_uid`, when both are present) disagrees with the Sandbox,
+  preventing cross-generation leakage.
+- `observed_at`: canonical RFC 3339 UTC apiserver timestamp.
+- `pod_phase`: closed enum (`Pending`, `Running`, `Succeeded`, `Failed`, `Unknown`).
+- `pod_reason`: sanitized ASCII alphanumeric token (e.g. `Evicted`), never raw
+  `Pod.status.message`.
+- `containers`: up to 2 failing containers (e.g. `agent` and native sidecar
+  `tools`), each with sanitized `name`, optional `restart_count > 0`, and
+  tagged `state`: `terminated` (`reason`, `exit_code`, optional `signal` in
+  `1..=128`, optional `finished_at`, optional `from_last_state`) or `waiting`
+  (`reason`, optional `last_terminated`). Raw termination/waiting messages,
+  logs, and secrets are never read or persisted. Exit code `137` with reason
+  `Error` is preserved verbatim and never inferred as `OOMKilled`.
+- `resources`: keeps `usage` (`memory_bytes`, `cpu_millicores`,
+  `ephemeral_storage_bytes`, `sampled_at`) strictly separate from `limits`
+  (configured `Pod.spec` quantities with units such as `4Gi`, `2000m`, `10Gi`).
+  **Resource usage gap:** under existing `buzz-sandbox-reaper` RBAC (`v1/Pod`
+  and `Sandbox` only, with no `metrics.k8s.io` or kubelet stats access),
+  `v1/Pod` exposes only configured `spec` requests/limits and no live or peak
+  utilization, so `resources.usage` remains omitted (`None`) rather than
+  inventing values or copying `limits`.
+
+`buzz-sandbox-reaper serve` (`pod_failure_watch`) reads and validates
+`sandbox.voltage.cloud/failure-diagnostics` after Pod cleanup and surfaces a
+bounded summary (<= 200 chars) in both the signed kind-9 thread failure notice
+content and the `["buzz-sandbox-failed", <sandbox>, <detail>]` tag. Missing,
+legacy, stale, cross-generation, or malformed annotations fall back to the
+existing `"failed"` / `"binding-failed"` / `"pod lost"` strings.
 
 **Checkpoint evidence.** After a successful checkpoint on stop, the harness
 writes `{"version":1,"checkpoint":"<key>"}` to `/dev/termination-log` (the

@@ -96,6 +96,45 @@ It cannot attest to a completed review or replace a verdict.
   `sources` map in `job-repositories.json`; absent means denied. See
   `voltage/images/buzz-agent/README.md`.
 
+### Preserved failure diagnostics and Order Up controller follow-up
+
+When a Sandbox Pod crashes, is evicted, or disappears before `pod_failure_watch`
+scans it, `buzz-sandbox-reaper reconcile` persists bounded (<= 1024 B),
+sanitized v1 JSON diagnostics in `sandbox.voltage.cloud/failure-diagnostics` on
+the failed Sandbox tombstone (`ended-reason` in `failed`, `binding-failed`,
+`lost`) before the Sandbox is suspended and the Pod is deleted. See
+[Failure diagnostics](remote-agents.md#sandbox-lifecycle) for the full schema.
+
+In-repo delivery paths:
+
+1. **Sandbox tombstone annotation (`sandbox.voltage.cloud/failure-diagnostics`):**
+   stored directly on the Sandbox object that Order Up already inspects via
+   `sandbox.voltage.cloud/job-session-id` and `sandbox.voltage.cloud/ended-reason`.
+2. **Signed Buzz thread notice (`buzz-sandbox-failed`):** `pod_failure_watch`
+   reads the validated annotation after Pod cleanup and surfaces the bounded
+   summary in both the kind-9 message body and the signed
+   `["buzz-sandbox-failed", <sandbox>, <detail>]` tag (forwarded to the caller
+   by `buzz acp-bridge`), falling back to `"failed"` / `"binding-failed"` /
+   `"pod lost"` for legacy or missing data.
+
+**Follow-up needed in the separate Order Up controller (`order-up-server`):**
+
+- When reconciling a failed/lost worker Sandbox matched by
+  `sandbox.voltage.cloud/job-session-id`, read and validate
+  `sandbox.voltage.cloud/failure-diagnostics` (`version == 1`, `generation`
+  matching `sandbox.voltage.cloud/generation`, and `pod_uid` matching
+  `sandbox.voltage.cloud/initial-pod-uid` when present), keeping fallback to
+  `ended-reason` when absent or malformed.
+- Record `pod_phase`, `pod_reason` (e.g. `Evicted`), `containers` (both `agent`
+  and `tools` termination `reason`, `exit_code`, `signal`, `finished_at`, or
+  fatal `waiting` state), `resources.limits`, and `resources.usage` (when
+  present) in run attempt diagnostics without inferring `OOMKilled` from exit
+  `137` or presenting `resources.limits` as observed usage.
+- Under current `buzz-sandbox-reaper` RBAC (no `metrics.k8s.io` or kubelet
+  stats access), `resources.usage` is omitted (`None`). Capturing live or peak
+  memory/CPU/ephemeral-storage usage requires a separate approved metrics
+  source with explicit RBAC and unit/timestamp provenance.
+
 ### UID 10001 vs UID 10002 isolation invariants
 
 All UID, GID, mount, and socket constants come from `buzz_sdk::isolation`
