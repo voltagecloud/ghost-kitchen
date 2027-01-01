@@ -114,8 +114,8 @@ export const noSubscriptionsHint =
   " Agents on the Developer profile can use model credentials you enroll separately. Whether those credentials are present or valid is not checked here, so this does not mean your agents are unusable.";
 
 /**
- * Ghost Kitchen Setup → Accounts: the owner's hosted accounts across all 3
- * providers (Claude, ChatGPT/Codex, Gemini) with one-click inline sign-in,
+ * Ghost Kitchen Setup → Accounts: the owner's hosted accounts across all 4
+ * providers (Claude, ChatGPT/Codex, Gemini, Grok) with one-click inline sign-in,
  * live status, Rename, Discard (pending), and owner-only Revoke.
  */
 export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, liveMarks, onSnapshot, onAccountsChanged, children }: {
@@ -228,7 +228,7 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, l
 
   return <>{store.enabled && <SettingsSection title="Accounts"><SettingsCard>
     <SettingsRow label={ready.length ? `Ready · ${ready.map(account => account.alias).join(", ")}` : "No subscriptions ready yet"}
-      hint={ready.length ? "Use these accounts in Routing & personas without signing in again. Add account connects another subscription." : `Sign in once to use Claude Code, Codex, or Gemini with both your routed agents and your hosted Paseo personal assistant. Hosted Gemini requires a Voltage Google account.${noSubscriptionsHint}`} />
+      hint={ready.length ? "Use these accounts in Routing & personas without signing in again. Add account connects another subscription." : `Sign in once to use Claude Code, Codex, Gemini, or Grok with both your routed agents and your hosted Paseo personal assistant. Hosted Gemini requires a Voltage Google account.${noSubscriptionsHint}`} />
     <SettingsSelect<HostedProvider> label="Provider" value={provider} disabled={locked}
       options={hostedProviders.map(([value, label]) => ({ value, label }))} onValueChange={setProvider} />
     <SettingsInput key={`alias-${generation}`} label="Account name" initialValue="" disabled={locked}

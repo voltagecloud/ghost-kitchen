@@ -53,9 +53,10 @@ test("lists codex models with descriptions and efforts", async () => {
   assert.deepEqual(calls[0].args, ["provider", "models", "codex", "--json"]);
 });
 
-test("gemini has no listing and never runs the CLI", async () => {
+test("gemini and grok have no listing and never run the CLI", async () => {
   const { exec, calls } = fakeExec([]);
   assert.equal(await listProviderModels(exec, "gemini"), null);
+  assert.equal(await listProviderModels(exec, "grok"), null);
   assert.equal(calls.length, 0);
 });
 

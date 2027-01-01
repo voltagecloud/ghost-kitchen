@@ -138,6 +138,10 @@ RUN case "$TARGETARCH" in \
 # so its background updater cannot replace it.
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \
     sh /tmp/install-agy.sh /usr/local/bin/agy
+# Grok Build CLI (grok) for xAI workers: a pinned xAI release, root-owned so
+# its auto-updater cannot replace it.
+RUN --mount=type=bind,source=voltage/images/buzz-agent/install-grok.sh,target=/tmp/install-grok.sh \
+    sh /tmp/install-grok.sh /usr/local/bin/grok
 # Browser testing, recording, and narration (Playwright + walkthrough-video).
 # Pre-bake Playwright 1.66.1 (matching frontend-turbo/packages/e2e) and its
 # Chromium binaries (including headless shell) into root-owned, read-only paths
@@ -193,6 +197,9 @@ COPY --chmod=0755 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/buz
 COPY --chmod=0644 voltage/images/buzz-agent/buzz_gemini.py /usr/local/bin/buzz_gemini.py
 RUN install -d -m 0755 /usr/local/lib/buzz-gemini
 COPY --chmod=0755 voltage/images/buzz-agent/buzz_gemini.py /usr/local/lib/buzz-gemini/agy
+COPY --chmod=0644 voltage/images/buzz-agent/buzz_grok.py /usr/local/bin/buzz_grok.py
+RUN install -d -m 0755 /usr/local/lib/buzz-grok
+COPY --chmod=0755 voltage/images/buzz-agent/buzz_grok.py /usr/local/lib/buzz-grok/grok
 COPY --chmod=0755 voltage/images/buzz-agent/claude-signin.py /usr/local/bin/buzz-claude-signin
 # Claude Code's tools may not read or change a Claude account runner's login.
 # Managed settings outrank user settings, so the agent cannot lift the denial.

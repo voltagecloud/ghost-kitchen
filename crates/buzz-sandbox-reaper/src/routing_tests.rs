@@ -32,6 +32,7 @@ fn account(c: char, provider: &str, status: Status, org: Option<&str>) -> Stored
         status,
         created_at: 1,
         gemini_login: None,
+        grok_login: None,
         codex_worker: (provider == "codex" && status == Status::Ready).then(|| {
             crate::work_accounts::CodexWorker::Active(
                 serde_json::from_value(json!("at-fixture")).unwrap(),
@@ -198,6 +199,7 @@ async fn a_claude_delivery_scrubs_codex_settings_from_every_environment() {
             owner: owner().public_key(),
             route: route('a', CLAUDE),
             login: None,
+            grok_login: None,
             codex: None,
             codex_grant: None,
             claude_token: None,
@@ -1418,6 +1420,7 @@ async fn codex_admission_rechecks_the_worker_credential_after_sandbox_creation()
         owner: owner().public_key(),
         route: route('a', CODEX),
         login: None,
+        grok_login: None,
         codex: Some(serde_json::from_value(json!("at-fixture")).unwrap()),
         codex_grant: None,
         claude_token: None,
@@ -1798,6 +1801,7 @@ async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
             owner: owner().public_key(),
             route: route('b', CODEX),
             login: None,
+            grok_login: None,
             codex: None,
             codex_grant: Some(grant.clone()),
             claude_token: None,
@@ -1836,6 +1840,7 @@ async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
             owner: owner().public_key(),
             route: route('a', CLAUDE),
             login: None,
+            grok_login: None,
             codex: None,
             codex_grant: None,
             claude_token: Some(AccountToken::new("sk-ant-oat01-synthetic".into())),
@@ -1856,6 +1861,7 @@ fn provider_parse_display_serde_and_policy_invariants() {
         ("claude", Provider::Claude, "Claude", true, false),
         ("codex", Provider::Codex, "Codex", true, false),
         ("gemini", Provider::Gemini, "Gemini", false, true),
+        ("grok", Provider::Grok, "Grok", false, true),
     ] {
         assert_eq!(Provider::parse(wire), Some(expected));
         assert_eq!(expected.as_str(), wire);
@@ -1887,6 +1893,225 @@ fn provider_parse_display_serde_and_policy_invariants() {
         harness_provider(Some("/usr/local/bin/agy")),
         Some(Provider::Gemini)
     );
+    assert_eq!(
+        harness_provider(Some("/usr/local/bin/grok")),
+        Some(Provider::Grok)
+    );
     assert_eq!(harness_provider(Some("unknown-bin")), None);
     assert_eq!(harness_provider(None), None);
+}
+
+#[tokio::test]
+async fn grok_delivery_admission_live_route_and_cross_provider_scrubbing() {
+    use crate::work_accounts::GrokLogin;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let valid_b64 = STANDARD
+        .encode(json!({"https://auth.x.ai::user-1": {"key": "xai-synthetic-1"}}).to_string());
+    let rotated_b64 = STANDARD
+        .encode(json!({"https://auth.x.ai::user-1": {"key": "xai-synthetic-2"}}).to_string());
+    let login = GrokLogin::new(valid_b64.clone());
+    let state = sandbox_fake::Shared::default();
+    let client = sandbox_fake::client(&state);
+    let make_deploy = |cmd: &str| {
+        let mut agent_launch = launch();
+        agent_launch["launch"]["command"] = json!(cmd);
+        let req = buzz_backend_kubernetes::provider::parse(json!({
+            "op": "deploy",
+            "agent": agent_launch,
+            "provider_config": {"sandbox": {"channel_id": CHANNEL, "thread_root": "1".repeat(64)}},
+        }))
+        .unwrap();
+        let target = Target::Managed {
+            client: client.clone(),
+            namespace: NS.into(),
+            agent: agent().public_key(),
+            owner: owner().public_key(),
+            defaults: serde_json::Map::new(),
+            env: BTreeMap::new(),
+            gate: None,
+        };
+        (req, target)
+    };
+
+    // Shared requesters are refused for Grok even when isolated.
+    assert!(!serves(Requester::Shared, Provider::Grok, true));
+    assert!(serves(Requester::Owner, Provider::Grok, false));
+
+    // Delivery::Grok sets grok command, GROK_LAUNCH_LOGIN, grok_account, and scrubs xAI/Grok/profile vars.
+    let grok_delivery = Delivery::Grok {
+        key: "g".repeat(26),
+        login: login.clone(),
+        model: Some("grok-4.6".into()),
+        effort: Some("high".into()),
+        policy_active: true,
+        admission: Admission {
+            owner: owner().public_key(),
+            route: route('g', "grok"),
+            login: None,
+            grok_login: Some(login.clone()),
+            codex: None,
+            codex_grant: None,
+            claude_token: None,
+        },
+    };
+    let (mut req, mut target) = make_deploy("claude-agent-acp");
+    if let wire::Request::Deploy(ref mut deploy) = req {
+        deploy
+            .agent
+            .env_vars
+            .insert("XAI_API_KEY".into(), "xai-leaked".into());
+        deploy
+            .agent
+            .env_vars
+            .insert("GROK_HOME".into(), "/tmp/evil".into());
+    }
+    grok_delivery.apply(&mut req, &mut target).unwrap();
+    let Target::Managed { env, defaults, .. } = target else {
+        unreachable!()
+    };
+    assert_eq!(env[buzz_backend_kubernetes::GROK_LAUNCH_LOGIN], valid_b64);
+    assert_eq!(env["BUZZ_ACP_MODEL"], "grok-4.6");
+    assert_eq!(env["BUZZ_ACP_EFFORT_LEVEL"], "high");
+    assert_eq!(defaults["grok_account"], "g".repeat(26));
+    assert!(!env.contains_key("XAI_API_KEY"));
+    assert!(!env.contains_key("GROK_HOME"));
+    if let wire::Request::Deploy(ref deploy) = req {
+        assert!(!deploy.agent.env_vars.contains_key("XAI_API_KEY"));
+        assert!(!deploy.agent.env_vars.contains_key("GROK_HOME"));
+        assert_eq!(
+            deploy.agent.launch.as_ref().unwrap().command.as_deref(),
+            Some("/usr/local/bin/grok")
+        );
+    }
+
+    // Cross-provider Delivery::Claude from a Grok harness strips XAI_*/GROK_*/GROK_LAUNCH_LOGIN.
+    let claude_delivery = Delivery::Claude {
+        key: "a".repeat(26),
+        service_account: "claude-runner".into(),
+        profile: "arn:aws:iam::000000000000:role/routed".into(),
+        isolated: false,
+        token: None,
+        model: None,
+        effort: None,
+        policy_active: false,
+        admission: Admission {
+            owner: owner().public_key(),
+            route: route('a', CLAUDE),
+            login: None,
+            grok_login: None,
+            codex: None,
+            codex_grant: None,
+            claude_token: None,
+        },
+    };
+    let (mut req, mut target) = make_deploy("grok");
+    if let wire::Request::Deploy(ref mut deploy) = req {
+        deploy
+            .agent
+            .env_vars
+            .insert("XAI_API_KEY".into(), "xai-leak".into());
+        deploy
+            .agent
+            .env_vars
+            .insert("GROK_HOME".into(), "/tmp/grok".into());
+        deploy.agent.env_vars.insert(
+            buzz_backend_kubernetes::GROK_LAUNCH_LOGIN.into(),
+            valid_b64.clone(),
+        );
+    }
+    claude_delivery.apply(&mut req, &mut target).unwrap();
+    if let wire::Request::Deploy(ref deploy) = req {
+        assert!(!deploy.agent.env_vars.contains_key("XAI_API_KEY"));
+        assert!(!deploy.agent.env_vars.contains_key("GROK_HOME"));
+        assert!(!deploy
+            .agent
+            .env_vars
+            .contains_key(buzz_backend_kubernetes::GROK_LAUNCH_LOGIN));
+    }
+
+    // Admission re-check fails when grok_login rotates out from under the launch.
+    let mut grok_acct = account('g', "grok", Status::Ready, None);
+    grok_acct.grok_login = Some(login.clone());
+    Store::write(
+        client.clone(),
+        NS,
+        owner().public_key(),
+        "",
+        vec![grok_acct],
+        Pool::default(),
+    )
+    .await
+    .unwrap();
+    let admission = Admission {
+        owner: owner().public_key(),
+        route: route('g', "grok"),
+        login: None,
+        grok_login: Some(login),
+        codex: None,
+        codex_grant: None,
+        claude_token: None,
+    };
+    admission.admit(&client, NS).await.unwrap();
+    let mut store = Store::load(client.clone(), NS, admission.owner)
+        .await
+        .unwrap();
+    store.accounts[0].grok_login = Some(GrokLogin::new(rotated_b64));
+    Store::write(
+        client.clone(),
+        NS,
+        admission.owner,
+        &store.revision,
+        store.accounts,
+        store.pool,
+    )
+    .await
+    .unwrap();
+    assert!(admission.admit(&client, NS).await.is_err());
+
+    // live_route recognizes GROK_ACCOUNT_LABEL on a live Sandbox.
+    let channel = "0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10";
+    let root = "ab".repeat(32);
+    let agent_hex = agent().public_key().to_hex();
+    let sb = serde_json::from_value::<kube::core::DynamicObject>(json!({
+        "apiVersion": "agents.x-k8s.io/v1alpha1",
+        "kind": "Sandbox",
+        "metadata": {
+            "name": "s-grok",
+            "namespace": NS,
+            "labels": {
+                "sandbox.voltage.cloud/agent-pubkey": &agent_hex[..32],
+            },
+            "annotations": {
+                buzz_backend_kubernetes::lifecycle::ANNOTATION_PUBKEY_FULL: agent_hex,
+                buzz_backend_kubernetes::lifecycle::CHANNEL: channel,
+                buzz_backend_kubernetes::lifecycle::THREAD: root,
+            }
+        },
+        "spec": {
+            "podTemplate": {
+                "metadata": {
+                    "labels": {
+                        buzz_backend_kubernetes::GROK_ACCOUNT_LABEL: "g".repeat(26),
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let sandboxes: kube::Api<kube::core::DynamicObject> = kube::Api::namespaced_with(
+        client.clone(),
+        NS,
+        &buzz_backend_kubernetes::lifecycle::sandbox_resource(),
+    );
+    sandboxes
+        .create(&kube::api::PostParams::default(), &sb)
+        .await
+        .unwrap();
+    assert_eq!(
+        live_route(&client, NS, (agent().public_key(), channel, &root))
+            .await
+            .unwrap(),
+        Some(Some("g".repeat(26)))
+    );
 }

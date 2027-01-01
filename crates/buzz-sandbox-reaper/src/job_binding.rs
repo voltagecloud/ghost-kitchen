@@ -982,7 +982,7 @@ mod tests {
         assert_eq!(conflict_reply["ok"], false);
         assert_eq!(conflict_reply["code"], "job_binding_conflict");
 
-        // Now verify `apply` + `provider::run` works uniformly for direct AND all 3 routed subscriptions!
+        // Now verify `apply` + `provider::run` works uniformly for direct AND all 4 routed subscriptions!
         let developer = Developer {
             id: "dev".into(),
             owner: owner.public_key(),
@@ -997,6 +997,7 @@ mod tests {
             Some("claude_account"),
             Some("codex_account"),
             Some("gemini_account"),
+            Some("grok_account"),
         ] {
             let mut per_defaults = defaults.clone();
             if let Some(field) = account_field {

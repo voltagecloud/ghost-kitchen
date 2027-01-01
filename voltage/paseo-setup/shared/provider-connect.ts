@@ -22,6 +22,7 @@ export const liveStates: readonly ConnectState[] = ["starting", "waiting_for_bro
 export const pollMs = 3000;
 
 const claudeAuthorizeHosts = ["claude.com", "claude.ai", "platform.claude.com", "console.anthropic.com"];
+const grokAuthorizeHosts = ["accounts.x.ai", "auth.x.ai"];
 
 /** Validate a provider authorize/device link against the manager's allowlist. */
 export function isAuthorizeUrlFor(provider: string, value: string): boolean {
@@ -38,12 +39,21 @@ export function isAuthorizeUrlFor(provider: string, value: string): boolean {
   if (provider === "codex") {
     return url.hostname === "auth.openai.com" && url.pathname === "/codex/device" && !url.search && !url.hash;
   }
+  if (provider === "grok") {
+    return grokAuthorizeHosts.includes(url.hostname)
+      && (url.pathname === "/oauth2/device" || url.pathname.startsWith("/oauth2/device/"))
+      && !url.hash;
+  }
   return false;
 }
 
-/** Same rule as the CLI: HTTPS on an allowlisted sign-in host for Claude, Codex, or Gemini. */
+/** Same rule as the CLI: HTTPS on an allowlisted sign-in host for Claude, Codex, Gemini, or Grok. */
 export const authorizeUrl = z.string().max(4096).refine(
-  value => isAuthorizeUrlFor("claude", value) || isAuthorizeUrlFor("codex", value) || isAuthorizeUrlFor("gemini", value),
+  value =>
+    isAuthorizeUrlFor("claude", value) ||
+    isAuthorizeUrlFor("codex", value) ||
+    isAuthorizeUrlFor("gemini", value) ||
+    isAuthorizeUrlFor("grok", value),
   "Not a provider sign-in link.",
 );
 
@@ -77,8 +87,8 @@ export const providerConnectCode = defineRpc({ name: "setup.provider.connect-cod
 export const providerConnectCancel = defineRpc({ name: "setup.provider.connect-cancel",
   input: target.extend({ attempt: attemptId.optional() }), output: connectReply });
 
-/** Providers with inline browser/device connection: all 3 providers. */
-export const browserProviders: readonly HostedProvider[] = ["claude", "codex", "gemini"];
+/** Providers with inline browser/device connection: all 4 providers. */
+export const browserProviders: readonly HostedProvider[] = ["claude", "codex", "gemini", "grok"];
 
 export type RowState = "ready" | "connecting" | "needs_code" | "expired" | "failed" | "idle" | "terminal";
 export type RowAction = "open" | "paste" | "retry" | "connect" | null;

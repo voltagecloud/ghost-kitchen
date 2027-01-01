@@ -36,7 +36,7 @@ pub const MAX_EFFORT_BYTES: usize = 64;
 
 /// Providers this release can route. Stored values stay plain strings, so a
 /// new provider needs a code change but no schema migration.
-pub const PROVIDERS: &[&str] = &["codex", "claude", "gemini"];
+pub const PROVIDERS: &[&str] = &["codex", "claude", "gemini", "grok"];
 
 /// Whether `provider` is one this release can route.
 pub fn is_provider(provider: &str) -> bool {
@@ -121,6 +121,19 @@ pub fn authorize_url_for(provider: &str, url: &str) -> Option<String> {
                 && parsed.password().is_none()
                 && parsed.path() == "/codex/device"
                 && parsed.query().is_none()
+                && parsed.fragment().is_none())
+            .then(|| parsed.to_string())
+        }
+        "grok" => {
+            let parsed = url::Url::parse(url).ok()?;
+            let host = parsed.host_str()?;
+            let path = parsed.path();
+            (parsed.scheme() == "https"
+                && matches!(host, "accounts.x.ai" | "auth.x.ai")
+                && parsed.port().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && (path == "/oauth2/device" || path.starts_with("/oauth2/device/"))
                 && parsed.fragment().is_none())
             .then(|| parsed.to_string())
         }
@@ -513,6 +526,9 @@ pub struct LevelSpec {
     /// Target for `gemini`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini: Option<ProviderTarget>,
+    /// Target for `grok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok: Option<ProviderTarget>,
 }
 
 impl LevelSpec {
@@ -521,6 +537,7 @@ impl LevelSpec {
         self.claude.as_ref().is_none_or(ProviderTarget::valid)
             && self.codex.as_ref().is_none_or(ProviderTarget::valid)
             && self.gemini.as_ref().is_none_or(ProviderTarget::valid)
+            && self.grok.as_ref().is_none_or(ProviderTarget::valid)
     }
 
     /// Look up the target for `provider`.
@@ -529,6 +546,7 @@ impl LevelSpec {
             "claude" => self.claude.as_ref(),
             "codex" => self.codex.as_ref(),
             "gemini" => self.gemini.as_ref(),
+            "grok" => self.grok.as_ref(),
             _ => None,
         }
     }
@@ -569,6 +587,7 @@ impl ModelPolicy {
                 claude: target("claude-sonnet-4-6", "medium"),
                 codex: target("gpt-5.4", "medium"),
                 gemini: target("gemini-2.5-pro", "medium"),
+                grok: target("grok-4.6", "medium"),
             },
         );
         levels.insert(
@@ -577,6 +596,7 @@ impl ModelPolicy {
                 claude: target("claude-opus-4-6", "high"),
                 codex: target("gpt-5.4", "high"),
                 gemini: target("gemini-2.5-pro", "high"),
+                grok: target("grok-4.6", "high"),
             },
         );
         Self {
@@ -1342,10 +1362,21 @@ mod tests {
         assert!(authorize_url_for("codex", "https://auth.openai.com/codex/device").is_some());
         assert!(authorize_url_for("codex", "https://auth.openai.com/codex/device?x=1").is_none());
         assert!(authorize_url_for("codex", "https://claude.ai/oauth/authorize?a=1").is_none());
+        assert!(authorize_url_for("grok", "https://accounts.x.ai/oauth2/device").is_some());
+        assert!(authorize_url_for(
+            "grok",
+            "https://accounts.x.ai/oauth2/device?user_code=WQZ8-GWWQ"
+        )
+        .is_some());
+        assert!(authorize_url_for("grok", "https://auth.x.ai/oauth2/device").is_some());
+        assert!(authorize_url_for("grok", "https://grok.com/supergrok").is_none());
+        assert!(authorize_url_for("grok", "https://accounts.x.ai/other").is_none());
+        assert!(authorize_url_for("grok", "https://evil.example/oauth2/device").is_none());
         assert!(is_signin_code_for("claude", "fixture-code#state"));
         assert!(!is_signin_code_for("claude", "4/0AeanS0_code"));
         assert!(is_signin_code_for("gemini", "4/0AeanS0_code"));
         assert!(!is_signin_code_for("codex", "fixture-code#state"));
+        assert!(!is_signin_code_for("grok", "fixture-code#state"));
         assert!(is_user_code("ABCD-12345"));
         assert!(is_user_code("WXYZ-9876"));
         assert!(!is_user_code("abcd-12345"));

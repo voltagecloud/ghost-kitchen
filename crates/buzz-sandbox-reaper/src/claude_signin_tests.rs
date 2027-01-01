@@ -213,6 +213,7 @@ async fn fixture(claude_status: Status) -> Fixture {
         status,
         created_at: 1,
         gemini_login: None,
+        grok_login: None,
         codex_worker: (provider == "codex").then(|| {
             crate::work_accounts::CodexWorker::Active(
                 serde_json::from_value(json!("at-synthetic")).unwrap(),
@@ -1050,6 +1051,7 @@ async fn unified_codex_and_gemini_browser_signin_persist_broker_and_login() {
         status: Status::Pending,
         created_at: 2,
         gemini_login: None,
+        grok_login: None,
         codex_worker: None,
         codex_grant: None,
         token: None,
@@ -1063,6 +1065,7 @@ async fn unified_codex_and_gemini_browser_signin_persist_broker_and_login() {
         status: Status::Pending,
         created_at: 3,
         gemini_login: None,
+        grok_login: None,
         codex_worker: None,
         codex_grant: None,
         token: None,
@@ -1210,6 +1213,7 @@ async fn concurrent_revoke_during_codex_claim_cleans_up_broker_secret_and_fails(
         status: Status::Pending,
         created_at: 2,
         gemini_login: None,
+        grok_login: None,
         codex_worker: None,
         codex_grant: None,
         token: None,
@@ -1348,6 +1352,7 @@ async fn unified_codex_renew_preserves_model_policy_and_clears_legacy_worker() {
         status: Status::Ready,
         created_at: 2,
         gemini_login: None,
+        grok_login: None,
         codex_worker: Some(crate::work_accounts::CodexWorker::Active(
             legacy_token.clone(),
         )),
@@ -1457,4 +1462,121 @@ async fn signin_spec_never_inherits_user_namespace_seccomp_or_shm_options() {
             .iter()
             .all(|v| v.name != "dshm"));
     }
+}
+
+#[tokio::test]
+async fn grok_signin_progress_claim_and_mark_cleanup_track_grok_account_label() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let f = fixture(Status::Pending).await;
+    let grok_key = "g".repeat(26);
+    let grok_id = format!("wa_{grok_key}");
+    let store = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let mut accounts = store.accounts.clone();
+    accounts.push(Stored {
+        id: grok_id.clone(),
+        provider: Provider::Grok.as_str().into(),
+        alias: "Grok".into(),
+        org: None,
+        status: Status::Pending,
+        created_at: 2,
+        gemini_login: None,
+        grok_login: None,
+        codex_worker: None,
+        codex_grant: None,
+        token: None,
+        token_expires_at: None,
+    });
+    Store::write(
+        f.client.clone(),
+        NS,
+        owner().public_key(),
+        &store.revision,
+        accounts,
+        store.pool,
+    )
+    .await
+    .unwrap();
+
+    // progress_reply_for validates xAI device-auth URL + user_code and rejects non-device grok.com URLs.
+    let ok_progress = Progress {
+        state: SigninState::WaitingForBrowser,
+        url: Some("https://accounts.x.ai/oauth2/device?user_code=WQZ8-GWWQ".into()),
+        needs_code: false,
+        user_code: Some("WQZ8-GWWQ".into()),
+    };
+    let reply = progress_reply_for("grok", &grok_id, "pod-grok-1", ok_progress);
+    assert_eq!(reply["state"], "waiting_for_browser");
+    assert_eq!(
+        reply["url"],
+        "https://accounts.x.ai/oauth2/device?user_code=WQZ8-GWWQ"
+    );
+    assert_eq!(reply["user_code"], "WQZ8-GWWQ");
+    assert_eq!(reply["needs_code"], false);
+
+    let bad_progress = Progress {
+        state: SigninState::WaitingForBrowser,
+        url: Some("https://grok.com/supergrok".into()),
+        needs_code: false,
+        user_code: Some("WQZ8-GWWQ".into()),
+    };
+    let bad_reply = progress_reply_for("grok", &grok_id, "pod-grok-1", bad_progress);
+    assert!(bad_reply.get("url").is_none());
+
+    // claim_and_persist stores GrokLogin and marks the account Ready.
+    let login_b64 = STANDARD.encode(
+        json!({"https://auth.x.ai::u": {"key": "xai-claimed-token", "email": "dev@voltage.cloud"}})
+            .to_string(),
+    );
+    *f.link.claimed.lock().unwrap() = Some(ClaimedCredential::Grok {
+        login: login_b64.clone(),
+        email: Some("dev@voltage.cloud".into()),
+    });
+    claim_and_persist(
+        &f.context(),
+        &grok_id,
+        &grok_key,
+        "grok",
+        "pod-grok-1",
+        SocketAddr::from(([127, 0, 0, 1], 19999)),
+        "tok",
+    )
+    .await
+    .unwrap();
+    let updated = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let saved = updated.get(&grok_id).unwrap();
+    assert_eq!(saved.status, Status::Ready);
+    assert_eq!(saved.alias, "dev@voltage.cloud");
+    assert_eq!(saved.grok_login.as_ref().unwrap().value(), login_b64);
+
+    // mark_cleanup reports cleanup_pending=true when a revoked Grok Pod still holds GROK_ACCOUNT_LABEL.
+    let pods: Api<Pod> = Api::namespaced(f.client.clone(), NS);
+    let pod: Pod = serde_json::from_value(json!({
+        "metadata": {
+            "name": "grok-leftover",
+            "labels": {
+                buzz_backend_kubernetes::GROK_ACCOUNT_LABEL: grok_key,
+            }
+        }
+    }))
+    .unwrap();
+    pods.create(&PostParams::default(), &pod).await.unwrap();
+    let mut public = json!({
+        "accounts": [{
+            "id": grok_id,
+            "provider": "grok",
+            "alias": "dev@voltage.cloud",
+            "org": null,
+            "status": "revoked",
+        }]
+    });
+    mark_cleanup(&f.client, NS, &mut public).await;
+    assert_eq!(
+        public["accounts"][0]["cleanup_pending"], true,
+        "mark_cleanup must detect live GROK_ACCOUNT_LABEL pods"
+    );
 }

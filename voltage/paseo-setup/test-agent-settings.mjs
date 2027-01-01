@@ -128,8 +128,9 @@ test("validation follows the agreed bounds and protected names, with specific er
   assert.equal(issues(settings({ instructions: "pair 😀\n\ttabs" })).length, 0);
   assert.equal(contract.agentSettingsValue.safeParse(settings({ effort: "turbo" })).success, false);
   assert.equal(contract.agentSettingsValue.safeParse(settings({ runtime: "goose" })).success, false);
-  // Gemini runs on the Antigravity CLI; its model is optional, like Codex and Claude Code.
+  // Gemini and Grok run on ACP CLIs; their models are optional, like Codex and Claude Code.
   assert.deepEqual(issues(settings({ runtime: "gemini", model: null })), []);
+  assert.deepEqual(issues(settings({ runtime: "grok", model: null })), []);
 
   const refused = [
     "BUZZ_ACP_NO_PRESENCE", "buzz_relay_url", "NOSTR_PRIVATE_KEY", "GITHUB_TOKEN", "gh_token",

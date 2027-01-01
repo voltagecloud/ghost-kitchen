@@ -17,7 +17,7 @@ export function instructionsWireError(instructions: string): string | null {
 
 /** Existing registration settings, with no launch payload or environment. Every field is required; null clears model or effort. */
 export const registeredSettings = z.object({
-  runtime: z.enum(["codex", "claude", "gemini", "buzz-agent"]),
+  runtime: z.enum(["codex", "claude", "gemini", "grok", "buzz-agent"]),
   model: z.string().nullable(),
   effort: z.enum(["low", "medium", "high", "xhigh", "max"]).nullable(),
   instructions: z.string(),
@@ -35,7 +35,7 @@ export type RegisteredSettings = z.infer<typeof registeredSettings>;
 export const registeredRecovery = z.object({ code: z.literal("stored_instructions_unavailable"), stored_bytes: z.number().int().positive() }).strict();
 /** Settings as read: `instructions` is null exactly when `recovery` explains why. */
 const registeredStored = z.object({
-  runtime: z.enum(["codex", "claude", "gemini", "buzz-agent"]),
+  runtime: z.enum(["codex", "claude", "gemini", "grok", "buzz-agent"]),
   model: z.string().nullable(),
   effort: z.enum(["low", "medium", "high", "xhigh", "max"]).nullable(),
   instructions: z.string().nullable(),

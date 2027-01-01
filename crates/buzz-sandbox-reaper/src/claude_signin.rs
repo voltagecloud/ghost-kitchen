@@ -49,7 +49,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::codex_broker_k8s::{self, WorkAccountCodexBroker};
 use crate::routing::{claude_key, ClaudeRunner, Provider};
 use crate::work_accounts::{
-    default_alias, hex, AccountToken, CodexBrokerGrant, GeminiLogin, Store,
+    default_alias, hex, AccountToken, CodexBrokerGrant, GeminiLogin, GrokLogin, Store,
 };
 
 /// Label on a sign-in runner. NetworkPolicy lets only the owner's Paseo
@@ -233,6 +233,11 @@ pub(crate) enum ClaimedCredential {
         #[serde(default)]
         email: Option<String>,
     },
+    Grok {
+        login: String,
+        #[serde(default)]
+        email: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for ClaimedCredential {
@@ -241,6 +246,7 @@ impl std::fmt::Debug for ClaimedCredential {
             Self::Claude { .. } => f.write_str("ClaimedCredential::Claude(redacted)"),
             Self::Codex { .. } => f.write_str("ClaimedCredential::Codex(redacted)"),
             Self::Gemini { .. } => f.write_str("ClaimedCredential::Gemini(redacted)"),
+            Self::Grok { .. } => f.write_str("ClaimedCredential::Grok(redacted)"),
         }
     }
 }
@@ -251,6 +257,7 @@ impl Drop for ClaimedCredential {
             Self::Claude { token, .. } => token.zeroize(),
             Self::Codex { .. } => {}
             Self::Gemini { login, .. } => login.zeroize(),
+            Self::Grok { login, .. } => login.zeroize(),
         }
     }
 }
@@ -902,8 +909,11 @@ pub(crate) fn progress_reply_for(
         .url
         .as_deref()
         .and_then(|url| authorize_url_for(provider, url));
-    let is_codex = Provider::parse(provider) == Some(Provider::Codex);
-    let user_code = is_codex
+    let is_device_flow = matches!(
+        Provider::parse(provider),
+        Some(Provider::Codex | Provider::Grok)
+    );
+    let user_code = is_device_flow
         .then(|| {
             progress
                 .user_code
@@ -912,7 +922,7 @@ pub(crate) fn progress_reply_for(
                 .map(str::to_owned)
         })
         .flatten();
-    let state = match (is_codex, &progress.state, &url, &user_code) {
+    let state = match (is_device_flow, &progress.state, &url, &user_code) {
         (true, SigninState::WaitingForBrowser, Some(_), Some(_)) => SigninState::WaitingForBrowser,
         (true, SigninState::Verifying | SigninState::ReadyToClaim, _, _) => SigninState::Verifying,
         (true, _, _, _) => SigninState::Starting,
@@ -922,7 +932,7 @@ pub(crate) fn progress_reply_for(
         _ => SigninState::Starting,
     };
     let mut reply = json!({"ok": true, "account": account, "attempt": attempt, "state": state,
-        "needs_code": !is_codex && state == SigninState::WaitingForCode && progress.needs_code});
+        "needs_code": !is_device_flow && state == SigninState::WaitingForCode && progress.needs_code});
     if let (Some(url), true) = (url, state.is_waiting_for_user()) {
         reply["url"] = url.into();
     }
@@ -1041,6 +1051,14 @@ async fn claim_and_persist(
                 false
             } else {
                 save_gemini_login(context, account, login, email.as_deref()).await?
+            }
+        }
+        (Some(Provider::Grok), ClaimedCredential::Grok { login, email }) => {
+            let login = GrokLogin::new(login.clone());
+            if !login.allowed() {
+                false
+            } else {
+                save_grok_login(context, account, login, email.as_deref()).await?
             }
         }
         _ => false,
@@ -1177,6 +1195,19 @@ async fn save_gemini_login(
         entry.status = Status::Ready;
         entry.org = Some("voltage.cloud".into());
         entry.gemini_login = Some(login.clone());
+    })
+    .await
+}
+
+async fn save_grok_login(
+    context: &Context<'_>,
+    account: &str,
+    login: GrokLogin,
+    email: Option<&str>,
+) -> Result<bool, Value> {
+    update_account(context, account, email, |entry| {
+        entry.status = Status::Ready;
+        entry.grok_login = Some(login.clone());
     })
     .await
 }
@@ -1597,11 +1628,10 @@ pub(crate) async fn mark_cleanup(client: &kube::Client, namespace: &str, reply: 
         namespace,
         &buzz_backend_kubernetes::lifecycle::sandbox_resource(),
     );
-    for name in [
-        CLAUDE_ACCOUNT_LABEL,
-        buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL,
-        buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL,
-    ] {
+    for name in crate::routing::Provider::ALL
+        .into_iter()
+        .map(crate::routing::Provider::account_label)
+    {
         let selector = ListParams::default().labels(name);
         let labels: Option<Vec<Option<BTreeMap<String, String>>>> = async {
             let mut labels: Vec<_> = sandboxes

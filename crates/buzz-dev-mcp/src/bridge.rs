@@ -94,6 +94,8 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     "CODEX",
     "CLAUDE",
     "GEMINI",
+    "GROK",
+    "XAI",
     "CHATGPT",
     "OP_SERVICE",
     "VIA_",
