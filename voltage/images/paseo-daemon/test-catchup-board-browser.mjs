@@ -20,15 +20,25 @@ import { createCatchupStore } from "./channels/server/catchup.mjs";
 //   touch tap, persona grouping, real-store check/resurface/reopen/reload, and unavailable
 //   Engineering fallback (`orderUp: null` and `reachable: true, summary: null`).
 //
-// Requires PASEO_TEST_PREFIX (with esbuild, react, react-dom) and PASEO_PHONE_PLAYWRIGHT
-// (path to playwright-core). Optional PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH overrides the browser binary.
+// Requires PASEO_TEST_PREFIX (with esbuild, react, react-dom, zod, and @getpaseo/plugin —
+// e.g. a stock Paseo prefix or an isolated prefix containing all five; `channels/shared/contracts.ts`
+// imports `zod` and `@getpaseo/plugin` directly while this harness shims host UI subpaths) and
+// PASEO_PHONE_PLAYWRIGHT (path to playwright-core). Optional PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+// overrides the browser binary.
 
+const REQUIRED_PREFIX_PACKAGES = Object.freeze([
+  "esbuild",
+  "react",
+  "react-dom",
+  "zod",
+  "@getpaseo/plugin",
+]);
 const prefix = process.env.PASEO_TEST_PREFIX;
 const playwrightPath = process.env.PASEO_PHONE_PLAYWRIGHT;
 const evidenceDir = process.env.PASEO_BOARD_EVIDENCE;
 const skip =
   !prefix || !playwrightPath
-    ? "Set PASEO_TEST_PREFIX and PASEO_PHONE_PLAYWRIGHT to run browser validation"
+    ? `Set PASEO_TEST_PREFIX (with ${REQUIRED_PREFIX_PACKAGES.join(", ")}) and PASEO_PHONE_PLAYWRIGHT to run browser validation`
     : false;
 
 const here = (rel) => fileURLToPath(new URL(rel, import.meta.url));
@@ -531,8 +541,30 @@ window.__unmountBoard = () => {
 };
 `;
 
+function assertBrowserPrefixDeps(prefixDir) {
+  const nodeModulesDir = join(prefixDir, "node_modules");
+  const requireFromPrefix = createRequire(join(prefixDir, "package.json"));
+  const missing = REQUIRED_PREFIX_PACKAGES.filter((pkg) => {
+    if (!existsSync(join(nodeModulesDir, ...pkg.split("/")))) return true;
+    try {
+      requireFromPrefix.resolve(pkg, { paths: [nodeModulesDir] });
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  assert.equal(
+    missing.length,
+    0,
+    `PASEO_TEST_PREFIX (${prefixDir}) is missing required packages: ${missing.join(", ")}. ` +
+      `Provide ${REQUIRED_PREFIX_PACKAGES.join(", ")} under PASEO_TEST_PREFIX/node_modules ` +
+      `(e.g. a stock Paseo prefix or an isolated prefix with all five packages).`,
+  );
+  return requireFromPrefix;
+}
+
 async function buildBundle() {
-  const require = createRequire(join(prefix, "package.json"));
+  const require = assertBrowserPrefixDeps(prefix);
   const { build } = require("esbuild");
   const outfile = join(root, "catchup-board-browser.js");
   await writeFile(join(root, "rn.jsx"), rnShim);
@@ -699,10 +731,16 @@ async function inViewport(page, locator) {
   return box;
 }
 
-const bundlePromise = skip ? null : buildBundle();
+let sharedBundlePromise = null;
+function getBundlePath() {
+  if (!sharedBundlePromise) {
+    sharedBundlePromise = buildBundle();
+  }
+  return sharedBundlePromise;
+}
 
 test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, check/resurface, unavailable Engineering", { skip, timeout: 45_000 }, async () => {
-  const bundlePath = await bundlePromise;
+  const bundlePath = await getBundlePath();
   const adaAtA = NOW_SECS - 300;
   const forgeAtA = NOW_SECS - 180;
   const baseActivity = makeBaseActivity({ adaAt: adaAtA, forgeAt: forgeAtA });
@@ -876,7 +914,7 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
 });
 
 test("phone (390x844, touch): >=44px tap targets, zero overflow, persona grouping, touch check/resurface, Order Up fallbacks", { skip, timeout: 45_000 }, async () => {
-  const bundlePath = await bundlePromise;
+  const bundlePath = await getBundlePath();
   const adaAtA = NOW_SECS - 300;
   const baseActivity = makeBaseActivity({ adaAt: adaAtA });
   const baseInbox = makeBaseInbox();
@@ -1046,7 +1084,7 @@ for (const compact of [false, true]) {
       };
     }
     const session = await createSession({
-      bundlePath: await bundlePromise, noFeed: true, hasTouch: compact,
+      bundlePath: await getBundlePath(), noFeed: true, hasTouch: compact,
       viewport: compact ? { width: 390, height: 844 } : { width: 1280, height: 800 },
       initialActivity: activity, initialInbox: { status: "live", items: [] },
     });
