@@ -1,8 +1,8 @@
 diff --git a/voltage/images/paseo-daemon/order-up.mjs b/voltage/images/paseo-daemon/order-up.mjs
-index 2e2c3bb..411f8d1 100644
+index 2e2c3bb..eedf0f8 100644
 --- a/voltage/images/paseo-daemon/order-up.mjs
 +++ b/voltage/images/paseo-daemon/order-up.mjs
-@@ -248,3 +248,247 @@ export function closePrResult(raw, runId, head, statusCode) {
+@@ -248,3 +248,261 @@ export function closePrResult(raw, runId, head, statusCode) {
      status: result.status, changed: result.changed, merged: false,
    });
  }
@@ -41,8 +41,9 @@ index 2e2c3bb..411f8d1 100644
 +const buildStates = new Set([
 +  "pending_approval",
 +  "queued",
++  "dispatching",
 +  "dispatched",
-+  "dispatch_uncertain",
++  "uncertain",
 +  "running",
 +  "succeeded",
 +  "held",
@@ -159,6 +160,9 @@ index 2e2c3bb..411f8d1 100644
 +    sanitized.parent_digest = evidence.parent_digest;
 +  }
 +
++  if (!Object.hasOwn(evidence, "scan")) {
++    return { evidence: sanitized, scanClear: false };
++  }
 +  const scan = evidence.scan;
 +  if (!scan || typeof scan !== "object" || Array.isArray(scan)) invalid("missing scan");
 +  for (const key of Object.keys(scan)) {
@@ -222,6 +226,13 @@ index 2e2c3bb..411f8d1 100644
 +      !hold_reasons.every(reason => typeof reason === "string" && holdReasonPattern.test(reason))) {
 +    invalid();
 +  }
++  if (Object.hasOwn(parsed, "hold_cleared") &&
++      (typeof parsed.hold_cleared !== "boolean" || parsed.hold_cleared !== !hold)) {
++    invalid();
++  }
++  if (Object.hasOwn(parsed, "promoted") && parsed.promoted !== false) {
++    invalid();
++  }
 +  let sanitizedEvidence = null;
 +  let scanClear = false;
 +  if (evidence !== null && evidence !== undefined) {
@@ -234,11 +245,12 @@ index 2e2c3bb..411f8d1 100644
 +    scanClear &&
 +    hold_reasons.length === 0;
 +  // Reject false success and contradictory unheld outcomes.
-+  // Truthful uncertain dispatch and incomplete/flagged scans stay held.
++  // Truthful uncertain dispatch and incomplete/flagged/missing scans stay held.
 +  if (status === "succeeded") {
 +    if (hold !== false || !canClearHold) invalid();
-+  } else if (hold !== true) {
-+    invalid();
++  } else {
++    if (hold !== true) invalid();
++    if ((status === "uncertain" || status === "held") && hold_reasons.length === 0) invalid();
 +  }
 +  return JSON.stringify({
 +    request_id,
@@ -246,12 +258,14 @@ index 2e2c3bb..411f8d1 100644
 +    status,
 +    approval_state,
 +    hold: status === "succeeded" ? false : true,
++    hold_cleared: status === "succeeded",
++    promoted: false,
 +    hold_reasons: [...hold_reasons],
 +    evidence: sanitizedEvidence,
 +  });
 +}
 diff --git a/voltage/images/paseo-daemon/tools.mjs b/voltage/images/paseo-daemon/tools.mjs
-index de41255..8fa2547 100644
+index de41255..2dbd439 100644
 --- a/voltage/images/paseo-daemon/tools.mjs
 +++ b/voltage/images/paseo-daemon/tools.mjs
 @@ -1,7 +1,7 @@
@@ -303,25 +317,39 @@ index de41255..8fa2547 100644
    } else if (["draft_description", "edit_draft_description", "link_replacement"].includes(operation)) {
      conversationOrigin();
      method = "POST";
-@@ -626,7 +638,16 @@ async function executeOrderUp(name, input, signal) {
+@@ -599,6 +611,9 @@ async function executeOrderUp(name, input, signal) {
+     if (operation === "close_pr") {
+       throw new Error("Order Up close_pr unconfirmed. Check run_pr. Do not repeat the write.");
+     }
++    if (operation === "build_staging_image" || operation === "staging_image_build_status") {
++      throw new Error(`Order Up ${operation} transport failed. Reconcile the same request_id before retrying.`);
++    }
+     throw error;
+   };
+   let response = await fetch(`${orderUpBaseUrl}${reqPath}`, {
+@@ -626,8 +641,19 @@ async function executeOrderUp(name, input, signal) {
    if (!response.ok && operation.startsWith("release_")) {
      throw new Error(`Order Up release HTTP ${response.status}. Check controller support and approval, then reconcile the same release UUID.`);
    }
 -  if (!response.ok && operation !== "update_branch" && operation !== "close_pr") throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
+-  let output = postProcess ? postProcess(raw, response.status) : raw;
++  let output;
 +  if (!response.ok && (operation === "build_staging_image" || operation === "staging_image_build_status")) {
 +    let uncertain = null;
 +    if (operation === "build_staging_image" && response.status >= 500 && response.status <= 599) {
 +      try { uncertain = postProcess(raw, response.status); } catch {}
 +    }
-+    if (!uncertain || JSON.parse(uncertain).status !== "dispatch_uncertain") {
++    if (!uncertain || JSON.parse(uncertain).status !== "uncertain") {
 +      throw new Error(`Order Up staging image build HTTP ${response.status}. Check controller support and owner approval, then reconcile the same request_id.`);
 +    }
++    output = uncertain;
 +  }
 +  if (!response.ok && operation !== "update_branch" && operation !== "close_pr" && operation !== "build_staging_image") throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
-   let output = postProcess ? postProcess(raw, response.status) : raw;
++  if (output === undefined) output = postProcess ? postProcess(raw, response.status) : raw;
    if (cluster && Buffer.byteLength(raw) > outputLimit) {
      // A namespace retains ended Sandboxes for recovery. Never hide live or unknown states.
-@@ -661,9 +682,9 @@ const toolDefs = [
+     const status = JSON.parse(raw);
+@@ -661,9 +687,9 @@ const toolDefs = [
    { name: "buzz_write", description: "Send a message, launch/expand/cancel routing-layer swarms (swarm_create, swarm_add with JSON manifest in text; swarm_cancel), modify a workflow, update proactivity state (proactivity_configure, proactivity_record [--topic <slug>, --summary <text>], proactivity_resolve [--topic <slug>, --status accepted|declined], proactivity_reopen [--topic <slug>]), or write owner-scoped relay memory (memory_set, memory_append, memory_patch, memory_remove). Supply exact message/YAML/JSON/memory text inline. Memory patch arguments are [slug, base_hash]; memory_set/memory_append/memory_remove take [slug] (memory_append rejects core). Text is literal; file input is unsupported.",
      annotations: { readOnlyHint: false }, operations: writeOperations },
    ...(orderUpBaseUrl ? [

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -358,7 +359,8 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
     assert(toolsText.includes('process.env.ORDER_UP_STAGING_IMAGE_BUILDS === "1"'));
     assert(toolsText.includes('...(stagingImageBuilds ? ["staging_image_build_status"] : [])'));
     assert(toolsText.includes('...(stagingImageBuilds ? ["build_staging_image"] : [])'));
-    assert(toolsText.includes('status !== "dispatch_uncertain"'));
+    assert(toolsText.includes('status !== "uncertain"'));
+    assert(!toolsText.includes('status !== "dispatch_uncertain"'));
     assert(toolsText.includes("without automatic redispatch"));
     assert(!toolsText.includes("approve_staging_image"));
     assert(!toolsText.includes("dispatch_workflow"));
@@ -432,11 +434,15 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
       status: "succeeded",
       approval_state: "approved",
       hold: false,
+      hold_cleared: true,
+      promoted: false,
       hold_reasons: [],
       evidence: validEvidence(),
     };
     const parsedClear = JSON.parse(stagingImageBuildStatus(JSON.stringify(clearStatus), REQ_ID, "buzz_agent", { expected_sha: SHA_A }));
     assert.equal(parsedClear.hold, false);
+    assert.equal(parsedClear.hold_cleared, true);
+    assert.equal(parsedClear.promoted, false);
     assert.equal(parsedClear.status, "succeeded");
     assert.equal(parsedClear.evidence.ecr_digest, DIGEST_1);
     assert.deepEqual(parsedClear.evidence.scan.severity_counts, {
@@ -454,6 +460,8 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
       status: "succeeded",
       approval_state: "approved",
       hold: false,
+      hold_cleared: true,
+      promoted: false,
       hold_reasons: [],
       evidence: validEvidence({
         request_id: REQ_ID_2,
@@ -473,17 +481,21 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
       { expected_sha: SHA_B, expected_worker_tree: TREE_C, expected_parent_digest: PARENT_DIGEST },
     ));
     assert.equal(parsedPrivClear.hold, false);
+    assert.equal(parsedPrivClear.hold_cleared, true);
+    assert.equal(parsedPrivClear.promoted, false);
     assert.equal(parsedPrivClear.evidence.worker_tree, TREE_C);
     assert.equal(parsedPrivClear.evidence.parent_digest, PARENT_DIGEST);
 
-    // Truthful uncertain dispatch stays held, preserves request_id and sanitized hold_reasons for reconciliation.
+    // Exact OrderUp #401 (f17038f8) controller literal vectors, independent of OfflineStagingBuildController.
     const uncertainStatus = {
       request_id: REQ_ID,
       kind: "buzz_agent",
-      status: "dispatch_uncertain",
-      approval_state: "approved",
+      status: "uncertain",
+      hold_reasons: ["dispatch_uncertain"],
       hold: true,
-      hold_reasons: ["dispatch_uncertain", "github_dispatch_timeout"],
+      hold_cleared: false,
+      approval_state: "approved",
+      promoted: false,
       evidence: null,
     };
     const parsedUncertain = JSON.parse(stagingImageBuildStatus(
@@ -493,13 +505,15 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
       { expected_sha: SHA_A },
     ));
     assert.equal(parsedUncertain.request_id, REQ_ID);
-    assert.equal(parsedUncertain.status, "dispatch_uncertain");
+    assert.equal(parsedUncertain.status, "uncertain");
     assert.equal(parsedUncertain.hold, true);
-    assert.deepEqual(parsedUncertain.hold_reasons, ["dispatch_uncertain", "github_dispatch_timeout"]);
+    assert.equal(parsedUncertain.hold_cleared, false);
+    assert.equal(parsedUncertain.promoted, false);
+    assert.deepEqual(parsedUncertain.hold_reasons, ["dispatch_uncertain"]);
     assert.equal(parsedUncertain.evidence, null);
 
-    // Pending build statuses without evidence stay held.
-    for (const pendingState of ["pending_approval", "queued", "dispatched", "running"]) {
+    // Pending build statuses without evidence stay held (including dispatching & dispatched with evidence_pending).
+    for (const pendingState of ["pending_approval", "queued", "dispatching", "dispatched", "running"]) {
       const pendingRes = JSON.parse(stagingImageBuildStatus(
         JSON.stringify({
           request_id: REQ_ID,
@@ -507,6 +521,8 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
           status: pendingState,
           approval_state: pendingState === "pending_approval" ? "pending" : "approved",
           hold: true,
+          hold_cleared: false,
+          promoted: false,
           hold_reasons: ["evidence_pending"],
           evidence: null,
         }),
@@ -515,8 +531,127 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
         { expected_sha: SHA_A },
       ));
       assert.equal(pendingRes.hold, true);
+      assert.equal(pendingRes.hold_cleared, false);
+      assert.equal(pendingRes.promoted, false);
       assert.equal(pendingRes.status, pendingState);
+      assert.deepEqual(pendingRes.hold_reasons, ["evidence_pending"]);
     }
+
+    // Controller status held with scan field OMITTED (serde skip_serializing_if None) stays held without indicating clean or inferring zero.
+    const evidenceWithoutScan = validEvidence();
+    delete evidenceWithoutScan.scan;
+    const heldScanMissing = {
+      request_id: REQ_ID,
+      kind: "buzz_agent",
+      status: "held",
+      hold: true,
+      hold_cleared: false,
+      hold_reasons: ["scan_missing"],
+      approval_state: "approved",
+      promoted: false,
+      evidence: evidenceWithoutScan,
+    };
+    const parsedScanMissing = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(heldScanMissing),
+      REQ_ID,
+      "buzz_agent",
+      { expected_sha: SHA_A },
+    ));
+    assert.equal(parsedScanMissing.status, "held");
+    assert.equal(parsedScanMissing.hold, true);
+    assert.equal(parsedScanMissing.hold_cleared, false);
+    assert.equal(parsedScanMissing.promoted, false);
+    assert.deepEqual(parsedScanMissing.hold_reasons, ["scan_missing"]);
+    assert.equal(Object.hasOwn(parsedScanMissing.evidence, "scan"), false);
+    assert.equal(parsedScanMissing.evidence.scan, undefined);
+    assert.equal(parsedScanMissing.evidence.ecr_digest, DIGEST_1);
+
+    // Omitted scan on private_worker with valid pins is accepted as held; mismatched pins or digest are rejected.
+    const privEvidenceWithoutScan = validEvidence({
+      request_id: REQ_ID_2,
+      kind: "private_worker",
+      repository: "voltagecloud/voltage-terraform",
+      workflow: ".github/workflows/build-private-staging-worker.yml",
+      ref: "refs/heads/master",
+      sha: SHA_B,
+      worker_tree: TREE_C,
+      parent_digest: PARENT_DIGEST,
+    });
+    delete privEvidenceWithoutScan.scan;
+    const parsedPrivScanMissing = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify({
+        request_id: REQ_ID_2,
+        kind: "private_worker",
+        status: "held",
+        hold: true,
+        hold_cleared: false,
+        hold_reasons: ["scan_missing"],
+        approval_state: "approved",
+        promoted: false,
+        evidence: privEvidenceWithoutScan,
+      }),
+      REQ_ID_2,
+      "private_worker",
+      { expected_sha: SHA_B, expected_worker_tree: TREE_C, expected_parent_digest: PARENT_DIGEST },
+    ));
+    assert.equal(parsedPrivScanMissing.status, "held");
+    assert.equal(parsedPrivScanMissing.hold, true);
+    assert.equal(Object.hasOwn(parsedPrivScanMissing.evidence, "scan"), false);
+
+    // Missing scan on success MUST still be rejected, and invalid identity/schema/pins/digest with omitted scan MUST still be rejected.
+    assert.throws(() => stagingImageBuildStatus(
+      JSON.stringify({ ...clearStatus, evidence: evidenceWithoutScan }),
+      REQ_ID,
+      "buzz_agent",
+      { expected_sha: SHA_A },
+    ));
+    for (const badOmitted of [
+      { ...evidenceWithoutScan, ecr_digest: DIGEST_2 },
+      { ...evidenceWithoutScan, sha: SHA_B },
+      { ...evidenceWithoutScan, schema_version: 2 },
+      { ...evidenceWithoutScan, request_id: REQ_ID_2 },
+      { ...evidenceWithoutScan, repository: "voltagecloud/other" },
+      { ...evidenceWithoutScan, extra_field: "nope" },
+    ]) {
+      assert.throws(() => stagingImageBuildStatus(
+        JSON.stringify({ ...heldScanMissing, evidence: badOmitted }),
+        REQ_ID,
+        "buzz_agent",
+        { expected_sha: SHA_A },
+      ));
+    }
+    assert.throws(() => stagingImageBuildStatus(
+      JSON.stringify({
+        request_id: REQ_ID_2,
+        kind: "private_worker",
+        status: "held",
+        hold: true,
+        hold_cleared: false,
+        hold_reasons: ["scan_missing"],
+        approval_state: "approved",
+        promoted: false,
+        evidence: { ...privEvidenceWithoutScan, worker_tree: SHA_A },
+      }),
+      REQ_ID_2,
+      "private_worker",
+      { expected_sha: SHA_B, expected_worker_tree: TREE_C, expected_parent_digest: PARENT_DIGEST },
+    ));
+    assert.throws(() => stagingImageBuildStatus(
+      JSON.stringify({
+        request_id: REQ_ID_2,
+        kind: "private_worker",
+        status: "held",
+        hold: true,
+        hold_cleared: false,
+        hold_reasons: ["scan_missing"],
+        approval_state: "approved",
+        promoted: false,
+        evidence: { ...privEvidenceWithoutScan, parent_digest: DIGEST_2 },
+      }),
+      REQ_ID_2,
+      "private_worker",
+      { expected_sha: SHA_B, expected_worker_tree: TREE_C, expected_parent_digest: PARENT_DIGEST },
+    ));
 
     // Bounded incomplete scan evidence is accepted ONLY as held, without inferring missing zeroes.
     const incompleteScanCases = [
@@ -687,9 +822,14 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
       ));
     }
 
-    // Reject false success and contradictory unheld outcomes.
+    // Reject false success, invalid legacy status, empty reasons on uncertain/held, and contradictory flags.
     for (const badStatus of [
       { ...clearStatus, hold: true },
+      { ...clearStatus, hold_cleared: false },
+      { ...clearStatus, hold_cleared: "true" },
+      { ...clearStatus, hold_cleared: null },
+      { ...clearStatus, promoted: true },
+      { ...clearStatus, promoted: "false" },
       { ...clearStatus, evidence: null },
       { ...clearStatus, hold_reasons: ["residual_hold"] },
       { ...clearStatus, approval_state: "missing" },
@@ -698,15 +838,25 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
       { ...clearStatus, approval_state: "revoked" },
       { ...clearStatus, evidence: validEvidence({ scan: { ...validEvidence().scan, status: "in_progress", requires_follow_up: true } }) },
       { ...clearStatus, evidence: validEvidence({ scan: { ...validEvidence().scan, requires_follow_up: true } }) },
+      { ...uncertainStatus, status: "dispatch_uncertain" },
       { ...clearStatus, status: "dispatch_uncertain", hold: false },
+      { ...clearStatus, status: "uncertain", hold: false },
       { ...clearStatus, status: "held", hold: false },
       { ...clearStatus, status: "failed", hold: false },
       { ...clearStatus, status: "rejected", hold: false },
+      { ...clearStatus, status: "dispatching", hold: false },
       { ...clearStatus, status: "dispatched", hold: false },
       { ...clearStatus, status: "running", hold: false },
       { ...clearStatus, status: "queued", hold: false },
       { ...clearStatus, status: "pending_approval", hold: false },
       { ...uncertainStatus, hold: false },
+      { ...uncertainStatus, hold_cleared: true },
+      { ...uncertainStatus, hold_cleared: "false" },
+      { ...uncertainStatus, promoted: true },
+      { ...uncertainStatus, hold_reasons: [] },
+      { ...heldScanMissing, hold_cleared: true },
+      { ...heldScanMissing, promoted: true },
+      { ...heldScanMissing, hold_reasons: [] },
       { ...uncertainStatus, hold_reasons: ["unsanitized prose with spaces"] },
       { ...uncertainStatus, hold_reasons: Array.from({ length: 17 }, (_, i) => `r_${i}`) },
     ]) {
@@ -715,7 +865,7 @@ test("paseo-daemon-client.patch applies cleanly to temp copy and enforces narrow
         REQ_ID,
         "buzz_agent",
         { expected_sha: SHA_A },
-      ), `expected rejection for ${JSON.stringify({ status: badStatus.status, hold: badStatus.hold, approval: badStatus.approval_state })}`);
+      ), `expected rejection for ${JSON.stringify({ status: badStatus.status, hold: badStatus.hold, hold_cleared: badStatus.hold_cleared, promoted: badStatus.promoted, hold_reasons: badStatus.hold_reasons?.length, approval: badStatus.approval_state })}`);
     }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
@@ -841,6 +991,22 @@ test("controller fixture: digest mismatch and scan holds never clear hold", () =
     assert.equal(statusAfterReject.body.evidence, null);
   }
 
+  // Valid pinned evidence with scan field OMITTED (serde skip_serializing_if None) is held with scan_missing.
+  const omittedScanArtifact = validEvidence();
+  delete omittedScanArtifact.scan;
+  const omittedRes = ctrl.ingestEvidence(REQ_ID, omittedScanArtifact);
+  assert.equal(omittedRes.ok, true);
+  assert.equal(omittedRes.hold, true);
+  assert.deepEqual(omittedRes.hold_reasons, ["scan_missing"]);
+  const omittedStatus = ctrl.handle("GET", `/v1/staging-image-builds/${REQ_ID}`, { owner: OWNER });
+  assert.equal(omittedStatus.status, 200);
+  assert.equal(omittedStatus.body.status, "held");
+  assert.equal(omittedStatus.body.hold, true);
+  assert.equal(omittedStatus.body.hold_cleared, false);
+  assert.equal(omittedStatus.body.promoted, false);
+  assert.deepEqual(omittedStatus.body.hold_reasons, ["scan_missing"]);
+  assert.equal(Object.hasOwn(omittedStatus.body.evidence, "scan"), false);
+
   // Incomplete, sparse, null-count, access_denied, unknown, malformed, or any-severity flagged scans never clear hold.
   for (const scan of [
     { status: "in_progress", severity_counts: validEvidence().scan.severity_counts, requires_follow_up: true },
@@ -928,8 +1094,10 @@ test("controller fixture + patched client: uncertain dispatch stays held for rec
       { expected_sha: SHA_A },
     ));
     assert.equal(parsedFirst.request_id, REQ_ID);
-    assert.equal(parsedFirst.status, "dispatch_uncertain");
+    assert.equal(parsedFirst.status, "uncertain");
     assert.equal(parsedFirst.hold, true);
+    assert.equal(parsedFirst.hold_cleared, false);
+    assert.equal(parsedFirst.promoted, false);
     assert.deepEqual(parsedFirst.hold_reasons, ["dispatch_uncertain"]);
     assert.equal(parsedFirst.evidence, null);
 
@@ -943,8 +1111,12 @@ test("controller fixture + patched client: uncertain dispatch stays held for rec
       "buzz_agent",
       { expected_sha: SHA_A },
     ));
-    assert.equal(parsedReplay.status, "dispatch_uncertain");
+    assert.equal(parsedReplay.request_id, REQ_ID);
+    assert.equal(parsedReplay.status, "uncertain");
     assert.equal(parsedReplay.hold, true);
+    assert.equal(parsedReplay.hold_cleared, false);
+    assert.equal(parsedReplay.promoted, false);
+    assert.deepEqual(parsedReplay.hold_reasons, ["dispatch_uncertain"]);
 
     // Conflicting request_id is still rejected (409) without redispatch.
     const conflict = ctrl.handle("POST", "/v1/staging-image-builds", {
@@ -957,7 +1129,31 @@ test("controller fixture + patched client: uncertain dispatch stays held for rec
     // Polling GET preserves uncertain dispatch state until reconciled with verified evidence.
     const polled = ctrl.handle("GET", `/v1/staging-image-builds/${REQ_ID}`, { owner: OWNER });
     assert.equal(polled.status, 200);
-    assert.equal(JSON.parse(stagingImageBuildStatus(JSON.stringify(polled.body), REQ_ID, "buzz_agent", { expected_sha: SHA_A })).hold, true);
+    const parsedPolled = JSON.parse(stagingImageBuildStatus(JSON.stringify(polled.body), REQ_ID, "buzz_agent", { expected_sha: SHA_A }));
+    assert.equal(parsedPolled.request_id, REQ_ID);
+    assert.equal(parsedPolled.status, "uncertain");
+    assert.equal(parsedPolled.hold, true);
+    assert.equal(parsedPolled.hold_cleared, false);
+    assert.equal(parsedPolled.promoted, false);
+    assert.deepEqual(parsedPolled.hold_reasons, ["dispatch_uncertain"]);
+    assert.equal(ctrl.dispatches.length, 1);
+
+    // Reconciling with omitted scan keeps hold=true with scan_missing and omits scan without inferring zeroes.
+    const omittedEvidence = validEvidence();
+    delete omittedEvidence.scan;
+    ctrl.ingestEvidence(REQ_ID, omittedEvidence);
+    const afterOmitted = ctrl.handle("GET", `/v1/staging-image-builds/${REQ_ID}`, { owner: OWNER });
+    const parsedOmitted = JSON.parse(stagingImageBuildStatus(
+      JSON.stringify(afterOmitted.body),
+      REQ_ID,
+      "buzz_agent",
+      { expected_sha: SHA_A },
+    ));
+    assert.equal(parsedOmitted.status, "held");
+    assert.equal(parsedOmitted.hold, true);
+    assert.equal(parsedOmitted.hold_cleared, false);
+    assert.deepEqual(parsedOmitted.hold_reasons, ["scan_missing"]);
+    assert.equal(Object.hasOwn(parsedOmitted.evidence, "scan"), false);
 
     // Reconciling with incomplete scan keeps hold=true and does not infer missing zeroes.
     ctrl.ingestEvidence(REQ_ID, validEvidence({
@@ -972,6 +1168,7 @@ test("controller fixture + patched client: uncertain dispatch stays held for rec
     ));
     assert.equal(parsedIncomplete.status, "held");
     assert.equal(parsedIncomplete.hold, true);
+    assert.equal(parsedIncomplete.hold_cleared, false);
     assert.equal(parsedIncomplete.evidence.scan.status, "access_denied");
     assert.equal(parsedIncomplete.evidence.scan.severity_counts, null);
 
@@ -986,7 +1183,305 @@ test("controller fixture + patched client: uncertain dispatch stays held for rec
     ));
     assert.equal(parsedClean.status, "succeeded");
     assert.equal(parsedClean.hold, false);
+    assert.equal(parsedClean.hold_cleared, true);
+    assert.equal(parsedClean.promoted, false);
   } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("patched tools.mjs handler exercises stub HTTP offline (202/5xx single postProcess, timeout, bounded errors, omitted scan, feature gate)", async () => {
+  const tempDir = makeTempCopy([
+    "voltage/images/paseo-daemon/order-up.mjs",
+    "voltage/images/paseo-daemon/tools.mjs",
+  ]);
+  const daemonDir = path.join(tempDir, "voltage/images/paseo-daemon");
+  const srcDaemonDir = path.join(REPO_ROOT, "voltage/images/paseo-daemon");
+  for (const sibling of ["channels", "github-child.mjs", "memory-tools.mjs", "swarm-tools.mjs"]) {
+    symlinkSync(path.join(srcDaemonDir, sibling), path.join(daemonDir, sibling));
+  }
+
+  let nextReply = () => ({ status: 500, body: "unconfigured" });
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      received.push({ method: req.method, url: req.url, body: rawBody ? JSON.parse(rawBody) : null });
+      const reply = nextReply(req, res);
+      if (reply === null) return;
+      res.writeHead(reply.status, { "Content-Type": "application/json" });
+      res.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
+    });
+  });
+
+  try {
+    applyPatchToTemp(tempDir, CLIENT_PATCH);
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const apiToken = "order-up-test-token-do-not-leak";
+    const originContext = Buffer.from(JSON.stringify({
+      v: 1,
+      owner: "tee8z",
+      server_id: "srv_test",
+      agent_id: "11111111-1111-4111-8111-111111111111",
+    })).toString("base64url");
+    const originProof = "0".repeat(64);
+
+    // Harness script runs inside a fresh child Node process using module.registerHooks to stub
+    // only the container-only @getpaseo/server MCP SDK imports while executing the unmodified patched tools.mjs.
+    const runnerPath = path.join(tempDir, "run-tools-harness.mjs");
+    writeFileSync(runnerPath, `
+import Module, { registerHooks, syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const mcpServerUrl = "file:///stub-mcp/server.mjs";
+const mcpStdioUrl = "file:///stub-mcp/stdio.mjs";
+const origCreateRequire = Module.createRequire;
+Module.createRequire = (filename) => {
+  if (String(filename).includes("@getpaseo/server")) {
+    const fake = () => {};
+    fake.resolve = () => "/stub-mcp/server.mjs";
+    return fake;
+  }
+  return origCreateRequire(filename);
+};
+syncBuiltinESMExports();
+
+const orderUpPath = path.resolve(process.env.TEST_ORDER_UP_PATH);
+const orderUpUrl = pathToFileURL(orderUpPath).href;
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.includes("@getpaseo/server") && specifier.includes("stdio.js")) {
+      return { url: mcpStdioUrl, shortCircuit: true };
+    }
+    if (specifier === mcpServerUrl || specifier.endsWith("/stub-mcp/server.mjs")) {
+      return { url: mcpServerUrl, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === mcpServerUrl) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: \`
+          export class Server {
+            constructor() { this.handlers = new Map(); globalThis.__mcpServer = this; }
+            setRequestHandler(name, fn) { this.handlers.set(name, fn); }
+            async connect() {}
+          }
+        \`,
+      };
+    }
+    if (url === mcpStdioUrl) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: "export class ReadBuffer { append(){} readMessage(){ return null; } clear(){} } export const serializeMessage = (m) => JSON.stringify(m);",
+      };
+    }
+    if (url === orderUpUrl) {
+      const loaded = nextLoad(url, context);
+      const src = typeof loaded.source === "string" ? loaded.source : Buffer.from(loaded.source).toString("utf8");
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: src.replace(
+          "export function stagingImageBuildStatus(",
+          "function __origStagingImageBuildStatus(",
+        ) + \`
+export function stagingImageBuildStatus(...args) {
+  globalThis.__statusCalls = (globalThis.__statusCalls ?? 0) + 1;
+  return __origStagingImageBuildStatus(...args);
+}
+\`,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+await import(pathToFileURL(process.env.TEST_TOOLS_PATH).href);
+const srv = globalThis.__mcpServer;
+const mode = process.env.TEST_MODE;
+
+if (mode === "list") {
+  const res = await srv.handlers.get("tools/list")({});
+  process.stdout.write(JSON.stringify(res));
+} else if (mode === "call") {
+  const payload = JSON.parse(process.env.TEST_CALL_JSON);
+  globalThis.__statusCalls = 0;
+  const res = await srv.handlers.get("tools/call")({ params: payload }, {});
+  process.stdout.write(JSON.stringify({ res, statusCalls: globalThis.__statusCalls }));
+}
+`);
+
+    const runHarness = (mode, { enabled = true, callPayload = null } = {}) => new Promise((resolve, reject) => {
+      const env = {
+        PATH: process.env.PATH,
+        HOME: tempDir,
+        BUZZ_PRIVATE_KEY: "a".repeat(64),
+        BUZZ_PASEO_OWNER: OWNER,
+        ORDER_UP_SERVER_API: baseUrl,
+        ORDER_UP_API_TOKEN: apiToken,
+        ORDER_UP_ORIGIN_CONTEXT: originContext,
+        ORDER_UP_ORIGIN_PROOF: originProof,
+        TEST_TOOLS_PATH: path.join(daemonDir, "tools.mjs"),
+        TEST_ORDER_UP_PATH: path.join(daemonDir, "order-up.mjs"),
+        TEST_MODE: mode,
+        ...(enabled ? { ORDER_UP_STAGING_IMAGE_BUILDS: "1" } : {}),
+        ...(callPayload ? { TEST_CALL_JSON: JSON.stringify(callPayload) } : {}),
+      };
+      const child = spawn(process.execPath, [runnerPath], { env, stdio: ["ignore", "pipe", "pipe"] });
+      const out = [];
+      const err = [];
+      child.stdout.on("data", chunk => out.push(chunk));
+      child.stderr.on("data", chunk => err.push(chunk));
+      child.on("error", reject);
+      child.on("close", code => {
+        if (code !== 0) {
+          reject(new Error(`harness exited ${code}: ${Buffer.concat(err).toString("utf8")}`));
+          return;
+        }
+        resolve(JSON.parse(Buffer.concat(out).toString("utf8")));
+      });
+    });
+
+    // 1. Disabled by default when ORDER_UP_STAGING_IMAGE_BUILDS is unset.
+    const disabledList = await runHarness("list", { enabled: false });
+    const disabledRead = disabledList.tools.find(t => t.name === "order_up_read");
+    const disabledWrite = disabledList.tools.find(t => t.name === "order_up_write");
+    assert(!disabledRead.inputSchema.properties.operation.enum.includes("staging_image_build_status"));
+    assert(!disabledWrite.inputSchema.properties.operation.enum.includes("build_staging_image"));
+
+    // 2. Enabled behind explicit opt-in + origin proof.
+    const enabledList = await runHarness("list", { enabled: true });
+    assert(enabledList.tools.find(t => t.name === "order_up_read").inputSchema.properties.operation.enum.includes("staging_image_build_status"));
+    assert(enabledList.tools.find(t => t.name === "order_up_write").inputSchema.properties.operation.enum.includes("build_staging_image"));
+
+    const buildCall = {
+      name: "order_up_write",
+      arguments: {
+        operation: "build_staging_image",
+        arguments: [],
+        text: JSON.stringify({ request_id: REQ_ID, kind: "buzz_agent", expected_sha: SHA_A }),
+      },
+    };
+    const uncertainBody = {
+      request_id: REQ_ID,
+      kind: "buzz_agent",
+      status: "uncertain",
+      hold_reasons: ["dispatch_uncertain"],
+      hold: true,
+      hold_cleared: false,
+      approval_state: "approved",
+      promoted: false,
+      evidence: null,
+    };
+
+    // 3. POST 202 uncertain response succeeds with single postProcess.
+    nextReply = () => ({ status: 202, body: uncertainBody });
+    const r202 = await runHarness("call", { callPayload: buildCall });
+    assert.equal(r202.res.isError, undefined);
+    assert.equal(r202.statusCalls, 1);
+    const body202 = JSON.parse(r202.res.content[0].text);
+    assert.equal(body202.status, "uncertain");
+    assert.equal(body202.hold, true);
+    assert.equal(body202.hold_cleared, false);
+    assert.equal(body202.promoted, false);
+    assert.deepEqual(body202.hold_reasons, ["dispatch_uncertain"]);
+
+    // 4. POST 502 structured uncertain response succeeds AND calls postProcess ONLY ONCE (no double postProcess).
+    nextReply = () => ({ status: 502, body: uncertainBody });
+    const r502 = await runHarness("call", { callPayload: buildCall });
+    assert.equal(r502.res.isError, undefined);
+    assert.equal(r502.statusCalls, 1);
+    const body502 = JSON.parse(r502.res.content[0].text);
+    assert.equal(body502.status, "uncertain");
+    assert.equal(body502.hold, true);
+
+    // 5. POST 504 with invalid legacy status "dispatch_uncertain" fails with bounded error.
+    nextReply = () => ({ status: 504, body: { ...uncertainBody, status: "dispatch_uncertain" } });
+    const r504Legacy = await runHarness("call", { callPayload: buildCall });
+    assert.equal(r504Legacy.res.isError, true);
+    assert.match(r504Legacy.res.content[0].text, /HTTP 504/);
+    assert(r504Legacy.res.content[0].text.length < 256);
+
+    // 6. POST 500 with huge upstream error body containing token stays bounded and never echoes raw body/token.
+    nextReply = () => ({ status: 500, body: `upstream stack ${apiToken} ${"X".repeat(16384)}` });
+    const r500Huge = await runHarness("call", { callPayload: buildCall });
+    assert.equal(r500Huge.res.isError, true);
+    assert.match(r500Huge.res.content[0].text, /HTTP 500/);
+    assert(r500Huge.res.content[0].text.length < 256);
+    assert(!r500Huge.res.content[0].text.includes(apiToken));
+    assert(!r500Huge.res.content[0].text.includes("XXXX"));
+
+    // 7. POST 403 / 409 fail with bounded error.
+    for (const code of [403, 409]) {
+      nextReply = () => ({ status: code, body: { error: "blocked", detail: "Y".repeat(4096) } });
+      const rErr = await runHarness("call", { callPayload: buildCall });
+      assert.equal(rErr.res.isError, true);
+      assert.match(rErr.res.content[0].text, new RegExp(`HTTP ${code}`));
+      assert(rErr.res.content[0].text.length < 256);
+    }
+
+    // 8. POST transport drop / timeout fails with bounded error and never auto-redispatches.
+    const countBeforeDrop = received.length;
+    nextReply = (_req, res) => {
+      res.destroy();
+      return null;
+    };
+    const rDrop = await runHarness("call", { callPayload: buildCall });
+    assert.equal(rDrop.res.isError, true);
+    assert.match(rDrop.res.content[0].text, /transport failed.*request_id/);
+    assert(rDrop.res.content[0].text.length < 256);
+    assert.equal(received.length, countBeforeDrop + 1);
+
+    // 9. GET 200 held with scan omitted returns held status without indicating clean or inferring zeroes.
+    const omittedEv = validEvidence();
+    delete omittedEv.scan;
+    nextReply = () => ({
+      status: 200,
+      body: {
+        request_id: REQ_ID,
+        kind: "buzz_agent",
+        status: "held",
+        hold: true,
+        hold_cleared: false,
+        hold_reasons: ["scan_missing"],
+        approval_state: "approved",
+        promoted: false,
+        evidence: omittedEv,
+      },
+    });
+    const getCall = {
+      name: "order_up_read",
+      arguments: { operation: "staging_image_build_status", arguments: [REQ_ID] },
+    };
+    const rGetHeld = await runHarness("call", { callPayload: getCall });
+    assert.equal(rGetHeld.res.isError, undefined);
+    assert.equal(rGetHeld.statusCalls, 1);
+    const bodyGetHeld = JSON.parse(rGetHeld.res.content[0].text);
+    assert.equal(bodyGetHeld.status, "held");
+    assert.equal(bodyGetHeld.hold, true);
+    assert.equal(bodyGetHeld.hold_cleared, false);
+    assert.deepEqual(bodyGetHeld.hold_reasons, ["scan_missing"]);
+    assert.equal(Object.hasOwn(bodyGetHeld.evidence, "scan"), false);
+
+    // 10. GET 500 does NOT use POST 5xx uncertain fallback; returns bounded HTTP 500 error.
+    nextReply = () => ({ status: 500, body: uncertainBody });
+    const rGet500 = await runHarness("call", { callPayload: getCall });
+    assert.equal(rGet500.res.isError, true);
+    assert.match(rGet500.res.content[0].text, /HTTP 500/);
+    assert(rGet500.res.content[0].text.length < 256);
+    assert.equal(rGet500.statusCalls, 0);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
     rmSync(tempDir, { recursive: true, force: true });
   }
 });

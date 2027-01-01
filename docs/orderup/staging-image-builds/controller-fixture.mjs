@@ -168,6 +168,10 @@ export function verifyEvidenceArtifact(request, artifact) {
       return { ok: false, reason: "parent_digest_mismatch" };
     }
   }
+  if (!Object.hasOwn(artifact, "scan")) {
+    const scanCheck = evaluateScanHold(undefined);
+    return { ok: true, hold: scanCheck.hold, hold_reasons: scanCheck.reasons };
+  }
   const scan = artifact.scan;
   if (!scan || typeof scan !== "object" || Array.isArray(scan)) {
     return { ok: false, reason: "invalid_scan" };
@@ -337,7 +341,7 @@ export class OfflineStagingBuildController {
           owner,
           fingerprint,
           request: { ...body },
-          status: "dispatch_uncertain",
+          status: "uncertain",
           approval_state: "approved",
           hold: true,
           hold_reasons: ["dispatch_uncertain"],
@@ -382,6 +386,8 @@ export class OfflineStagingBuildController {
       status: record.status,
       approval_state: record.approval_state,
       hold: record.hold,
+      hold_cleared: !record.hold,
+      promoted: false,
       hold_reasons: [...record.hold_reasons],
       evidence: record.evidence,
     };
