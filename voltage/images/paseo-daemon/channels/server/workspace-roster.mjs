@@ -40,36 +40,44 @@ async function bindings() {
   return { roster: JSON.parse(mount), providers };
 }
 
+// Shared by the composer and the delegation tool. Keep binding keys internal.
+export async function verifiedWorkers(output, directory, owner, read = bindings) {
+  const { directory: selected, channel, agents } = JSON.parse(output);
+  if (selected !== directory || !uuid.test(channel) || !Array.isArray(agents)) throw new Error();
+  const verified = new Map(agents.map(({ pubkey, name }) => {
+    if (!key.test(pubkey) || typeof name !== "string") throw new Error();
+    return [pubkey, name];
+  }));
+  const { roster, providers } = await read();
+  if (!key.test(owner) || !Array.isArray(roster) || roster.length > 64) throw new Error();
+  const ids = new Set();
+  const workers = [];
+  for (const { agent, id, label, channel: bound } of roster) {
+    if (!key.test(agent) || typeof label !== "string" || !label.trim() ||
+        typeof id !== "string" || (!/^[a-z][a-z0-9-]*$/.test(id) && !key.test(id)) ||
+        ids.has(id) || (bound !== undefined && !uuid.test(bound))) throw new Error();
+    ids.add(id);
+    if (!verified.has(agent) || (bound && bound !== channel)) continue;
+    // A failed reload can leave a renamed provider ID bound to a different
+    // key. Never return a partial list that could turn a collision into a match.
+    const applied = Object.hasOwn(providers, id) && providers[id];
+    const expected = ["buzz", "acp-bridge", "--agent", agent, ...(bound ? ["--channel", bound] : []), "--owner", owner];
+    if (applied?.extends !== "acp" || applied.enabled === false || applied.label !== label ||
+        !isDeepStrictEqual(applied.command, expected)) throw new Error();
+    const name = verified.get(agent);
+    workers.push({ name, label, provider: id, pubkey: agent, bound });
+  }
+  return { channel, workers };
+}
+
 // Match by verified identity before looking at any names. Preserve ambiguity.
 export async function workspaceWorkers(output, [directory, query], owner, read = bindings) {
   try {
-    const { directory: selected, channel, agents } = JSON.parse(output);
-    if (selected !== directory || !uuid.test(channel) || !Array.isArray(agents)) throw new Error();
-    const verified = new Map(agents.map(({ pubkey, name }) => {
-      if (!key.test(pubkey) || typeof name !== "string") throw new Error();
-      return [pubkey, name];
-    }));
-    const { roster, providers } = await read();
-    if (!key.test(owner) || !Array.isArray(roster) || roster.length > 64) throw new Error();
-    const ids = new Set();
+    const verified = await verifiedWorkers(output, directory, owner, read);
     const needle = query?.trim().toLowerCase() ?? "";
-    const workers = [];
-    for (const { agent, id, label, channel: bound } of roster) {
-      if (!key.test(agent) || typeof label !== "string" || !label.trim() ||
-          typeof id !== "string" || (!/^[a-z][a-z0-9-]*$/.test(id) && !key.test(id)) ||
-          ids.has(id) || (bound !== undefined && !uuid.test(bound))) throw new Error();
-      ids.add(id);
-      if (!verified.has(agent) || (bound && bound !== channel)) continue;
-      // A failed reload can leave a renamed provider ID bound to a different
-      // key. Never return a partial list that could turn a collision into a match.
-      const applied = Object.hasOwn(providers, id) && providers[id];
-      const expected = ["buzz", "acp-bridge", "--agent", agent, ...(bound ? ["--channel", bound] : []), "--owner", owner];
-      if (applied?.extends !== "acp" || applied.enabled === false || applied.label !== label ||
-          !isDeepStrictEqual(applied.command, expected)) throw new Error();
-      const name = verified.get(agent);
-      if (![label, name, id].some(value => value.toLowerCase().includes(needle))) continue;
-      workers.push({ name, label, provider: id, model: "buzz" });
-    }
+    const workers = verified.workers
+      .filter(({ label, name, provider }) => [label, name, provider].some(value => value.toLowerCase().includes(needle)))
+      .map(({ name, label, provider }) => ({ name, label, provider, model: "buzz" }));
     const text = JSON.stringify({ directory, workers });
     if (Buffer.byteLength(text) <= 8192) return text;
   } catch {

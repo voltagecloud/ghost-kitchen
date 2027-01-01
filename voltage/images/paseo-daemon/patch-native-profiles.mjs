@@ -131,8 +131,67 @@ export function patchAssistantRouting(root) {
   writeFileSync(manager, patched.manager);
 }
 
+// Stock desktop and mobile share ProviderCatalogSession. Limit only that
+// catalog, never isProviderVisibleToClient (also used for live/legacy chats).
+export function patchHostedPicker(root) {
+  const load = 'import { picker, isPicker } from "/usr/local/lib/paseo-buzz/channels/server/picker.mjs";\n';
+  const patch = (file, replacements, prefix = "") => {
+    const target = path.join(root, file);
+    let text = readFileSync(target, "utf8");
+    for (const [before, after] of replacements) text = replaceOnce(text, before, after);
+    writeFileSync(target, prefix + text);
+  };
+
+  // Client type is presentation metadata, never evidence of authorization.
+  // Associate it with the socket, since one session can serve multiple clients.
+  patch("websocket-server.js", [
+    ["session.updateClientCapabilities(clientCapabilities, ws, appVersion);",
+      "session.updateClientCapabilities(clientCapabilities, ws, appVersion, clientType);"],
+    ["existing.session.updateClientCapabilities(newClientCapabilities, ws, newAppVersion);",
+      "existing.session.updateClientCapabilities(newClientCapabilities, ws, newAppVersion, message.clientType);"],
+  ]);
+  patch("session.js", [
+    ["updateClientCapabilities(capabilities, source, appVersion = this.appVersion) {",
+      "updateClientCapabilities(capabilities, source, appVersion = this.appVersion, clientType) {"],
+    ["this.clientSources.set(source, {", "this.clientSources.set(source, { clientType,"],
+    ["async createSessionAgent(msg, agentId, onAgentReady, preResolvedPrompt) {",
+      `usesHostedPicker() {
+        const type = this.clientSources.get(this.delivery.currentSource)?.clientType;
+        return type === "browser" || type === "mobile";
+    }
+    async createSessionAgent(msg, agentId, onAgentReady, preResolvedPrompt) {
+        if (this.usesHostedPicker()) picker.requireChoice(msg.config);`],
+    ["listDraftControls: (config) => this.agentManager.listDraftControls(config),",
+      `useHostedPicker: () => this.usesHostedPicker(),
+                listDraftControls: (config) => isPicker(config.provider)
+                    ? { controls: [], options: {} } : this.agentManager.listDraftControls(config),`],
+  ], load);
+  patch("session/provider/provider-catalog-session.js", [
+    ["this.host.publishSnapshot(() => {",
+      `this.host.publishSnapshot(() => {
+                if (this.host.useHostedPicker()) return null;`],
+    ["const snapshot = this.visibleSnapshot(this.providerSnapshotManager.getSnapshot(cwd));",
+      `const snapshot = this.host.useHostedPicker()
+            ? { cwd: cwd ?? GLOBAL_PROVIDER_SNAPSHOT_KEY, ...await picker.snapshot(cwd) }
+            : this.visibleSnapshot(this.providerSnapshotManager.getSnapshot(cwd));`],
+  ], load + 'import { GLOBAL_PROVIDER_SNAPSHOT_KEY } from "../../agent/provider-snapshot-manager.js";\n');
+  // Resolve against the server-selected workspace, before assistant routing.
+  patch("agent/create-agent/create.js", [
+    ["return assistantRouter.create(input,", "return assistantRouter.create(await picker.resolve(input, dependencies.agentManager),"],
+    ["config: sessionConfig,\n        createOptions: {",
+      "config: sessionConfig,\n        createOptions: {\n            verifyRecipient: input.verifyRecipient,"],
+  ], load);
+  const acquisition = `const client = await this.requireAvailableClient({
+            provider: storedConfig.provider,
+        });`;
+  patch("agent/agent-manager.js", [
+    [acquisition, acquisition + "\n        options?.verifyRecipient?.(storedConfig.provider, client);"],
+  ]);
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const root = process.argv[2] ?? "/usr/local/lib/node_modules/@getpaseo/server/dist/server/server";
   patchPackageRoots([root, path.resolve(root, "../../src/server")]);
   patchAssistantRouting(root);
+  patchHostedPicker(root);
 }

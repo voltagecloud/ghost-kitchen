@@ -29,10 +29,14 @@ A guest can read only. Opening again does not change the roster.
 
 ### First conversation
 
-In the workspace, start a new conversation and choose your agent in the
-agent picker. Send “What can you help me with here?” Reopen the conversation
-and check for the reply. Choosing the threads provider alone starts a
-channel thread without addressing an agent.
+Open your workspace and start a new conversation. Tap the picker or use
+the arrow keys and Enter to choose **Personal Assistant** or a named Buzz
+agent. Personal Assistant selects a subscription automatically. Check account
+details and usage in **Ghost Kitchen Setup**. If a name is missing, refresh
+the workspace and check membership before sending.
+
+Send “What can you help me with here?” Reopen the conversation to check
+for the reply. When two names match, check the suffix before choosing.
 
 ### Channels, sharing and permissions
 
