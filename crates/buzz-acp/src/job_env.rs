@@ -13,6 +13,8 @@ pub(super) const INGEST_TOKEN_FILE: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE";
 pub(super) const INGEST_TOKEN: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN";
 pub(super) const REPOSITORY: &str = "BUZZ_JOB_EVENT_REPOSITORY";
 pub(super) const PARENT_PR: &str = "BUZZ_JOB_EVENT_PARENT_PR";
+pub(super) const READ_ONLY: &str = "BUZZ_JOB_EVENT_READ_ONLY";
+pub(super) const REVIEW_PR: &str = "BUZZ_JOB_EVENT_REVIEW_PR";
 
 pub(super) fn remove_private_settings(command: &mut Command) {
     command
@@ -23,6 +25,8 @@ pub(super) fn remove_private_settings(command: &mut Command) {
         .env_remove(ALLOW_OPEN_REVISION)
         .env_remove("BUZZ_JOB_EVENT_REVISION")
         .env_remove(PARENT_PR)
+        .env_remove(READ_ONLY)
+        .env_remove(REVIEW_PR)
         .env_remove(INGEST_URL)
         .env_remove(INGEST_TOKEN_FILE)
         .env_remove(INGEST_TOKEN)

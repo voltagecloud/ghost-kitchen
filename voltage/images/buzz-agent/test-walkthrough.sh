@@ -29,6 +29,8 @@ docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privi
     grep -q ERR_CERT_AUTHORITY_INVALID untrusted.log || { cat untrusted.log >&2; exit 1; }
     mkcert -install
     buzz-browser-check . frame.png
+    env -u PLAYWRIGHT_BROWSERS_PATH buzz-browser-check .
+    PLAYWRIGHT_BROWSERS_PATH=/tmp/spoofed-browsers buzz-browser-check .
     echo "This is a walkthrough narration check." \
       | "$WALKTHROUGH_CACHE/venv/bin/piper" \
           -m "$WALKTHROUGH_CACHE/voices/en_US-lessac-medium.onnx" -f line.wav

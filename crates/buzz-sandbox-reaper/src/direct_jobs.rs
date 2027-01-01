@@ -184,6 +184,10 @@ pub struct DirectJobEvents {
     pub revision: Option<DirectPrRevision>,
     #[serde(default)]
     pub parent_pr: Option<job_binding::ParentPrPin>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub review_pr: Option<job_binding::ReviewPrPin>,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
 }
@@ -653,6 +657,7 @@ async fn handle_start(
 
     let parent_pr = if let Some(pin) = &req.job_events.parent_pr {
         if !req.job_events.isolated
+            || req.job_events.read_only
             || req.job_events.revision.is_some()
             || req.job_events.allow_open_revision == Some(true)
             || repository.is_none()
@@ -665,6 +670,40 @@ async fn handle_start(
         }
         Some(serde_json::to_string(pin).map_err(|_| {
             ApiError::bad_request("invalid_parent_pr", "could not encode parent_pr")
+        })?)
+    } else {
+        None
+    };
+
+    if req.job_events.read_only
+        && (!req.job_events.isolated
+            || req.job_events.allow_open_revision == Some(true)
+            || req.job_events.revision.is_some()
+            || req.job_events.parent_pr.is_some()
+            || repository.is_none())
+    {
+        return Err(ApiError::bad_request(
+            "invalid_read_only_scope",
+            "invalid read-only review scope",
+        ));
+    }
+
+    let review_pr = if let Some(pin) = &req.job_events.review_pr {
+        if !req.job_events.read_only
+            || !req.job_events.isolated
+            || req.job_events.allow_open_revision == Some(true)
+            || req.job_events.revision.is_some()
+            || req.job_events.parent_pr.is_some()
+            || repository.is_none()
+            || !pin.is_valid()
+        {
+            return Err(ApiError::bad_request(
+                "invalid_review_pr",
+                "invalid review_pr scope",
+            ));
+        }
+        Some(serde_json::to_string(pin).map_err(|_| {
+            ApiError::bad_request("invalid_review_pr", "could not encode review_pr")
         })?)
     } else {
         None
@@ -768,20 +807,31 @@ async fn handle_start(
         .map_err(|_| ApiError::bad_request("invalid_scope", "could not encode job scope"))?;
 
     let mut target_env = state.manager.shared_env(&developer);
-    job_binding::configure_usage(&mut target_env, &req.job_events.scope.kitchen);
+    if !req.job_events.read_only {
+        job_binding::configure_usage(&mut target_env, &req.job_events.scope.kitchen);
+    } else {
+        target_env.remove("BUZZ_JOB_EVENT_USAGE_ROLE");
+    }
     target_env.insert("BUZZ_JOB_EVENT_SCOPE".into(), scope_json);
     target_env.insert("BUZZ_JOB_EVENT_SOCKET".into(), JOB_JOURNAL_SOCKET.into());
     target_env.insert("BUZZ_JOB_EVENT_JOURNAL".into(), pin);
     if req.job_events.isolated {
         target_env.insert("BUZZ_JOB_EVENT_ISOLATED".into(), "1".into());
     }
+    if req.job_events.read_only {
+        target_env.insert("BUZZ_JOB_EVENT_READ_ONLY".into(), "1".into());
+    }
+    if let Some(pin) = review_pr {
+        target_env.insert("BUZZ_JOB_EVENT_REVIEW_PR".into(), pin);
+    }
     if let Some(pin) = revision {
         target_env.insert("BUZZ_JOB_EVENT_REVISION".into(), pin);
     }
-    if req
-        .job_events
-        .allow_open_revision
-        .unwrap_or(parent_pr.is_none())
+    if !req.job_events.read_only
+        && req
+            .job_events
+            .allow_open_revision
+            .unwrap_or(parent_pr.is_none())
     {
         target_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
     }
@@ -2446,6 +2496,151 @@ mod tests {
         assert!(
             data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none(),
             "parent_pr job must never enable open-PR revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_job_read_only_review_enforces_isolation_and_pr_pin() {
+        let f = TestFixture::new().await;
+        let channel_id = Uuid::new_v4();
+        let thread_root = "c".repeat(64);
+        let expected_sha = "fdba639bda96b0c1437da623a25c7f5eba4db8b9";
+
+        let base_body = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &f.agent.public_key(), "").unwrap(),
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": "d73e186b-d2d5-4106-a84a-1441aa47e98a",
+                    "session": "session-review-1",
+                    "attempt": "attempt-1",
+                    "project": "frontend-turbo"
+                },
+                "repository": "voltagecloud/frontend-turbo",
+                "ingest_url": "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                "ingest_token": "scoped-http-ingest-token",
+                "read_only": true,
+                "review_pr": {
+                    "number": 2928,
+                    "expected_sha": expected_sha
+                }
+            },
+            "env": {
+                "BUZZ_JOB_EVENT_READ_ONLY": "0",
+                "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION": "1",
+                "BUZZ_JOB_EVENT_REVIEW_PR": "{\"number\":999,\"expected_sha\":\"ffffffffffffffffffffffffffffffffffffffff\"}"
+            }
+        });
+
+        let mut bad_ref = base_body.clone();
+        bad_ref["job_events"]["review_pr"]["ref"] = json!("feat/untrusted");
+        let mut bad_num = base_body.clone();
+        bad_num["job_events"]["review_pr"]["number"] = json!(0);
+        let mut bad_upper = base_body.clone();
+        bad_upper["job_events"]["review_pr"]["expected_sha"] = json!(expected_sha.to_uppercase());
+        let mut bad_short = base_body.clone();
+        bad_short["job_events"]["review_pr"]["expected_sha"] = json!("a".repeat(39));
+        let mut no_repo = base_body.clone();
+        no_repo["job_events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repository");
+        let mut non_isolated = base_body.clone();
+        non_isolated["job_events"]["isolated"] = json!(false);
+        let mut open_rev = base_body.clone();
+        open_rev["job_events"]["allow_open_revision"] = json!(true);
+        let mut with_rev = base_body.clone();
+        with_rev["job_events"]["revision"] = json!({
+            "number": 42,
+            "branch": "order-up/previous",
+            "head": expected_sha
+        });
+        let mut with_parent = base_body.clone();
+        with_parent["job_events"]["parent_pr"] = json!({
+            "number": 280,
+            "expected_sha": expected_sha
+        });
+        let mut pr_without_ro = base_body.clone();
+        pr_without_ro["job_events"]["read_only"] = json!(false);
+
+        for rejected in [
+            bad_ref,
+            bad_num,
+            bad_upper,
+            bad_short,
+            no_repo,
+            non_isolated,
+            open_rev,
+            with_rev,
+            with_parent,
+            pr_without_ro,
+        ] {
+            let (status, _) = f.post("/v1/jobs/start", Some(&f.token), rejected).await;
+            assert!(
+                status.is_client_error(),
+                "expected 4xx for rejected read-only review request, got {status}"
+            );
+        }
+
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), base_body).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap();
+        let state = f.state.lock().unwrap();
+        let sandbox = state.sandboxes.get(sandbox_name).expect("sandbox created");
+        let pod_spec = &sandbox["spec"]["podTemplate"]["spec"];
+
+        // Isolated tools sidecar + /run/buzz-tools + observations mounts are present.
+        let init_containers = pod_spec["initContainers"].as_array().unwrap();
+        assert_eq!(init_containers.len(), 1);
+        assert_eq!(init_containers[0]["name"], "tools");
+        assert_eq!(init_containers[0]["restartPolicy"], "Always");
+        let tools_mounts = init_containers[0]["volumeMounts"].as_array().unwrap();
+        assert!(tools_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-tools" && m["readOnly"].is_null()));
+        assert!(tools_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-tools-observations" && m["readOnly"] == true));
+        let tools_env = init_containers[0]["env"].as_array().unwrap();
+        assert!(tools_env.iter().any(|e| {
+            e["name"] == "PLAYWRIGHT_BROWSERS_PATH" && e["value"] == "/opt/playwright-browsers"
+        }));
+
+        let agent_mounts = pod_spec["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap();
+        assert!(agent_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-tools" && m["readOnly"] == true));
+        assert!(agent_mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/run/buzz-observations" && m["readOnly"].is_null()));
+
+        let launch_secret_name = pod_spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let data = &state.secrets.get(launch_secret_name).unwrap()["data"];
+        assert_eq!(decode_secret_val(&data["BUZZ_JOB_EVENT_READ_ONLY"]), "1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&decode_secret_val(&data["BUZZ_JOB_EVENT_REVIEW_PR"]))
+                .unwrap(),
+            json!({"number": 2928, "expected_sha": expected_sha})
+        );
+        assert_eq!(
+            decode_secret_val(&data["BUZZ_JOB_EVENT_REPOSITORY"]),
+            "voltagecloud/frontend-turbo"
+        );
+        assert!(
+            data.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION").is_none(),
+            "read-only review job must never enable open-PR revision"
+        );
+        assert!(
+            data.get("BUZZ_JOB_EVENT_USAGE_ROLE").is_none(),
+            "read-only review job must not be tagged as implement usage"
         );
     }
 }

@@ -254,6 +254,9 @@ class Forge:
         read_only = settings.get('read_only', False)
         check(type(read_only) is bool, 'invalid read_only setting')
         self.read_only = read_only
+        self.review_pr = parse_review_pr(settings.get('review_pr'))
+        if self.review_pr is not None:
+            check(self.read_only, 'review PR pin requires read-only mode')
         if self.read_only:
             check(not self.allow_open_revision and self.revision is None
                   and self.workflow_draft is None and self.parent_pr is None
@@ -697,6 +700,15 @@ class Forge:
         if expected_sha is not None:
             check(isinstance(expected_sha, str) and re.fullmatch(OID, expected_sha),
                   'invalid source PR request')
+        if self.review_pr is not None:
+            check(number == self.review_pr['number'],
+                  'pull request does not match assigned review target',
+                  code='policy_denied')
+            if expected_sha is not None:
+                check(expected_sha == self.review_pr['expected_sha'],
+                      'expected commit does not match assigned review target',
+                      code='head_drift')
+            expected_sha = self.review_pr['expected_sha']
         existing = self.pinned_prs.get(number)
         if existing is None:
             check(len(self.pinned_prs) < MAX_SOURCES, 'too many pinned source pull requests')
@@ -934,6 +946,9 @@ class Forge:
             write_lease['assigned_pr'] = self.repair['number']
             write_lease['assigned_branch'] = self.repair['branch']
             write_lease['expected_head'] = self.repair['head']
+        elif self.review_pr is not None:
+            write_lease['assigned_pr'] = self.review_pr['number']
+            write_lease['expected_head'] = self.review_pr['expected_sha']
 
         permitted = ['status', 'source_pr']
         denied = {}
@@ -971,11 +986,21 @@ class Forge:
                     'expected_head': self.revision_head,
                     'head_matches': None,
                 }
+            elif self.review_pr is not None:
+                info['review_assignment'] = {
+                    'number': self.review_pr['number'],
+                    'expected_head': self.review_pr['expected_sha'],
+                    'head_matches': None,
+                }
             info['permitted_actions'] = sorted(permitted)
             info['denied_actions'] = denied
             return info
 
         check(type(number) is int and 0 < number < 10**10, 'invalid pull request number', code='invalid_request')
+        if self.review_pr is not None:
+            check(number == self.review_pr['number'],
+                  'pull request does not match assigned review target',
+                  code='policy_denied')
         pr = self.api(f'repos/{self.repo}/pulls/{number}')
         check(isinstance(pr, dict) and pr.get('number') == number, 'invalid pull request metadata', code='github_denied')
         head_obj = pr.get('head') or {}
@@ -1002,6 +1027,8 @@ class Forge:
             expected_head = self.revision_head
         elif self.repair is not None and self.repair['number'] == number:
             expected_head = self.repair['head']
+        elif self.review_pr is not None and self.review_pr['number'] == number:
+            expected_head = self.review_pr['expected_sha']
         head_matches = (observed_head == expected_head) if expected_head is not None else None
 
         if 'auto_merge' in pr:
@@ -1384,6 +1411,18 @@ def parse_parent_pr(raw):
     check(type(number) is int and 0 < number < 10**10
           and isinstance(expected_sha, str) and re.fullmatch(OID, expected_sha),
           'invalid parent PR scope')
+    return {'number': number, 'expected_sha': expected_sha}
+
+
+def parse_review_pr(raw):
+    """Validate a controller-pinned pull request for an isolated read-only review job."""
+    if raw is None:
+        return None
+    check(isinstance(raw, dict) and set(raw) == {'number', 'expected_sha'}, 'invalid review PR scope')
+    number, expected_sha = raw['number'], raw['expected_sha']
+    check(type(number) is int and 0 < number < 10**10
+          and isinstance(expected_sha, str) and re.fullmatch(OID, expected_sha),
+          'invalid review PR scope')
     return {'number': number, 'expected_sha': expected_sha}
 
 

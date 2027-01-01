@@ -177,6 +177,8 @@ fn tools_container(cfg: &ProviderConfig, resources: &ResourceRequirements) -> Co
             env("HOME", WORKSPACE_PATH),
             env("LANG", "C.UTF-8"),
             env("PATH", TOOLS_PATH),
+            env("PLAYWRIGHT_BROWSERS_PATH", "/opt/playwright-browsers"),
+            env("WALKTHROUGH_CACHE", "/opt/walkthrough-video"),
             env("BUZZ_TOOLS_SOCKET", TOOLS_SOCKET_PATH),
         ]),
         resources: Some(resources.clone()),
@@ -1375,6 +1377,23 @@ mod tests {
         assert_eq!(
             in_image_order, dirs,
             "tools PATH drifted from the image PATH"
+        );
+        let env_value = |name: &str| {
+            tools
+                .env
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|v| v.name == name)
+                .and_then(|v| v.value.as_deref())
+        };
+        assert_eq!(
+            env_value("PLAYWRIGHT_BROWSERS_PATH"),
+            Some("/opt/playwright-browsers")
+        );
+        assert_eq!(
+            env_value("WALKTHROUGH_CACHE"),
+            Some("/opt/walkthrough-video")
         );
     }
 
