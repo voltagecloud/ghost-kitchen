@@ -11,6 +11,8 @@ behind them. For each rule, ask the check question before you write code.
 ## 1. Failures leave a durable record or propagate
 Check: if this call fails, what persists so a retry happens?
 - Never catch, log, and return success. A log line is not a record.
+- If a partial failure can orphan committed state (a row, grant, or resource
+  with no owner), schedule its cleanup durably.
 - If two stores can fail together (for example SQLite and a spool file on a
   full volume), track the lost coverage in memory at once, persist it when
   possible, and show it in the report. Write markers by temp file plus rename;
@@ -26,8 +28,11 @@ Check: if this call fails, what persists so a retry happens?
   on "pending" must not mask a failed pin, or a later healthy read bypasses
   the failure freeze.
 
-## 2. Fence async results by generation
-Check: could an older result land after a newer one?
+## 2. Old data never overwrites new
+Check: could an older result or save land after a newer one?
+- When one save advances a revision, every editor still open on that object
+  must pick it up. Test: save setting A while editor B is open, then save B.
+- List every removal path that must clear derived metadata; test each one.
 - Reserve a generation before observing. Reject stale results before they
   claim an effect or write state.
 - Read pending state before reading local rows, or retry the snapshot when
@@ -44,12 +49,28 @@ Check: could an older result land after a newer one?
   comparing a stored value with itself. Capture the value at the start of
   the action.
 
-## 3. Regression tests bind the production seam
-See "Review-proven test standards" in [TESTING.md](../../../TESTING.md).
-- Remove the guard; the test must fail. Assert the thing exists before
-  comparing positions (a search returning -1 passes ordering checks).
-- Run the real path: a routed Pod, not a fixture that supplies its own
-  receipt; both hosts, not placeholder components.
+## 3. Tests go through the shipped code and can fail
+Canonical text: "Review-proven test standards" in
+[TESTING.md](../../../TESTING.md). Before you hand in a test, answer each:
+- **Does it call production code?** A test helper or fake that builds the
+  expected reply, receipt, or tag itself proves only the fake. Run a routed
+  Pod, both real hosts, the shipped send path.
+- **Does the flow connect?** If the feature imports or creates a session and
+  then uses it, use that same session. A second test that opens a fresh
+  fixture does not cover it. Keep the cold-open case too.
+- **Can the fixture show the bug?** For a filter or permission, supply both
+  the item that must pass and the item that must not (for example a private
+  owner workspace with private activity beside a shared one). Empty lists and
+  endpoints the stub never serves cannot fail.
+- **Can each assertion fail?** `count >= before` on a count that never drops
+  is vacuous; use `equal`. A search that returns -1 passes ordering checks, so
+  assert the item exists first.
+- **Did you remove the guard and see it fail?**
+- **Does anything run it?** `git grep <test file name>` must show CI, a
+  `test-image.sh`, or the `Justfile`.
+- **Is timing safe on a loaded runner?** A one-second or whole-second expiry
+  can leave milliseconds for setup. Give setup a wide budget and test expiry
+  on its own.
 - Reproduce the race itself. A test that reads rows and pending state before
   the delay passes either way.
 - Cover each branch that grants or withholds a secret or capability with one
@@ -62,6 +83,8 @@ See "Review-proven test standards" in [TESTING.md](../../../TESTING.md).
 
 ## 4. Bound every resource
 Check: what happens after a day-long outage?
+- A containment failure (a process, path, or sandbox boundary that did not
+  hold) is an error, not a warning.
 - Cap stored size and replay batch size; yield between batches so recovery
   cannot hold the event loop.
 - Cap upstream-supplied delays (Retry-After, cooldowns) and make them
@@ -73,6 +96,11 @@ Check: what happens after a day-long outage?
   sequence, timestamp) or document why the id is unique.
 - Capacity checks added in an upgrade must not break journals that already
   sat near the old limits.
+
+## 5. One user action is one atomic persist
+Check: if the process stops between two writes, is what remains consistent?
+- Prefer one snapshot write. Otherwise order writes so each prefix is valid and
+  the rest retries durably (rule 1).
 
 ## 6. A guard must not hide the only way to recover
 Check: if the assumed state is wrong, where does the user click next?
@@ -97,9 +125,5 @@ assert the active element and that it is still in the viewport.
   [paseo-setup-ui](../paseo-setup-ui/SKILL.md)
 - buzz-agent job-git and tooling scripts:
   [buzz-agent-job-git](../buzz-agent-job-git/SKILL.md)
-
-## Scope and base (all PRs)
-- Draft PRs must target the approved base SHA. A PR on an old base that drops
-  newer pins, headers, or assertions is a blocker.
-- Descriptions must match the candidate behavior; correct predicates the
-  code does not implement.
+- PR base and description checks:
+  [order-up-review](../order-up-review/SKILL.md).
