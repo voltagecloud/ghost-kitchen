@@ -45,10 +45,28 @@ PURPOSE_V2 = 'buzz:workflow-draft:v2'
 MERGE_MODE = 'human_manual'
 MAX_PATCH_BYTES = 16 * 1024 * 1024
 MAX_WORKFLOW_BYTES = 256 * 1024
-MAX_PROPOSAL_META_BYTES = 256 * 1024
+MAX_WORKER_PROPOSAL_JSON_BYTES = 64 * 1024
+MAX_PROPOSAL_META_BYTES = 128 * 1024
 MAX_PROPOSALS = 64
 MAX_V2_PATHS = 64
 MAX_LIFETIME_SECS = 4 * 3600
+
+PUBLIC_PROPOSAL_REQUIRED_KEYS = frozenset({
+    'status',
+    'proposal_id',
+    'repository',
+    'base_ref',
+    'base',
+    'branch',
+    'run',
+    'paths',
+    'candidate_tree',
+    'patch_sha256',
+    'patch_bytes',
+    'draft_only',
+})
+PUBLIC_PROPOSAL_OPTIONAL_KEYS = frozenset({'created_at', 'reviews'})
+PUBLIC_PROPOSAL_ALLOWED_KEYS = PUBLIC_PROPOSAL_REQUIRED_KEYS | PUBLIC_PROPOSAL_OPTIONAL_KEYS
 
 OID_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
@@ -710,6 +728,13 @@ class ProposalStore:
             if not (isinstance(attempt, str) and 0 < len(attempt) <= 64 and '\0' not in attempt):
                 raise PublisherRefusal(FailureCategory.ATTEMPT_MISMATCH, 'invalid proposal attempt')
             record['attempt'] = attempt
+        meta_bytes = json.dumps(record, sort_keys=True).encode('utf-8')
+        if not (0 < len(meta_bytes) <= MAX_PROPOSAL_META_BYTES):
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                f'proposal metadata exceeds {MAX_PROPOSAL_META_BYTES} byte limit',
+            )
+        public = self.public_metadata(record)
         if meta_path.exists() and patch_path.exists():
             _existing_meta_bytes, existing_patch, existing_meta = self.load_raw(proposal_id)
             comparable_new = {k: v for k, v in record.items() if k != 'created_at'}
@@ -721,12 +746,12 @@ class ProposalStore:
                 'conflicting proposal already exists in proposal store',
             )
         _atomic_write_bytes(patch_path, patch_bytes, mode=0o600)
-        _atomic_write_bytes(meta_path, json.dumps(record, sort_keys=True).encode('utf-8'), mode=0o600)
-        return self.public_metadata(record)
+        _atomic_write_bytes(meta_path, meta_bytes, mode=0o600)
+        return public
 
     @staticmethod
     def public_metadata(record: dict) -> dict:
-        """Return ONLY review metadata/reference (never raw patch or secret material)."""
+        """Return ONLY #402-compatible worker metadata (never raw patch, attempt, or secret material)."""
         out = {
             'status': 'proposed',
             'proposal_id': record['proposal_id'],
@@ -743,8 +768,12 @@ class ProposalStore:
             'created_at': record['created_at'],
             'reviews': list(record.get('reviews', [])),
         }
-        if 'attempt' in record:
-            out['attempt'] = record['attempt']
+        serialized = json.dumps(out).encode('utf-8')
+        if len(serialized) > MAX_WORKER_PROPOSAL_JSON_BYTES:
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                f'serialized worker proposal JSON exceeds {MAX_WORKER_PROPOSAL_JSON_BYTES} byte limit',
+            )
         return out
 
     def load_raw(self, proposal_id: str) -> tuple[bytes, bytes, dict]:

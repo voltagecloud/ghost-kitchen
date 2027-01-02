@@ -1,17 +1,22 @@
 #!/usr/bin/python3 -I
 """Offline tests for two-phase isolated workflow proposals and trusted draft publication."""
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve().parent
@@ -856,17 +861,20 @@ def test_private_handoff_retention_teardown_collection_and_negative_cases():
         )
         pid = meta['proposal_id']
         assert WP.SHA256_RE.fullmatch(pid)
-        assert meta['attempt'] == '1'
+        assert 'attempt' not in meta
+        assert_worker_propose_workflow_metadata_contract(json.dumps(meta).encode('utf-8'))
         assert 'patch' not in meta
         assert str(staging_dir) not in json.dumps(meta)
 
         orig_json_bytes = (proposal_dir / f'{pid}.json').read_bytes()
         orig_patch_bytes = (proposal_dir / f'{pid}.patch').read_bytes()
         assert orig_patch_bytes == patch_ok
+        assert json.loads(orig_json_bytes.decode('utf-8'))['attempt'] == '1'
 
         # Verify staged files exist with private permissions BEFORE teardown.
         staged_dir = staging_dir / RUN_ID / '1'
         assert (staged_dir / f'{pid}.json').read_bytes() == orig_json_bytes
+        assert json.loads((staged_dir / f'{pid}.json').read_bytes().decode('utf-8'))['attempt'] == '1'
         assert (staged_dir / f'{pid}.patch').read_bytes() == orig_patch_bytes
         assert (stat.S_IMODE(os.lstat(staged_dir).st_mode) & 0o077) == 0
         assert (stat.S_IMODE(os.lstat(staged_dir / f'{pid}.json').st_mode) & 0o077) == 0
@@ -944,6 +952,7 @@ def test_private_handoff_retention_teardown_collection_and_negative_cases():
         dst_json = dst_dir / f'{pid}.json'
         dst_patch = dst_dir / f'{pid}.patch'
         assert dst_json.read_bytes() == orig_json_bytes
+        assert json.loads(dst_json.read_bytes().decode('utf-8'))['attempt'] == '1'
         assert dst_patch.read_bytes() == orig_patch_bytes
         assert (stat.S_IMODE(os.lstat(dst_dir).st_mode) & 0o077) == 0
         assert (stat.S_IMODE(os.lstat(dst_json).st_mode) & 0o077) == 0
@@ -1136,10 +1145,411 @@ def test_private_handoff_retention_teardown_collection_and_negative_cases():
             assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
 
 
+def assert_worker_propose_workflow_metadata_contract(raw_json: bytes) -> dict:
+    """Assert exact Order Up #402 WorkerProposeWorkflowMetadata contract (deny_unknown_fields + 64 KiB cap)."""
+    assert 0 < len(raw_json) <= 64 * 1024, f'serialized worker JSON size out of bounds: {len(raw_json)}'
+    parsed = json.loads(raw_json.decode('utf-8'))
+    assert isinstance(parsed, dict)
+    required = {
+        'status',
+        'proposal_id',
+        'repository',
+        'base_ref',
+        'base',
+        'branch',
+        'run',
+        'paths',
+        'candidate_tree',
+        'patch_sha256',
+        'patch_bytes',
+        'draft_only',
+    }
+    optional = {'created_at', 'reviews'}
+    allowed = required | optional
+    keys = set(parsed)
+    assert required <= keys <= allowed, f'public keys violate #402 contract: extra={keys - allowed} missing={required - keys}'
+    assert 'attempt' not in parsed
+    assert parsed['status'] == 'proposed'
+    assert parsed['draft_only'] is True
+    assert WP.SHA256_RE.fullmatch(parsed['proposal_id'])
+    assert WP.SHA256_RE.fullmatch(parsed['patch_sha256'])
+    assert WP.OID_RE.fullmatch(parsed['base'])
+    assert WP.OID_RE.fullmatch(parsed['candidate_tree'])
+    assert isinstance(parsed['paths'], list) and len(parsed['paths']) >= 1
+    assert type(parsed['patch_bytes']) is int and parsed['patch_bytes'] > 0
+    return parsed
+
+
+def run_client_propose_workflow(forge, work: Path, tmp: Path) -> bytes:
+    """Exercise actual buzz-job-git propose-workflow client + handle() over an AF_UNIX socket."""
+    sock_path = tmp / f'propose-{os.urandom(6).hex()}.sock'
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(sock_path))
+    server.listen(1)
+
+    def serve_one():
+        conn, _ = server.accept()
+        with conn:
+            with patch.object(JG, 'peer', lambda c, u: None):
+                JG.handle(conn, forge)
+
+    t = threading.Thread(target=serve_one)
+    t.start()
+    stdout_buf = io.StringIO()
+    old_cwd = Path.cwd()
+    try:
+        os.chdir(work)
+        with (
+            patch.object(JG, 'CLIENT', str(sock_path)),
+            patch.object(JG, 'peer', lambda c, u: None),
+            patch.object(sys, 'argv', ['buzz-job-git', 'propose-workflow']),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            JG.client()
+    finally:
+        os.chdir(old_cwd)
+        t.join(timeout=5)
+        server.close()
+        sock_path.unlink(missing_ok=True)
+    out = stdout_buf.getvalue()
+    assert out.endswith('\n')
+    return out[:-1].encode('utf-8')
+
+
+def test_order_up_402_public_contract_and_size_boundaries():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        work, bare, base_oid = init_fixture_repo(tmp)
+        opt_in = {
+            'enabled': True,
+            'approved_workflows': ['.github/workflows/ci.yml'],
+            'approved_ci_tests': ['ci/tests/smoke.py'],
+        }
+        patch_ok, tree_ok = stage_and_diff(
+            work,
+            {
+                '.github/workflows/ci.yml': SAFE_UPDATED_WORKFLOW,
+                'ci/tests/smoke.py': 'assert 2 + 2 == 4\n',
+            },
+        )
+        # Keep the changes staged in `work` for actual `buzz-job-git propose-workflow` CLI invocations.
+
+        # 1. Handoff OFF with real attempt='1': initial + repeat emit exact #402 public keys, no attempt publicly,
+        #    while retaining attempt='1' in the private stored record and rejecting cross-attempt repeats.
+        proposal_dir_off = tmp / 'proposals-off'
+        forge_off = make_forge(
+            bare,
+            base_oid,
+            proposal_opt_in=opt_in,
+            proposal_dir=proposal_dir_off,
+            attempt='1',
+        )
+        raw_off_initial = run_client_propose_workflow(forge_off, work, tmp)
+        pub_off_initial = assert_worker_propose_workflow_metadata_contract(raw_off_initial)
+        pid = pub_off_initial['proposal_id']
+        stored_off = json.loads((proposal_dir_off / f'{pid}.json').read_text(encoding='utf-8'))
+        assert stored_off['attempt'] == '1'
+
+        raw_off_repeat = run_client_propose_workflow(forge_off, work, tmp)
+        pub_off_repeat = assert_worker_propose_workflow_metadata_contract(raw_off_repeat)
+        assert pub_off_repeat['proposal_id'] == pid
+        assert pub_off_repeat == pub_off_initial
+
+        forge_off_a2 = make_forge(
+            bare,
+            base_oid,
+            proposal_opt_in=opt_in,
+            proposal_dir=proposal_dir_off,
+            attempt='2',
+        )
+        try:
+            run_client_propose_workflow(forge_off_a2, work, tmp)
+            raise AssertionError('expected handoff_conflict for cross-attempt repeat')
+        except JG.Refused as err:
+            assert err.code == 'handoff_conflict', err.code
+
+        # 2. Handoff ON with real attempt='1': initial + repeat emit exact #402 public keys, no attempt publicly,
+        #    while retaining attempt='1' byte-identically in private store, staging, and collected private_artifact_dir.
+        proposal_dir_on = tmp / 'proposals-on'
+        staging_dir = tmp / 'staging-on'
+        private_artifact_dir = tmp / 'private-artifacts-on'
+        staging_dir.mkdir(mode=0o700)
+        os.chmod(staging_dir, 0o700)
+        private_artifact_dir.mkdir(mode=0o700)
+        os.chmod(private_artifact_dir, 0o700)
+        forge_on = make_forge(
+            bare,
+            base_oid,
+            proposal_opt_in=opt_in,
+            proposal_dir=proposal_dir_on,
+            attempt='1',
+            handoff={'enabled': True, 'staging_dir': str(staging_dir)},
+        )
+        raw_on_initial = run_client_propose_workflow(forge_on, work, tmp)
+        pub_on_initial = assert_worker_propose_workflow_metadata_contract(raw_on_initial)
+        assert pub_on_initial['proposal_id'] == pid
+        orig_json_bytes = (proposal_dir_on / f'{pid}.json').read_bytes()
+        orig_patch_bytes = (proposal_dir_on / f'{pid}.patch').read_bytes()
+        assert json.loads(orig_json_bytes.decode('utf-8'))['attempt'] == '1'
+        assert (staging_dir / RUN_ID / '1' / f'{pid}.json').read_bytes() == orig_json_bytes
+        assert (staging_dir / RUN_ID / '1' / f'{pid}.patch').read_bytes() == orig_patch_bytes
+
+        raw_on_repeat = run_client_propose_workflow(forge_on, work, tmp)
+        pub_on_repeat = assert_worker_propose_workflow_metadata_contract(raw_on_repeat)
+        assert pub_on_repeat == pub_on_initial
+        assert (staging_dir / RUN_ID / '1' / f'{pid}.json').read_bytes() == orig_json_bytes
+        assert (staging_dir / RUN_ID / '1' / f'{pid}.patch').read_bytes() == orig_patch_bytes
+
+        assignment = WP.TrustedProposalAssignment(
+            run=RUN_ID,
+            attempt='1',
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            approved_paths=('.github/workflows/ci.yml', 'ci/tests/smoke.py'),
+        )
+        assert WP.MAX_WORKER_PROPOSAL_JSON_BYTES == 64 * 1024
+        assert WP.MAX_PROPOSAL_META_BYTES == 128 * 1024
+        assert assignment.max_meta_bytes == 128 * 1024
+        collector = WP.WorkflowProposalCollector(
+            staging_root=staging_dir,
+            private_artifact_dir=private_artifact_dir,
+            enabled=True,
+        )
+        collected = collector.collect_assignment(assignment)
+        assert collected['count'] == 1
+        delivered_json_bytes = (private_artifact_dir / RUN_ID / '1' / f'{pid}.json').read_bytes()
+        assert delivered_json_bytes == orig_json_bytes
+        assert json.loads(delivered_json_bytes.decode('utf-8'))['attempt'] == '1'
+
+        # 3. Exact 64 KiB serialized worker JSON boundary (65536 accepted, 65537 refused without truncation).
+        base_review = {'path': '.github/workflows/ci.yml', 'passed': True, 'pad': ''}
+        probe_store = WP.ProposalStore(tmp / 'probe-store')
+        probe_pub = probe_store.retain(
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            run=RUN_ID,
+            paths=['.github/workflows/ci.yml', 'ci/tests/smoke.py'],
+            candidate_tree=tree_ok,
+            patch_bytes=patch_ok,
+            reviews=[base_review],
+            attempt='1',
+            now=1700000000,
+        )
+        base_pub_len = len(json.dumps(probe_pub).encode('utf-8'))
+        pad_64k = 64 * 1024 - base_pub_len
+        assert pad_64k > 0
+
+        exact_64k_store = WP.ProposalStore(tmp / 'exact-64k-store')
+        exact_64k_pub = exact_64k_store.retain(
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            run=RUN_ID,
+            paths=['.github/workflows/ci.yml', 'ci/tests/smoke.py'],
+            candidate_tree=tree_ok,
+            patch_bytes=patch_ok,
+            reviews=[{'path': '.github/workflows/ci.yml', 'passed': True, 'pad': 'x' * pad_64k}],
+            attempt='1',
+            now=1700000000,
+        )
+        exact_64k_raw = json.dumps(exact_64k_pub).encode('utf-8')
+        assert len(exact_64k_raw) == 64 * 1024
+        assert_worker_propose_workflow_metadata_contract(exact_64k_raw)
+        # Private record is > 64 KiB (includes attempt='1') and <= 128 KiB, so staging + collection succeed.
+        exact_64k_private = (exact_64k_store.root / f'{pid}.json').read_bytes()
+        assert len(exact_64k_private) > 64 * 1024
+        assert len(exact_64k_private) <= 128 * 1024
+        assert json.loads(exact_64k_private.decode('utf-8'))['attempt'] == '1'
+        staging_64k = tmp / 'staging-64k'
+        staging_64k.mkdir(mode=0o700)
+        os.chmod(staging_64k, 0o700)
+        WP.ProposalHandoffStager(staging_64k, assignment=assignment, enabled=True).stage_from_store(
+            exact_64k_store, pid
+        )
+
+        # 64 KiB + 1 byte serialized worker JSON -> refused clearly, no files written!
+        over_64k_store = WP.ProposalStore(tmp / 'over-64k-store')
+        try:
+            over_64k_store.retain(
+                repository=REPO,
+                base_ref=BASE_REF,
+                base=base_oid,
+                branch=BRANCH,
+                run=RUN_ID,
+                paths=['.github/workflows/ci.yml', 'ci/tests/smoke.py'],
+                candidate_tree=tree_ok,
+                patch_bytes=patch_ok,
+                reviews=[{'path': '.github/workflows/ci.yml', 'passed': True, 'pad': 'x' * (pad_64k + 1)}],
+                attempt='1',
+                now=1700000000,
+            )
+            raise AssertionError('expected invalid_proposal for 64 KiB + 1 worker JSON')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+        assert list(over_64k_store.root.iterdir()) == []
+
+        # Client also refuses 64 KiB + 1 worker JSON without silent truncation.
+        oversized_payload = dict(exact_64k_pub)
+        oversized_payload['reviews'] = [{'path': '.github/workflows/ci.yml', 'passed': True, 'pad': 'x' * (pad_64k + 1)}]
+        assert len(json.dumps(oversized_payload).encode('utf-8')) == 64 * 1024 + 1
+        sock_over = tmp / 'over-64k-client.sock'
+        srv_over = socket.socket(socket.AF_UNIX)
+        srv_over.bind(str(sock_over))
+        srv_over.listen(1)
+
+        def serve_oversized():
+            conn, _ = srv_over.accept()
+            with conn:
+                with conn.makefile('rwb') as stream:
+                    req = JG.receive(stream)
+                    stream.read(req.get('length', 0))
+                    JG.send(stream, oversized_payload)
+
+        t_over = threading.Thread(target=serve_oversized)
+        t_over.start()
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(work)
+            with (
+                patch.object(JG, 'CLIENT', str(sock_over)),
+                patch.object(JG, 'peer', lambda c, u: None),
+                patch.object(sys, 'argv', ['buzz-job-git', 'propose-workflow']),
+            ):
+                try:
+                    JG.client()
+                    raise AssertionError('expected client invalid_proposal on 64 KiB + 1 response')
+                except JG.Refused as err:
+                    assert err.code == 'invalid_proposal', err.code
+        finally:
+            os.chdir(old_cwd)
+            t_over.join(timeout=5)
+            srv_over.close()
+            sock_over.unlink(missing_ok=True)
+
+        # 4. Exact 128 KiB private metadata boundary on the #402 handoff path (131072 accepted, 131073 refused).
+        try:
+            WP.TrustedProposalAssignment(
+                run=RUN_ID,
+                attempt='1',
+                repository=REPO,
+                base_ref=BASE_REF,
+                base=base_oid,
+                branch=BRANCH,
+                approved_paths=('.github/workflows/ci.yml', 'ci/tests/smoke.py'),
+                max_meta_bytes=128 * 1024 + 1,
+            )
+            raise AssertionError('expected scope_mismatch for max_meta_bytes > 128 KiB')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.SCOPE_MISMATCH, err.category
+
+        base_priv_record = json.loads(orig_json_bytes.decode('utf-8'))
+        base_priv_record['reviews'] = [{'path': '.github/workflows/ci.yml', 'passed': True, 'pad': ''}]
+        base_priv_len = len(json.dumps(base_priv_record, sort_keys=True).encode('utf-8'))
+        pad_128k = 128 * 1024 - base_priv_len
+        assert pad_128k > 0
+
+        priv_128k_record = dict(base_priv_record)
+        priv_128k_record['reviews'] = [{'path': '.github/workflows/ci.yml', 'passed': True, 'pad': 'y' * pad_128k}]
+        priv_128k_bytes = json.dumps(priv_128k_record, sort_keys=True).encode('utf-8')
+        assert len(priv_128k_bytes) == 128 * 1024
+
+        validated_128k = WP.validate_proposal_pair(priv_128k_bytes, orig_patch_bytes, assignment=assignment)
+        assert validated_128k['attempt'] == '1'
+
+        # Cross-attempt check still enforced at the 128 KiB boundary!
+        assignment_a2 = WP.TrustedProposalAssignment(
+            run=RUN_ID,
+            attempt='2',
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            approved_paths=('.github/workflows/ci.yml', 'ci/tests/smoke.py'),
+        )
+        try:
+            WP.validate_proposal_pair(priv_128k_bytes, orig_patch_bytes, assignment=assignment_a2)
+            raise AssertionError('expected attempt_mismatch at 128 KiB boundary')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.ATTEMPT_MISMATCH, err.category
+
+        staging_128k = tmp / 'staging-128k'
+        artifacts_128k = tmp / 'artifacts-128k'
+        staging_128k.mkdir(mode=0o700)
+        os.chmod(staging_128k, 0o700)
+        artifacts_128k.mkdir(mode=0o700)
+        os.chmod(artifacts_128k, 0o700)
+        stager_128k = WP.ProposalHandoffStager(staging_128k, assignment=assignment, enabled=True)
+        stager_128k.stage_pair(priv_128k_bytes, orig_patch_bytes)
+        collector_128k = WP.WorkflowProposalCollector(
+            staging_root=staging_128k,
+            private_artifact_dir=artifacts_128k,
+            enabled=True,
+        )
+        res_128k = collector_128k.collect_assignment(assignment)
+        assert res_128k['count'] == 1
+        assert (artifacts_128k / RUN_ID / '1' / f'{pid}.json').read_bytes() == priv_128k_bytes
+
+        # 128 KiB + 1 byte private metadata -> refused by validator, stager, collector, and ProposalStore.load_raw!
+        priv_over_record = dict(base_priv_record)
+        priv_over_record['reviews'] = [{'path': '.github/workflows/ci.yml', 'passed': True, 'pad': 'y' * (pad_128k + 1)}]
+        priv_over_bytes = json.dumps(priv_over_record, sort_keys=True).encode('utf-8')
+        assert len(priv_over_bytes) == 128 * 1024 + 1
+
+        try:
+            WP.validate_proposal_pair(priv_over_bytes, orig_patch_bytes, assignment=assignment)
+            raise AssertionError('expected invalid_proposal for 128 KiB + 1 private metadata')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+
+        try:
+            stager_128k.stage_pair(priv_over_bytes, orig_patch_bytes)
+            raise AssertionError('expected stager invalid_proposal for 128 KiB + 1 private metadata')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+
+        # Even if placed directly in staging or ProposalStore, collector and load_raw refuse without truncating.
+        staging_over = tmp / 'staging-over-128k'
+        artifacts_over = tmp / 'artifacts-over-128k'
+        staging_over.mkdir(mode=0o700)
+        os.chmod(staging_over, 0o700)
+        artifacts_over.mkdir(mode=0o700)
+        os.chmod(artifacts_over, 0o700)
+        over_attempt_dir = staging_over / RUN_ID / '1'
+        over_attempt_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(staging_over / RUN_ID, 0o700)
+        os.chmod(over_attempt_dir, 0o700)
+        (over_attempt_dir / f'{pid}.json').write_bytes(priv_over_bytes)
+        (over_attempt_dir / f'{pid}.patch').write_bytes(orig_patch_bytes)
+        os.chmod(over_attempt_dir / f'{pid}.json', 0o600)
+        os.chmod(over_attempt_dir / f'{pid}.patch', 0o600)
+        try:
+            WP.WorkflowProposalCollector(
+                staging_root=staging_over,
+                private_artifact_dir=artifacts_over,
+                enabled=True,
+            ).collect_assignment(assignment)
+            raise AssertionError('expected collector invalid_proposal for 128 KiB + 1 staged metadata')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+        assert not (artifacts_over / RUN_ID / '1' / f'{pid}.json').exists()
+
+        try:
+            WP.ProposalStore(over_attempt_dir).load_raw(pid)
+            raise AssertionError('expected ProposalStore.load_raw invalid_proposal for 128 KiB + 1 metadata')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+
+
 if __name__ == '__main__':
     test_phase1_and_ordinary_worker_denials()
     test_workflow_safety_review_blocks_privilege_changes()
     test_phase2_trusted_publisher_and_recovery()
     test_golden_v2_fixture_matches_python_validator()
     test_private_handoff_retention_teardown_collection_and_negative_cases()
+    test_order_up_402_public_contract_and_size_boundaries()
     print('test-workflow-proposals.py: all tests passed')

@@ -33,6 +33,7 @@ CLIENT = "/run/buzz-tools-observations/job-git.sock"
 MAX_PATCH = 16 * 1024 * 1024
 MAX_BODY = 60000
 MAX_HEADER = 80 * 1024
+MAX_WORKER_PROPOSAL_JSON = 64 * 1024
 MAX_PACK = 1024 * 1024 * 1024
 BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
 REPO = r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
@@ -2228,6 +2229,13 @@ def client():
                     install_source(args.directory, info, stream)
                 elif args.action == 'tooling':
                     install_tooling(args.directory, info, stream)
+                elif args.action == 'propose-workflow':
+                    encoded = json.dumps(info).encode('utf-8')
+                    check(len(encoded) <= MAX_WORKER_PROPOSAL_JSON,
+                          f'workflow proposal response exceeds {MAX_WORKER_PROPOSAL_JSON} byte limit',
+                          code='invalid_proposal')
+                    print(encoded.decode('utf-8'))
+                    return
                 print(json.dumps(info))
     except Refused:
         raise
