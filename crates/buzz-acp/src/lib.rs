@@ -16197,14 +16197,41 @@ mod error_outcome_emission_tests {
     }
 
     #[tokio::test]
-    async fn agy_assistant_text_cannot_continue_on_another_account() {
-        let error = acp::AcpError::AgyQuotaNotice("5-hour usage limit reached".into());
+    async fn provider_overage_error_records_the_failed_request_for_continuation() {
+        let error = acp::AcpError::AgentError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: Some(
+                serde_json::json!({"message": "⚠ Your usage limit has been reached. Contact your administrator to enable overages."}),
+            ),
+        };
         let (action, ..) = run_account_limit_turn(900, true, error).await;
         let LoopAction::AccountLimit(exit) = action else {
-            panic!("the session should stop");
+            panic!("a provider limit must stop the hosted runner");
         };
-        assert_eq!(exit.continuation_record(1_700_000_200), None);
-        assert!(exit.notice.is_some());
+        assert!(exit.notice.is_none());
+        assert_eq!(
+            exit.continuation_record(1_700_000_200),
+            Some(serde_json::json!({
+                "limit": "usage_limit", "resets_at": null, "floor": 1_700_000_123u64
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_assistant_text_cannot_continue_on_another_account() {
+        for text in [
+            "5-hour usage limit reached",
+            "Your usage limit has been reached. Contact your administrator to enable overages.",
+        ] {
+            let error = acp::AcpError::AgyQuotaNotice(text.into());
+            let (action, ..) = run_account_limit_turn(900, true, error).await;
+            let LoopAction::AccountLimit(exit) = action else {
+                panic!("the session should stop");
+            };
+            assert_eq!(exit.continuation_record(1_700_000_200), None);
+            assert!(exit.notice.is_some());
+        }
     }
 
     /// A held account is not a usage limit the manager continues past, so a
