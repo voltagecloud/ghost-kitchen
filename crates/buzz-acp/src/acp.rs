@@ -5071,6 +5071,14 @@ sleep 1"#,
 
     #[test]
     fn agy_limit_lines_follow_the_executor_error_frame() {
+        let warning =
+            "⚠ Your usage limit has been reached. Contact your administrator to enable overages.";
+        assert!(matches!(
+            agy_limit_error(warning),
+            Some(AcpError::AgyQuotaNotice(_))
+        ));
+        assert!(agy_limit_error(&format!("> {warning}")).is_none());
+        assert!(agy_limit_error(&format!("{warning}\nI recovered.")).is_none());
         assert!(agy_limit_error("⚠ 5-hour usage limit reached").is_some());
         let credits = agy_limit_error("⚠ You're out of usage credits").unwrap();
         assert_eq!(

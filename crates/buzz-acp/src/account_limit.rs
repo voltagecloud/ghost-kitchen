@@ -83,6 +83,20 @@ impl AccountLimit {
         data_str("message")
             .and_then(Self::from_text)
             .or_else(|| Self::from_text(message.strip_prefix("Internal error: ")?))
+            .or_else(|| Self::from_overage_notice(message))
+    }
+
+    // agy strips the warning frame before classification. RPC errors may
+    // retain it. Require the entire notice to avoid matching quoted prose.
+    fn from_overage_notice(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let text = text
+            .strip_prefix("⚠️ ")
+            .or_else(|| text.strip_prefix("⚠ "))
+            .unwrap_or(text);
+        (text
+            == "Your usage limit has been reached. Contact your administrator to enable overages.")
+            .then_some(Self::UsageLimit { reset: None })
     }
 
     /// Match the provider's own wording, for adapters without structured data.
@@ -93,7 +107,7 @@ impl AccountLimit {
         {
             return Some(Self::OutOfCredits);
         }
-        if let Some(limit) = Self::from_agy_text(text) {
+        if let Some(limit) = Self::from_overage_notice(text).or_else(|| Self::from_agy_text(text)) {
             return Some(limit);
         }
         // Codex: "You've hit your 5-hour limit · resets 7:30pm (UTC)".
@@ -366,6 +380,33 @@ mod tests {
                 "{message} {data:?}"
             );
             assert_eq!(limit.unwrap().label(), "out_of_credits");
+        }
+    }
+
+    #[test]
+    fn overage_notice_requires_the_complete_provider_message() {
+        const WARNING: &str =
+            "⚠ Your usage limit has been reached. Contact your administrator to enable overages.";
+        for outcome in [
+            error(WARNING, None),
+            error("Internal error", Some(json!({"message": WARNING}))),
+            error(&format!("Internal error: {WARNING}"), None),
+        ] {
+            assert_eq!(
+                AccountLimit::of(&outcome),
+                Some(AccountLimit::UsageLimit { reset: None })
+            );
+        }
+        for text in [
+            format!("quoted: {WARNING}"),
+            format!("'{WARNING}'"),
+            format!("{WARNING} Example only."),
+            "Your usage limit has been reached.".into(),
+        ] {
+            assert_eq!(
+                AccountLimit::of(&error("Internal error", Some(json!({"message": text})))),
+                None
+            );
         }
     }
 
