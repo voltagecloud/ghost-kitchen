@@ -857,14 +857,15 @@ for the #1344 reissue and #1347 integration run; nothing is enabled here.
 - Helm: add the private `tooling` entry described above. No image path is needed.
 - Terraform PRs stay untouched; the replacement for #1344 is a separate publish.
 
-#### Scoped owner-authorized workflow drafts (disabled by default)
+#### Scoped owner-authorized workflow drafts and two-phase proposals (disabled by default)
 
 Ordinary isolated jobs always refuse edits to `.github/workflows/` and
-`.gitmodules`. `job-git.py` includes a fail-closed validator
-(`parse_workflow_draft` and `Forge.check_workflow_draft`) for a narrowly scoped,
-owner-authorized single workflow draft, while `profile.py` keeps live workflow
-publication disabled until the trusted controller and Sandbox manager
-integration lands.
+`.gitmodules`. This stack reconciles `#281` (Sandbox manager verification,
+durable replay protection, and journal pinning) and `#282` (provider-only
+launcher wiring) on top of `#278`, and adds the Ghost Kitchen side of
+two-phase isolated workflow proposals and external trusted draft publication.
+Live activation remains **disabled by default** until distinct operator opt-in
+and separate scoped publisher credentials are configured.
 
 - **Single-owner human manual merge semantics:** Human manual merge is the only
   human review step this class of PR requires (`merge_mode: "human_manual"`).
@@ -873,50 +874,84 @@ integration lands.
   approval ceremony. Existing branch protections, required checks, automated
   review, and repository rules stay intact; auto-merge, automatic landing, bot
   merge, and admin bypass remain disallowed.
-- **Security boundaries:** Pushes to `.github/workflows/` can execute GitHub
-  Actions before merge, so manual merge never grants permission to push
-  arbitrary workflow code. There is no blanket workflow capability. Untrusted
-  job text, environment variables, `ORDER_UP_PUBLISH_POLICY`, and tool flags
-  cannot establish authority.
-- **Exact signer enforcement (`job-git.py`):** When a verified `workflow_draft`
-  scope is supplied by the trusted provider launcher, it binds `repository`,
-  `base_ref`, pinned `base` commit, exact `path` (regular `100644` directly
-  under `.github/workflows/` ending in `.yaml` or `.yml`, no subdirectories or
-  case collisions), exact `content_sha256`, optional `template_path` (a regular
-  `100644` inert template in `base` that must be byte-identical to the staged
-  workflow), full `run` UUID, assigned `branch`, authorizing `owner` pubkey,
-  `expires` (bounded by the job grant), and `merge_mode` (`"human_manual"`).
-  Publication is limited to a single new draft PR (`draft=True`); revisions,
-  repairs, open-PR updates, replays, stale bases, expired scopes, mixed
-  changes, deletions, mode changes, symlinks, gitlinks, `.gitmodules`, and
-  other protected paths are refused before signing or pushing by comparing the
-  full proposed tree against the pinned `base`.
-- **Activation prerequisites (remaining integration gaps):**
-  1. **Controller (`tee8z/order-up`):** Issue an owner-authenticated workflow
-     draft scope at task launch binding all fields above; allow only that exact
-     verified workflow file past Order Up's separate `.github/` protection
-     (keeping all other `.github/` edits denied); classify the resulting PR as
-     manual-merge-only on its exact verified head and exclude it from all
-     automated merge / auto-merge / bot-merge paths without adding a second
-     human reviewer or extra `APPROVED` review gate.
-  2. **Sandbox manager (`voltagecloud/ghost-kitchen`):** Verify the
-     authenticated owner scope at direct-job launch
-     (`crates/buzz-sandbox-reaper/src/direct_jobs.rs` / `job_binding.rs`,
-     `crates/buzz-acp/src/job_env.rs`,
-     `crates/buzz-backend-kubernetes/src/provider.rs`), bind `owner` to the
-     enrolled developer profile's `owner_pubkey` and assigned run scope, strip
-     any caller-supplied `BUZZ_JOB_EVENT_WORKFLOW_DRAFT`, and deliver the
-     verified scope only to the provider container.
-  3. **Operator opt-in & launcher wiring:** Add explicit per-project operator
-     opt-in in root-owned `/etc/buzz-agent/job-repositories.json` and update
-     `profile.py` to pass the verified scope to `buzz-job-git serve` only when
-     both operator opt-in and manager-verified owner scope are present.
-- **Rollback:** Remove the operator opt-in from `job-repositories.json` (or
-  disable scope issuance in the controller) and start new jobs. Any in-flight
-  scope cannot be replayed after a single publish and ends at `expires`.
-- **Offline tests:** `test-job-git-workflow.py` (with `JOB_GIT_UNDER_TEST`) and
-  `test_workflow_draft_stays_disabled_until_trusted_integration` in
-  `test-tool-isolation.py`.
+- **Owner-signed kind `24212` authorization contract (`crates/buzz-sdk/src/workflow_draft.rs`):**
+  - Kind `24212` is reserved for direct-job HTTP transport (`POST /v1/jobs/start`
+    `job_events.workflow_draft`) and is never accepted by or stored on the relay.
+  - **v1 (`purpose: "buzz:workflow-draft:v1"`, `version: 1`):** Preserved intact
+    from `#278` / `#281`. Binds enrolled `owner`, `developer`, `agent`,
+    `channel_id`, `thread_root`, `scope` (`kitchen`/`run`/`session`/`attempt`/`project`),
+    `repository`, `base_ref`, `base`, single `path`, `content_sha256`, optional
+    `template_path`, `branch`, `expires`, and `merge_mode: "human_manual"`.
+  - **v2 (`purpose: "buzz:workflow-draft:v2"`, `version: 2`):** Two-phase
+    proposal authorization signed by the enrolled owner **after** inspecting
+    the retained proposal metadata, independent of worker text. Keeps the exact
+    same outer binding and scope as v1, and replaces `path`/`content_sha256`/`template_path`
+    with:
+    - `paths`: sorted, unique, case-collision-free exact ASCII repo-relative paths
+    - `candidate_tree`: 40-char lowercase hex Git tree OID
+    - `patch_sha256`: 64-char lowercase hex SHA-256 of the exact retained patch bytes
+    - `draft_only`: `true`
+  - Both versions reject unknown fields (`deny_unknown_fields`), replay
+    (unique signed event ID consumed durably once via immutable namespaced
+    `wf-draft-*` Secrets in `buzz-sandbox-reaper` and atomic `O_EXCL` replay
+    markers in `workflow_publisher.py`), expiry, clock skew, and drift.
+  - **Golden JSON fixture:** `crates/buzz-sdk/tests/fixtures/workflow_draft_v2.golden.json`
+    provides a deterministic, cryptographically verified v2 fixture validated by
+    both Rust (`crates/buzz-sdk/tests/workflow_draft_golden.rs`) and Python
+    (`voltage/images/buzz-agent/test-workflow-proposals.py`).
+- **Two-phase isolated workflow proposals (`job-git.py` + `workflow_publisher.py`):**
+  1. **Phase 1 (worker -> provider, no credentials, no signing/push):** When
+     explicitly enabled by root-owned per-project operator opt-in
+     (`workflow_proposal: {"enabled": true, "approved_workflows": [...], "approved_ci_tests": [...]}`),
+     the worker may submit a bounded staged patch via `buzz-job-git propose-workflow`.
+     The provider verifies the patch against the pinned `base` commit without
+     GitHub or AWS credentials, enforces approved existing workflows plus named
+     CI tests (failing closed on unapproved paths, mixed paths, renames,
+     deletions, mode changes, symlinks/special files, and case collisions),
+     runs the 8-dimension static workflow safety review (permissions, triggers,
+     runner, external actions, reusable workflows, OIDC, environments, PR/push
+     safety), retains the exact patch bytes privately (`0700`/`0600`), and
+     returns only metadata and `proposal_id` for review. Ordinary `publish` and
+     protected path restrictions stay completely intact. When
+     `workflow_proposal.handoff: {"enabled": true, "staging_dir": "..."}` is
+     explicitly opted in (disabled by default), `profile.py` and `job-git.py`
+     fail closed unless the dedicated `0700` per-assignment provider-private
+     staging mount is present and `scope.attempt` is a canonical decimal
+     integer, atomically staging the exact retained `.patch`/`.json` pair under
+     `<staging_dir>/<run>/<attempt>/` before teardown. A separate trusted
+     offline collector (`workflow_publisher.py collect-proposal --enabled`)
+     validates staged pairs against the trusted assignment (rejecting links,
+     non-private modes, conflicts, incomplete pairs, and cross-attempt
+     substitution) and atomically copies complete pairs into Order Up `#402`'s
+     `private_artifact_dir/<run>/<attempt>/<proposal_id>.{json,patch}` layout
+     without conferring approval or publish access.
+  2. **Phase 2 (external trusted publisher outside worker, `workflow_publisher.py`):**
+     Runs outside the worker with distinct operator opt-in and a **separate
+     scoped GitHub authority** (refuses missing tokens and strictly refuses to
+     fall back to ordinary worker tokens). Independently re-verifies the v2
+     owner authorization (signed after proposal), consumes `event_id` durably
+     once, re-verifies the exact retained patch bytes, full base-to-candidate
+     tree, and 8-dimension workflow safety review before signing, pushes ONLY
+     to a new managed draft branch (`order-up/...`), opens a draft PR
+     (`draft=True`), records typed failure categories in a sanitized audit log
+     (never exposing bearer material), and safely reconciles uncertain push or
+     PR creation outcomes via `PublicationJournal` + `reconcile()`.
+- **Remaining integration work:**
+  1. **Controller (`tee8z/order-up`):** Surface Phase 1 proposal metadata to
+     the enrolled owner, collect an authentic post-proposal kind `24212` v2
+     signature independent of worker text, and invoke the external trusted
+     publisher service outside the worker.
+  2. **External publisher deployment & credentials:** Provision the separate
+     scoped GitHub App/token outside worker Sandboxes and opt in specific
+     projects via root-owned `job-repositories.json` (kept off by default).
+- **Rollback:** Remove `workflow_draft` / `workflow_proposal` opt-in from
+  root-owned `job-repositories.json` (or disable scope issuance in the
+  controller) and start new jobs. Any consumed `event_id` cannot be replayed
+  and any in-flight scope expires at `expires`.
+- **Offline tests:** `test-job-git-workflow.py`, `test-workflow-proposals.py`,
+  `test-tool-isolation.py`, `crates/buzz-sdk/tests/workflow_draft_golden.rs`,
+  `crates/buzz-backend-kubernetes/src/job_journal_tests.rs`, and
+  `crates/buzz-sandbox-reaper/src/direct_jobs.rs`.
 
 #### Pinned parent PRs for draft-only stacked child branches (opt-in, disabled by default)
 

@@ -349,6 +349,21 @@ class DockerfileContractTests(unittest.TestCase):
             self.assertIn(pkg, final_stage)
         self.assertIn('ENTRYPOINT ["/usr/local/bin/order-up-verifier", "sandbox"]', final_stage)
 
+    def test_buzz_agent_packages_workflow_publisher_alongside_job_git(self):
+        buzz_agent_df = (HERE / 'Dockerfile').read_text().splitlines()
+        dockerignore_lines = (HERE / 'Dockerfile.dockerignore').read_text().splitlines()
+
+        self.assertIn(
+            'COPY --chmod=0755 voltage/images/buzz-agent/job-git.py /usr/local/bin/buzz-job-git',
+            buzz_agent_df,
+        )
+        self.assertIn(
+            'COPY --chmod=0644 voltage/images/buzz-agent/workflow_publisher.py /usr/local/bin/workflow_publisher.py',
+            buzz_agent_df,
+        )
+        self.assertIn('!voltage/images/buzz-agent/job-git.py', dockerignore_lines)
+        self.assertIn('!voltage/images/buzz-agent/workflow_publisher.py', dockerignore_lines)
+
 
 class BackendSafeCacheTests(unittest.TestCase):
     FAKE_RUSTC = {

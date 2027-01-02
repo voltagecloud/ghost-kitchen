@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -32,6 +33,7 @@ CLIENT = "/run/buzz-tools-observations/job-git.sock"
 MAX_PATCH = 16 * 1024 * 1024
 MAX_BODY = 60000
 MAX_HEADER = 80 * 1024
+MAX_WORKER_PROPOSAL_JSON = 64 * 1024
 MAX_PACK = 1024 * 1024 * 1024
 BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
 REPO = r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
@@ -262,6 +264,93 @@ class Forge:
                   and self.workflow_draft is None and self.parent_pr is None
                   and self.repair is None,
                   'read-only mode cannot combine with write leases')
+        self.run_id = settings.get('run')
+        self.attempt = settings.get('attempt')
+        workflow_proposal_only = settings.get('workflow_proposal_only', False)
+        check(type(workflow_proposal_only) is bool, 'invalid workflow_proposal_only setting')
+        self.workflow_proposal_only = False
+        self.workflow_proposal = None
+        self.proposal_dir = None
+        self.review_only_proposal_dir = None
+        self.handoff_stager = None
+        self.review_only_stager = None
+        if workflow_proposal_only or settings.get('workflow_proposal') is not None:
+            check(workflow_proposal_only and isinstance(settings.get('workflow_proposal'), dict),
+                  'workflow proposal requires proposal-only mode')
+            check(self.revision is None and self.repair is None and self.parent_pr is None
+                  and self.workflow_draft is None and not self.read_only
+                  and self.review_pr is None and not self.allow_open_revision
+                  and self.policy_base is None and not self.protected
+                  and not self.sources and not self.tooling
+                  and 'identity' not in settings,
+                  'workflow proposal-only mode cannot combine with write, review, or privileged settings')
+            wp_mod = _load_workflow_publisher()
+            raw_prop = settings['workflow_proposal']
+            check(raw_prop.get('proposal_only') is True, 'workflow proposal requires proposal-only mode')
+            prop_base = raw_prop.get('base')
+            check(isinstance(prop_base, str) and re.fullmatch(OID, prop_base),
+                  'invalid workflow proposal base')
+            expires_at = raw_prop.get('expires_at')
+            check(type(expires_at) is int and time.time() < expires_at <= self.expires,
+                  'workflow proposal scope expired or exceeds grant', code='grant_expired')
+            check(isinstance(self.run_id, str) and re.fullmatch(RUN_ID, self.run_id)
+                  and self.branch == f'order-up/pa-{self.run_id[:8]}-{self.run_id[:8]}',
+                  'invalid workflow proposal run or branch')
+            opt_in_subset = {
+                k: raw_prop[k]
+                for k in ('enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir', 'handoff')
+                if k in raw_prop
+            }
+            try:
+                prop_paths = wp_mod.validate_v2_paths(raw_prop.get('paths'))
+                parsed_prop = wp_mod.parse_operator_opt_in(opt_in_subset)
+            except wp_mod.PublisherRefusal as err:
+                raise Refused(str(err), code=err.category.value) from None
+            check(parsed_prop['approved_workflows'] | parsed_prop['approved_ci_tests'] == set(prop_paths),
+                  'workflow proposal paths mismatch')
+            if parsed_prop['handoff']['enabled']:
+                check(wp_mod.is_valid_decimal_attempt(self.attempt),
+                      'workflow proposal handoff requires a canonical decimal attempt',
+                      code='attempt_mismatch')
+                try:
+                    assignment = wp_mod.TrustedProposalAssignment(
+                        run=self.run_id,
+                        attempt=self.attempt,
+                        repository=self.repo,
+                        base_ref=self.base,
+                        base=prop_base,
+                        branch=self.branch,
+                        approved_paths=tuple(prop_paths),
+                    )
+                    self.handoff_stager = wp_mod.ProposalHandoffStager(
+                        Path(parsed_prop['handoff']['staging_dir']),
+                        assignment=assignment,
+                        enabled=True,
+                    )
+                    self.review_only_stager = wp_mod.ReviewOnlyHandoffStager(
+                        Path(parsed_prop['handoff']['staging_dir']),
+                        assignment=assignment,
+                        enabled=True,
+                    )
+                except wp_mod.PublisherRefusal as err:
+                    raise Refused(str(err), code=err.category.value) from None
+            self.workflow_proposal_only = True
+            self.workflow_proposal = {
+                'enabled': True,
+                'proposal_only': True,
+                'base': prop_base,
+                'paths': tuple(prop_paths),
+                'approved_workflows': parsed_prop['approved_workflows'],
+                'approved_ci_tests': parsed_prop['approved_ci_tests'],
+                'expires_at': expires_at,
+                'handoff_enabled': parsed_prop['handoff']['enabled'],
+            }
+            self.policy_base = prop_base
+            self.expires = min(self.expires, expires_at)
+            self.proposal_dir = Path(
+                raw_prop.get('proposal_dir', '/run/buzz-job/private/workflow-proposals')
+            )
+            self.review_only_proposal_dir = self.proposal_dir / wp_mod.REVIEW_ONLY_SUBDIR
         mirror_dir = settings.get('mirror_dir')
         if mirror_dir is not None:
             check(isinstance(mirror_dir, str) and bool(mirror_dir) and '\0' not in mirror_dir,
@@ -283,7 +372,7 @@ class Forge:
             ('protocol.allow', 'never'),
             ('protocol.https.allow', 'always'),
         ]
-        if not self.read_only:
+        if not self.read_only and not self.workflow_proposal_only:
             identity = settings['identity']
             key = root / 'key'
             key.write_text(identity['ssh_signing_key'].rstrip() + '\n')
@@ -519,6 +608,21 @@ class Forge:
         self._prefetch_mirror(branch)
         self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, 'refs/heads/' + branch, remote=True)
         return self.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip()
+
+    def fetch_pinned_base(self, base_oid):
+        """Fetch an exact pinned base commit OID for proposal-only checkout."""
+        self._prefetch_mirror(self.base)
+        try:
+            resolved = self.git('rev-parse', '--verify', base_oid + '^{commit}').decode().strip()
+            if resolved == base_oid:
+                return base_oid
+        except Refused:
+            self.live()
+        self.git('fetch', '--quiet', '--depth=1', '--no-tags', '--no-recurse-submodules',
+                 self.url, base_oid, remote=True)
+        resolved = self.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip()
+        check(resolved == base_oid, 'pinned workflow proposal base commit did not match', code='base_drift')
+        return resolved
 
     def source_url(self, repo):
         return 'https://github.com/' + repo + '.git'
@@ -962,6 +1066,8 @@ class Forge:
     def _write_lease_mode(self):
         if self.read_only:
             return 'read_only'
+        if self.workflow_proposal_only:
+            return 'workflow_proposal_only'
         if self.workflow_draft is not None:
             return 'workflow_draft'
         if self.parent_pr is not None:
@@ -978,7 +1084,7 @@ class Forge:
         lease_mode = self._write_lease_mode()
         write_lease = {
             'mode': lease_mode,
-            'active': not self.read_only,
+            'active': not self.read_only and not self.workflow_proposal_only,
             'expires_at': _format_expiry(self.expires),
         }
         if self.revision is not None:
@@ -992,6 +1098,26 @@ class Forge:
         elif self.review_pr is not None:
             write_lease['assigned_pr'] = self.review_pr['number']
             write_lease['expected_head'] = self.review_pr['expected_sha']
+
+        if self.workflow_proposal_only:
+            permitted = ['status', 'checkout', 'propose_workflow']
+            denied = {
+                'publish': {
+                    'code': 'proposal_only',
+                    'reason': 'workflow proposal-only sandbox cannot sign, push, or publish',
+                },
+            }
+            return dict(
+                branch=self.branch,
+                repository=self.repo,
+                base=self.base,
+                pinned_base=self.workflow_proposal['base'],
+                write_lease=write_lease,
+                permitted_actions=sorted(permitted),
+                denied_actions=denied,
+                observed_at=observed_at,
+                observation_source='controller_lease',
+            )
 
         permitted = ['status', 'source_pr']
         denied = {}
@@ -1182,6 +1308,13 @@ class Forge:
     def dispatch(self, req, patch, pack):
         self.live()
         action = req['action']
+        if self.workflow_proposal_only:
+            check(action in ('status', 'checkout', 'propose_workflow'),
+                  'workflow proposal-only sandbox cannot sign, push, publish, or access privileged tools',
+                  code='proposal_only')
+            check(req.get('pr') is None,
+                  'workflow proposal-only sandbox cannot target pull requests',
+                  code='proposal_only')
         if action == 'source':
             return self.source(req, pack)
         if action == 'source_pr':
@@ -1189,7 +1322,13 @@ class Forge:
         if action == 'tooling':
             return self.tooling_deliver(req, pack)
         check('id' not in req and 'number' not in req and 'expected_sha' not in req
-              and 'workflow_draft' not in req and 'parent_pr' not in req, 'request refused')
+              and 'workflow_draft' not in req and 'workflow_proposal' not in req
+              and 'parent_pr' not in req and 'handoff' not in req
+              and 'staging_dir' not in req and 'proposal_dir' not in req
+              and 'private_artifact_dir' not in req and 'destination_dir' not in req,
+              'request refused')
+        if action == 'propose_workflow':
+            return self.propose_workflow(req, patch)
         number = req.get('pr')
         if self.workflow_draft is not None:
             check(number is None, 'workflow draft is limited to a single new draft PR')
@@ -1211,7 +1350,27 @@ class Forge:
                     'base': self.workflow_draft['base'],
                     'merge_mode': self.workflow_draft['merge_mode'],
                 })
+            if self.workflow_proposal is not None:
+                info = dict(info, workflow_proposal={
+                    'enabled': True,
+                    'proposal_only': True,
+                    'base': self.workflow_proposal['base'],
+                    'paths': list(self.workflow_proposal['paths']),
+                    'approved_workflows': sorted(self.workflow_proposal['approved_workflows']),
+                    'approved_ci_tests': sorted(self.workflow_proposal['approved_ci_tests']),
+                    'expires_at': self.workflow_proposal['expires_at'],
+                })
             return dict(info, tooling=[TOOLING_ID]) if self.tooling else info
+        if self.workflow_proposal_only:
+            check(action == 'checkout',
+                  'workflow proposal-only sandbox cannot sign, push, or publish',
+                  code='proposal_only')
+            head = self.fetch_pinned_base(self.workflow_proposal['base'])
+            self.git('pack-objects', '--stdout', '--revs', data=(head + '\n').encode(), output=pack)
+            self.live()
+            check(0 < pack.tell() <= MAX_PACK, 'checkout too large')
+            return dict(branch=self.branch, repository=self.repo, base=self.base,
+                        head=head, source=self.base, size=pack.tell())
         check(action in ('checkout', 'publish'))
         check(not self.read_only, 'read-only sandbox cannot modify or publish branches',
               code='read_only_sandbox')
@@ -1330,6 +1489,80 @@ class Forge:
             current = self.pull(number)
         check(current == (branch, signed), 'draft head did not match push')
 
+    def propose_workflow(self, req, patch):
+        """Phase 1: validate a bounded workflow candidate patch and retain it privately.
+
+        Requires distinct operator opt-in (`workflow_proposal`). Uses NO GitHub or AWS
+        credentials, performs NO commit signing, and performs NO push or PR creation.
+        Returns only metadata and a proposal reference for independent owner review.
+        """
+        check(self.workflow_proposal_only and self.workflow_proposal is not None,
+              'workflow proposals require distinct operator opt-in',
+              code='operator_opt_in_required')
+        check(not self.read_only, 'read-only sandbox cannot submit workflow proposals',
+              code='read_only_sandbox')
+        check(time.time() < self.workflow_proposal['expires_at'],
+              'workflow proposal scope expired', code='grant_expired')
+        check(req.get('pr') is None, 'workflow proposal cannot target an existing PR')
+        check(set(req) <= {'action', 'parent', 'tree', 'length', 'pr'},
+              'unsupported workflow proposal request fields')
+        check(0 < len(patch) <= MAX_PATCH, 'workflow proposal patch empty or too large')
+        parent = req.get('parent')
+        req_tree = req.get('tree')
+        check(isinstance(parent, str) and re.fullmatch(OID, parent), 'invalid proposal parent')
+        check(isinstance(req_tree, str) and re.fullmatch(OID, req_tree), 'invalid proposal tree')
+        check(parent == self.workflow_proposal['base'], 'workflow proposal base moved', code='base_drift')
+        wp_mod = _load_workflow_publisher()
+        self.git('cat-file', '-e', parent + '^{commit}')
+        self.git('read-tree', parent)
+        self.git('apply', '--cached', '--binary', '--whitespace=nowarn', '-', data=patch)
+        tree = self.git('write-tree').decode('ascii').strip()
+        check(tree == req_tree, 'staged candidate tree did not match', code='tree_mismatch')
+        try:
+            status, paths, reviews = wp_mod.evaluate_candidate_proposal(
+                self.git,
+                base_oid=parent,
+                candidate_tree=tree,
+                approved_workflows=self.workflow_proposal['approved_workflows'],
+                approved_ci_tests=self.workflow_proposal['approved_ci_tests'],
+            )
+            if status == wp_mod.PROPOSAL_STATUS_REVIEW_ONLY:
+                review_store = wp_mod.ReviewOnlyProposalStore(self.review_only_proposal_dir)
+                retained = review_store.retain(
+                    repository=self.repo,
+                    base_ref=self.base,
+                    base=parent,
+                    branch=self.branch,
+                    run=self.run_id or '',
+                    paths=paths,
+                    candidate_tree=tree,
+                    patch_bytes=patch,
+                    reviews=reviews,
+                    attempt=self.attempt,
+                )
+                if self.review_only_stager is not None:
+                    self.review_only_stager.stage_from_store(review_store, retained['proposal_id'])
+                return retained
+            store = wp_mod.ProposalStore(self.proposal_dir)
+            retained = store.retain(
+                repository=self.repo,
+                base_ref=self.base,
+                base=parent,
+                branch=self.branch,
+                run=self.run_id or '',
+                paths=paths,
+                candidate_tree=tree,
+                patch_bytes=patch,
+                reviews=reviews,
+                attempt=self.attempt,
+            )
+            if self.handoff_stager is not None:
+                self.handoff_stager.stage_from_store(store, retained['proposal_id'])
+            return retained
+        except wp_mod.PublisherRefusal as err:
+            raise Refused(str(err), code=err.category.value, retryable=err.retryable,
+                          extra=err.extra) from None
+
     def _check_workflow_case_collisions(self, tree, target_path):
         top = self.git('ls-tree', '-z', '--name-only', tree)
         for name in top.split(b'\0'):
@@ -1411,6 +1644,9 @@ class Forge:
                   code='protected_path')
 
     def commit(self, head, req, patch, *, default_tip=None):
+        check(not self.workflow_proposal_only,
+              'workflow proposal-only sandbox cannot sign or commit',
+              code='proposal_only')
         message = req['message']
         check(isinstance(message, str) and 0 < len(message.strip()) <= 4096
               and 0 < len(message.splitlines()[0].strip()) <= 200 and '\0' not in message)
@@ -1443,6 +1679,16 @@ class Forge:
             if err.code == 'timeout':
                 raise
             raise Refused('commit signing unavailable', code='signing_unavailable', retryable=True) from None
+
+
+def _load_workflow_publisher():
+    module_path = Path(__file__).resolve().parent / 'workflow_publisher.py'
+    spec = importlib.util.spec_from_file_location('workflow_publisher', module_path)
+    check(spec is not None and spec.loader is not None, 'workflow publisher module unavailable')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['workflow_publisher'] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def parse_parent_pr(raw):
@@ -1924,6 +2170,10 @@ def client():
     cmd = actions.add_parser('tooling', help='pinned Terraform Helm inputs, when this run is approved')
     cmd.add_argument('id', choices=[TOOLING_ID])
     cmd.add_argument('directory', type=Path)
+    actions.add_parser(
+        'propose-workflow',
+        help='submit a bounded staged workflow candidate patch for private retention and owner review (no signing/push)',
+    )
     args = parser.parse_args()
     req = dict(action=args.action, pr=getattr(args, 'pr', None))
     if args.action in ('source', 'tooling'):
@@ -1932,7 +2182,22 @@ def client():
         req = dict(action='source_pr', number=args.number)
         if args.expected_sha is not None:
             req['expected_sha'] = args.expected_sha
+    elif args.action == 'propose-workflow':
+        req = dict(action='propose_workflow')
     patch = b''
+    if args.action == 'propose-workflow':
+        def git(*git_args):
+            return execute(['git', *git_args], os.environ, Path.cwd())
+        with tempfile.TemporaryFile() as staged:
+            execute(['git', 'diff', '--binary', '--cached', '--no-ext-diff', '--no-textconv',
+                     '--no-renames', 'HEAD'], os.environ, Path.cwd(), output=staged)
+            staged.seek(0)
+            patch = staged.read(MAX_PATCH + 1)
+        check(0 < len(patch) <= MAX_PATCH, 'stage your changes first (16 MiB maximum patch)',
+              code='invalid_request')
+        req.update(parent=git('rev-parse', 'HEAD').decode().strip(),
+                   tree=git('write-tree').decode().strip(),
+                   length=len(patch))
     if args.action == 'publish':
         if args.body_file is not None:
             body_text = read_body_file(args.body_file)
@@ -1991,6 +2256,13 @@ def client():
                     install_source(args.directory, info, stream)
                 elif args.action == 'tooling':
                     install_tooling(args.directory, info, stream)
+                elif args.action == 'propose-workflow':
+                    encoded = json.dumps(info).encode('utf-8')
+                    check(len(encoded) <= MAX_WORKER_PROPOSAL_JSON,
+                          f'workflow proposal response exceeds {MAX_WORKER_PROPOSAL_JSON} byte limit',
+                          code='invalid_proposal')
+                    print(encoded.decode('utf-8'))
+                    return
                 print(json.dumps(info))
     except Refused:
         raise

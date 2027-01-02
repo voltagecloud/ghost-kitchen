@@ -52,6 +52,7 @@ mod shared_tasks;
 mod swarm;
 mod usage;
 mod work_accounts;
+mod workflow_publisher;
 
 use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
@@ -92,6 +93,8 @@ enum Command {
     Serve(Box<serve::ServeArgs>),
     /// Reserve a hosted Paseo gateway using the operator's Kubernetes access.
     ReservePaseoGateway(reserve_paseo_gateway::Args),
+    /// Serve the isolated trusted workflow draft publisher HTTP API (disabled by default).
+    WorkflowPublisher(Box<workflow_publisher::Args>),
 }
 
 #[derive(Args)]
@@ -150,6 +153,7 @@ async fn main() -> Result<()> {
         Command::Reconcile(args) => reconcile(args).await,
         Command::Serve(args) => serve::serve(*args).await,
         Command::ReservePaseoGateway(args) => reserve_paseo_gateway::run(args).await,
+        Command::WorkflowPublisher(args) => workflow_publisher::run(*args).await,
     }
 }
 

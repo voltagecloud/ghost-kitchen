@@ -290,8 +290,9 @@ impl Target {
         }
     }
 
-    fn strip_enrolled_logins(request: &mut wire::DeployRequest) {
-        // Only a managed target can supply an enrolled login.
+    pub(crate) fn strip_enrolled_logins(request: &mut wire::DeployRequest) {
+        // Only a managed target can supply an enrolled login or a verified
+        // workflow draft scope.
         for name in [
             crate::GEMINI_LAUNCH_LOGIN,
             crate::GROK_LAUNCH_LOGIN,
@@ -300,6 +301,8 @@ impl Target {
             crate::CODEX_RUNNER,
             crate::CLAUDE_LAUNCH_TOKEN,
             crate::CLAUDE_RUNNER,
+            buzz_sdk::isolation::JOB_WORKFLOW_DRAFT_ENV,
+            buzz_sdk::isolation::JOB_WORKFLOW_PROPOSAL_ENV,
         ] {
             if let Some(launch) = &mut request.agent.launch {
                 launch.env.remove(name);
@@ -955,6 +958,8 @@ mod tests {
             "BUZZ_JOB_EVENT_READ_ONLY",
             "BUZZ_JOB_EVENT_REVIEW_PR",
             "BUZZ_JOB_EVENT_REPOSITORY",
+            crate::job_journal::WORKFLOW_DRAFT,
+            crate::job_journal::WORKFLOW_PROPOSAL,
         ];
         if let Target::Managed { env, .. } = &mut configured {
             for key in keys {
@@ -997,18 +1002,21 @@ mod tests {
                 )
                 .unwrap();
                 for key in keys {
-                    let forwarded = if matches!(
-                        key,
-                        crate::job_journal::PIN
-                            | crate::job_journal::ISOLATED
-                            | crate::job_journal::INGEST_TOKEN_DATA
-                            | crate::job_journal::INGEST_TOKEN
-                    ) && matches!(target, Target::Managed { .. })
-                    {
-                        None
-                    } else {
-                        expected
+                    let withheld = match target {
+                        Target::Managed { .. } | Target::ManagedShared { .. } => matches!(
+                            key,
+                            crate::job_journal::PIN
+                                | crate::job_journal::ISOLATED
+                                | crate::job_journal::INGEST_TOKEN_DATA
+                                | crate::job_journal::INGEST_TOKEN
+                        ),
+                        Target::Kubeconfig => matches!(
+                            key,
+                            crate::job_journal::WORKFLOW_DRAFT
+                                | crate::job_journal::WORKFLOW_PROPOSAL
+                        ),
                     };
+                    let forwarded = if withheld { None } else { expected };
                     assert_eq!(rendered.get(key).map(String::as_str), forwarded, "{key}");
                 }
                 if launch {

@@ -424,7 +424,7 @@ fn build(
         }
     }
     if let Some(journal) = &fingerprints.journal {
-        annotations.insert(JOURNAL_PIN.into(), journal.intent());
+        annotations.insert(JOURNAL_PIN.into(), journal.launch_intent());
     }
     if let Some(key) = session.restore {
         annotations.insert(RESTORE_CHECKPOINT.into(), key.into());
