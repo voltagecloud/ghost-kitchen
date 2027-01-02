@@ -43,6 +43,9 @@ export async function readRoster(env, execute = run, request = fetch) {
   return JSON.parse(result.stdout);
 }
 
+const PRIVATE_DEFAULT_PROVIDERS = new Set(["claude", "codex", "gemini"]);
+const ASSISTANT_CLEARED_TIERS = new Set(["private", "confidential"]);
+
 // Match auto_routing::auto_pool. Only a profile-only installation can use
 // profile credentials. An exhausted, empty or undelivered pool fails closed.
 function tiersFor({ roster, providers, mounted, owner }, now) {
@@ -58,8 +61,12 @@ function tiersFor({ roster, providers, mounted, owner }, now) {
   return (ids.length ? ids : [[...accounts.keys()]]).map(tier => tier.flatMap(id => {
     const account = accounts.get(id);
     const login = delivered.get(id);
+    const effectiveTier = account?.max_data_tier !== undefined
+      ? account.max_data_tier
+      : (PRIVATE_DEFAULT_PROVIDERS.has(account?.provider) ? "private" : "public");
     if (account?.status !== "ready" || account.cleanup_pending || account.needs_signin ||
         (account.token_expires_at != null && account.token_expires_at * 1000 <= now) ||
+        !ASSISTANT_CLEARED_TIERS.has(effectiveTier) ||
         !login || login.provider !== account.provider || (login.token && !account.token)) return [];
     const provider = providerIdFor(id);
     if (!enabled.has(provider)) return [];

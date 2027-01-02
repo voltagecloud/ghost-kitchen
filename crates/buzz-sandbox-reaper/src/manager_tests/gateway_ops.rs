@@ -132,6 +132,7 @@ async fn hosted() -> Hosted {
             codex_grant: None,
             token: None,
             token_expires_at: None,
+            max_data_tier: None,
         }],
         Pool::default(),
     )

@@ -15,7 +15,9 @@
 use std::collections::BTreeMap;
 
 use buzz_backend_kubernetes::{lifecycle, provider::Target, wire};
-use buzz_session_control::work_accounts::{Entry, Fallback, Pool, Route, Selector, Status};
+use buzz_session_control::work_accounts::{
+    DataTier, Entry, Fallback, Pool, Route, Selector, Status,
+};
 use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{
@@ -296,6 +298,8 @@ pub(crate) enum Refusal {
     /// A Claude subscription account serves only its owner's requests, and
     /// no other entry could serve this one.
     OwnerOnly,
+    /// No available account is cleared for the worker's data sensitivity tier.
+    DataTierDenied,
     /// The Claude route is not enabled on this manager.
     ClaudeDisabled,
     /// The account's runner is serving another thread.
@@ -311,7 +315,7 @@ pub(crate) enum Refusal {
 
 impl Refusal {
     /// Every refusal, for looking up a code's fixed text.
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Disabled,
         Self::NeedsThread,
         Self::Unknown,
@@ -324,6 +328,7 @@ impl Refusal {
         Self::RelayMismatch,
         Self::PoolUnavailable,
         Self::OwnerOnly,
+        Self::DataTierDenied,
         Self::ClaudeDisabled,
         Self::Busy,
         Self::ContinuationChanged,
@@ -392,6 +397,8 @@ impl Refusal {
                 "This worker selects from your work account pool, and no ready account in the pool matches. Add or reconnect an account, or change the pool, in Ghost Kitchen Setup."),
             Self::OwnerOnly => (RefusalCode::WorkAccountOwnerOnly,
                 "This worker's subscription serves only its owner's own requests, and no other work account in its list can take this one."),
+            Self::DataTierDenied => (RefusalCode::WorkAccountDataTierDenied,
+                "This work account is not cleared for this worker's data sensitivity tier. Raise the account's tier or lower the worker's tier in Ghost Kitchen Setup."),
             Self::ClaudeDisabled => (RefusalCode::WorkAccountClaudeDisabled,
                 "This worker uses a Claude subscription, and Claude subscription routing is not enabled on this Sandbox manager."),
             Self::Busy => (RefusalCode::WorkAccountBusy,
@@ -446,6 +453,9 @@ pub(crate) struct Pooling<'a> {
     /// Spreads new threads across the free accounts of a tier: the same
     /// thread always gets the same account of the same free set.
     pub(crate) spread: u64,
+    /// Required data sensitivity tier for this worker. Accounts whose effective
+    /// `max_data_tier` is lower are skipped (and fail closed if none qualifies).
+    pub(crate) data_tier: DataTier,
 }
 
 /// The spread key of a thread ([`Pooling::spread`]).
@@ -462,6 +472,8 @@ struct Walk {
     earliest: Option<u64>,
     /// An entry or pool account that the requester may not use.
     skipped: bool,
+    /// An entry or pool account whose data tier clearance is too low.
+    tier_denied: bool,
     /// An entry or pool account that the requester may use.
     considered: bool,
     busy: bool,
@@ -482,6 +494,8 @@ impl Walk {
     fn refusal(self) -> Refusal {
         if self.skipped && !self.considered {
             Refusal::OwnerOnly
+        } else if self.tier_denied && !self.considered {
+            Refusal::DataTierDenied
         } else if self.busy {
             Refusal::Busy
         } else if self.considered {
@@ -539,6 +553,10 @@ fn from_pool(
             }
             if !serves(requester, provider, credential_isolation) {
                 walk.skipped = true;
+                continue;
+            }
+            if !account.allows_data_tier(pooling.data_tier) {
+                walk.tier_denied = true;
                 continue;
             }
             walk.considered = true;
@@ -645,6 +663,14 @@ pub(crate) fn select_at(
                 && account.is_token_expired(now)
         }) {
             walk.expired = true;
+            continue;
+        }
+        if store.get(&route.account).is_some_and(|account| {
+            account.provider == route.provider
+                && account.status == Status::Ready
+                && !account.allows_data_tier(pooling.data_tier)
+        }) {
+            walk.tier_denied = true;
             continue;
         }
         walk.considered = true;
@@ -823,10 +849,15 @@ pub(crate) async fn resolve_binding_with_apps(
         .as_str()
         .filter(|c| !c.is_empty())
         .zip(scope["thread_root"].as_str().filter(|r| !r.is_empty()));
-    let (routes, loaded, auto_pool, fallback) = match saved.routing() {
-        Some(RegistrationRouting::CustomListV2(custom)) => {
-            (custom.routes.to_vec(), None, None, custom.policy.fallback)
-        }
+    let required_tier = saved.effective_data_tier();
+    let (routes, loaded, auto_pool, fallback, tier_blocked) = match saved.routing() {
+        Some(RegistrationRouting::CustomListV2(custom)) => (
+            custom.routes.to_vec(),
+            None,
+            None,
+            custom.policy.fallback,
+            false,
+        ),
         Some(RegistrationRouting::UnroutedV1 | RegistrationRouting::AutomaticV2(_)) => {
             // Automatic routing covers channel threads. A direct-message session of
             // a worker without a custom list keeps the developer profile, as before,
@@ -847,7 +878,14 @@ pub(crate) async fn resolve_binding_with_apps(
                     routes,
                     pool,
                     store,
-                } => (routes, Some(store), Some(pool), Fallback::None),
+                    tier_blocked,
+                } => (
+                    routes,
+                    Some(store),
+                    Some(pool),
+                    Fallback::None,
+                    tier_blocked,
+                ),
                 _ if expected.is_some() => return Err(Refusal::ContinuationChanged.reply(None)),
                 Effective::Disconnected(store) => return unrouted(Some(store), false).await,
                 Effective::Off => return unrouted(None, true).await,
@@ -881,6 +919,7 @@ pub(crate) async fn resolve_binding_with_apps(
         fallback,
         compatible: compatible_providers(saved),
         spread: spread(channel, root),
+        data_tier: required_tier,
     };
     let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
     let name = pin_name(saved.owner, saved.agent, &saved.relay, channel, root);
@@ -931,7 +970,13 @@ pub(crate) async fn resolve_binding_with_apps(
         let pin = read(existing)?
             .filter(|pin| pin.route() == expected.route && exhausted(&pin.account).is_none())
             .ok_or_else(|| Refusal::ContinuationChanged.reply(None))?;
-        return pinned(pin, &store, requester, policy.credential_isolation);
+        return pinned(
+            pin,
+            &store,
+            requester,
+            policy.credential_isolation,
+            required_tier,
+        );
     }
     // A live session of this thread on the developer profile keeps it until
     // it ends: changing its route would refuse its redeploy. Its next
@@ -976,6 +1021,12 @@ pub(crate) async fn resolve_binding_with_apps(
         let candidates = match current.as_ref() {
             Some(pin) if !selecting => {
                 check_at(&pin.route(), &store, now).map_err(|refusal| refusal.reply(None))?;
+                if !store
+                    .get(&pin.account)
+                    .is_some_and(|account| account.allows_data_tier(required_tier))
+                {
+                    return Err(Refusal::DataTierDenied.reply(None));
+                }
                 pinned_pool = Pool {
                     tiers: vec![vec![pin.account.clone()]],
                 };
@@ -1037,9 +1088,22 @@ pub(crate) async fn resolve_binding_with_apps(
             provider.continues() && serves(requester, provider, policy.credential_isolation)
         });
         if !can_continue || exhausted(&pin.account).is_none() {
-            return pinned(pin.clone(), &store, requester, policy.credential_isolation);
+            return pinned(
+                pin.clone(),
+                &store,
+                requester,
+                policy.credential_isolation,
+                required_tier,
+            );
         }
         check_at(&pin.route(), &store, now).map_err(|refusal| refusal.reply(None))?;
+        if auto && routes.is_empty() {
+            return Err(if tier_blocked {
+                Refusal::DataTierDenied.reply(None)
+            } else {
+                Refusal::AutoUnavailable.reply(None)
+            });
+        }
         let busy = busy_accounts(client, namespace, policy, &store, &routes, &pooling, own).await?;
         let route = select_at(
             &routes,
@@ -1068,11 +1132,16 @@ pub(crate) async fn resolve_binding_with_apps(
             &store,
             requester,
             policy.credential_isolation,
+            required_tier,
         )
         .await;
     }
     if auto && routes.is_empty() {
-        return Err(Refusal::AutoUnavailable.reply(None));
+        return Err(if tier_blocked {
+            Refusal::DataTierDenied.reply(None)
+        } else {
+            Refusal::AutoUnavailable.reply(None)
+        });
     }
     if auto {
         // Bind the worker before its first automatic pin
@@ -1129,7 +1198,13 @@ pub(crate) async fn resolve_binding_with_apps(
     }
     secret.metadata.labels = Some(labels);
     match api.create(&PostParams::default(), &secret).await {
-        Ok(_) => pinned(pin, &store, requester, policy.credential_isolation),
+        Ok(_) => pinned(
+            pin,
+            &store,
+            requester,
+            policy.credential_isolation,
+            required_tier,
+        ),
         // A concurrent launch of this thread pinned first. Use its pin.
         Err(kube::Error::Api(error)) if error.code == 409 => {
             match read(
@@ -1140,7 +1215,13 @@ pub(crate) async fn resolve_binding_with_apps(
                 Some(pin) if !required.is_empty() && !required.is_subset(&pin.apps) => {
                     Err(Refusal::ContinuationChanged.reply(None))
                 }
-                Some(pin) => pinned(pin, &store, requester, policy.credential_isolation),
+                Some(pin) => pinned(
+                    pin,
+                    &store,
+                    requester,
+                    policy.credential_isolation,
+                    required_tier,
+                ),
                 None => Err(Refusal::Store.reply(None)),
             }
         }
@@ -1229,7 +1310,13 @@ async fn unrouted(
             .await
             .map_err(|_| Refusal::Store.reply(None))?,
     };
-    pinned(pin, &store, requester, policy.credential_isolation)
+    pinned(
+        pin,
+        &store,
+        requester,
+        policy.credential_isolation,
+        saved.effective_data_tier(),
+    )
 }
 
 /// The route of this thread's live session: `None` without a Sandbox that
@@ -1287,6 +1374,7 @@ async fn repin(
     store: &Store,
     requester: Requester,
     isolation: bool,
+    required_tier: DataTier,
 ) -> Result<Option<Pinned>, Value> {
     let mut pin = current.clone();
     pin.provider = route.provider;
@@ -1305,7 +1393,7 @@ async fn repin(
     };
     next.metadata.managed_fields = None;
     match api.replace(name, &PostParams::default(), &next).await {
-        Ok(_) => pinned(pin, store, requester, isolation),
+        Ok(_) => pinned(pin, store, requester, isolation, required_tier),
         Err(kube::Error::Api(error)) if error.code == 409 => {
             let moved = api
                 .get_opt(name)
@@ -1314,20 +1402,22 @@ async fn repin(
                 .and_then(|secret| parse_pin(&secret, &current, name))
                 .filter(|moved| moved.route() == pin.route() && moved.apps == pin.apps)
                 .ok_or_else(|| Refusal::ContinuationChanged.reply(None))?;
-            pinned(moved, store, requester, isolation)
+            pinned(moved, store, requester, isolation, required_tier)
         }
         Err(_) => Err(Refusal::Store.reply(None)),
     }
 }
 
 /// Check a pinned account again. A pin never falls through to another
-/// entry, and a shared requester reaches a thread pinned to Claude or Codex
-/// only on a runner with `credential_isolation`, never one pinned to Gemini.
+/// entry, a shared requester reaches a thread pinned to Claude or Codex
+/// only on a runner with `credential_isolation`, never one pinned to Gemini
+/// or Grok, and the pinned account must remain cleared for `required_tier`.
 fn pinned(
     pin: Pin,
     store: &Store,
     requester: Requester,
     credential_isolation: bool,
+    required_tier: DataTier,
 ) -> Result<Option<Pinned>, Value> {
     let route = pin.route();
     if Provider::parse(&route.provider)
@@ -1336,6 +1426,12 @@ fn pinned(
         return Err(Refusal::OwnerOnly.reply(None));
     }
     check(&route, store).map_err(|refusal| refusal.reply(None))?;
+    if !store
+        .get(&route.account)
+        .is_some_and(|account| account.allows_data_tier(required_tier))
+    {
+        return Err(Refusal::DataTierDenied.reply(None));
+    }
     Ok(Some(Pinned {
         route,
         checked_revision: (!pin.apps.is_empty()).then(|| store.revision.clone()),
@@ -1406,6 +1502,10 @@ pub(crate) enum Delivery {
 pub(crate) struct Admission {
     owner: PublicKey,
     route: Route,
+    required_tier: DataTier,
+    /// Optional worker identity `(agent, relay)` used to re-read any live
+    /// registration tier raise before credential delivery.
+    worker: Option<(PublicKey, String)>,
     login: Option<crate::work_accounts::GeminiLogin>,
     grok_login: Option<crate::work_accounts::GrokLogin>,
     codex: Option<AccountToken>,
@@ -1414,10 +1514,12 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
-    /// Refuse unless the route is still ready in the owner's current store
-    /// and still holds the delivered sign-in. Runs after the
-    /// launch's Sandbox exists; revocation lists Sandboxes after its store
-    /// write ([`revoked_sessions`]), so one of the two always sees the other.
+    /// Refuse unless the route is still ready in the owner's current store,
+    /// still cleared for the greater of the launch snapshot's `required_tier`
+    /// and the worker's live registration `data_tier`, and still holds the
+    /// delivered sign-in. Runs after the launch's Sandbox exists; revocation
+    /// lists Sandboxes after its store write ([`revoked_sessions`]), so one of
+    /// the two always sees the other.
     pub(crate) async fn admit(
         &self,
         client: &kube::Client,
@@ -1427,10 +1529,41 @@ impl Admission {
             let (code, error) = refusal.parts();
             wire::ProviderError::from(format!("{code}: {error}"))
         };
+        let mut effective_required = self.required_tier;
+        if let Some((agent, relay)) = &self.worker {
+            let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+            let reg_name = Registration::name(self.owner, *agent, relay);
+            let live_secret = api
+                .get_opt(&reg_name)
+                .await
+                .map_err(|_| refuse(Refusal::Store))?;
+            if let Some(secret) = live_secret {
+                let live_reg: Registration = secret
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get(crate::mobile_launch::DATA_KEY))
+                    .and_then(|data| serde_json::from_slice(&data.0).ok())
+                    .ok_or_else(|| refuse(Refusal::Store))?;
+                if !crate::mobile_launch::labelled(&secret, &live_reg)
+                    || live_reg.owner != self.owner
+                    || live_reg.agent != *agent
+                    || live_reg.relay != *relay
+                {
+                    return Err(refuse(Refusal::Store));
+                }
+                effective_required = effective_required.max(live_reg.effective_data_tier());
+            }
+        }
         let store = Store::load(client.clone(), namespace, self.owner)
             .await
             .map_err(|_| refuse(Refusal::Store))?;
         check(&self.route, &store).map_err(refuse)?;
+        if !store
+            .get(&self.route.account)
+            .is_some_and(|account| account.allows_data_tier(effective_required))
+        {
+            return Err(refuse(Refusal::DataTierDenied));
+        }
         if self.codex.is_some()
             && store
                 .get(&self.route.account)
@@ -2300,6 +2433,7 @@ pub(crate) async fn deliver(
 ) -> Result<Delivery, Value> {
     let provider = Provider::parse(&pinned.route.provider)
         .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+    let required_tier = saved.effective_data_tier();
     match provider {
         Provider::Gemini => {
             if !saved.payload["launch"].is_object() {
@@ -2307,6 +2441,12 @@ pub(crate) async fn deliver(
             }
             let store = Store::load(client.clone(), namespace, saved.owner).await?;
             check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+            if !store
+                .get(&pinned.route.account)
+                .is_some_and(|account| account.allows_data_tier(required_tier))
+            {
+                return Err(Refusal::DataTierDenied.reply(None));
+            }
             let login = store
                 .get(&pinned.route.account)
                 .and_then(|account| account.gemini_login.clone())
@@ -2329,6 +2469,8 @@ pub(crate) async fn deliver(
                 admission: Admission {
                     owner: saved.owner,
                     route: pinned.route.clone(),
+                    required_tier,
+                    worker: Some((saved.agent, saved.relay.clone())),
                     login: Some(login),
                     grok_login: None,
                     codex: None,
@@ -2343,6 +2485,12 @@ pub(crate) async fn deliver(
             }
             let store = Store::load(client.clone(), namespace, saved.owner).await?;
             check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+            if !store
+                .get(&pinned.route.account)
+                .is_some_and(|account| account.allows_data_tier(required_tier))
+            {
+                return Err(Refusal::DataTierDenied.reply(None));
+            }
             let login = store
                 .get(&pinned.route.account)
                 .and_then(|account| account.grok_login.clone())
@@ -2365,6 +2513,8 @@ pub(crate) async fn deliver(
                 admission: Admission {
                     owner: saved.owner,
                     route: pinned.route.clone(),
+                    required_tier,
+                    worker: Some((saved.agent, saved.relay.clone())),
                     login: None,
                     grok_login: Some(login),
                     codex: None,
@@ -2387,6 +2537,9 @@ pub(crate) async fn deliver(
             let account = store
                 .get(&pinned.route.account)
                 .ok_or_else(|| Refusal::Unknown.reply(None))?;
+            if !account.allows_data_tier(required_tier) {
+                return Err(Refusal::DataTierDenied.reply(None));
+            }
             let (credential, codex_token, codex_grant) = if let Some(grant) = account.codex_grant()
             {
                 (
@@ -2434,6 +2587,8 @@ pub(crate) async fn deliver(
                 admission: Admission {
                     owner: saved.owner,
                     route: pinned.route.clone(),
+                    required_tier,
+                    worker: Some((saved.agent, saved.relay.clone())),
                     login: None,
                     grok_login: None,
                     codex: codex_token,
@@ -2454,6 +2609,12 @@ pub(crate) async fn deliver(
             switchable(saved.payload["launch"]["command"].as_str())?;
             let store = Store::load(client.clone(), namespace, saved.owner).await?;
             check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+            if !store
+                .get(&pinned.route.account)
+                .is_some_and(|account| account.allows_data_tier(required_tier))
+            {
+                return Err(Refusal::DataTierDenied.reply(None));
+            }
             let key =
                 claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
             let token = store
@@ -2490,6 +2651,8 @@ pub(crate) async fn deliver(
                 admission: Admission {
                     owner: saved.owner,
                     route: pinned.route.clone(),
+                    required_tier,
+                    worker: Some((saved.agent, saved.relay.clone())),
                     login: None,
                     grok_login: None,
                     codex: None,
@@ -2806,11 +2969,13 @@ pub(crate) async fn plan_provider_deploy(
             // not the snapshot.
             // The exact registration decides: the scan above can be older,
             // so a setting or list saved since then is never missed.
-            let (first, bound, mode, level) =
+            let (first, bound, mode, level, data_tier) =
                 match deploy_setting(&api, owner, agent, &relay).await? {
-                    Some((automatic, mode, level)) => (false, automatic, mode, level),
+                    Some((automatic, mode, level, data_tier)) => {
+                        (false, automatic, mode, level, data_tier)
+                    }
                     None if bound.is_some() => return Err(Refusal::Store.reply(None)),
-                    None => (true, None, None, None),
+                    None => (true, None, None, None, None),
                 };
             let launch = deploy.agent.launch.as_ref().map_or(Value::Null, |launch| {
                 json!({"command": launch.command, "env": launch.env,
@@ -2829,6 +2994,7 @@ pub(crate) async fn plan_provider_deploy(
                 automatic: bound,
                 cross_provider: bound.is_some(),
                 level,
+                data_tier,
                 mode,
             };
             saved.sync_version();
@@ -2863,6 +3029,7 @@ async fn deploy_setting(
         Option<crate::auto_routing::Setting>,
         Option<crate::auto_routing::Setting>,
         Option<String>,
+        Option<DataTier>,
     )>,
     Value,
 > {
@@ -2896,7 +3063,7 @@ async fn deploy_setting(
     };
     let mode = crate::auto_routing::setting_of(&secret, &saved)
         .map_err(|()| Refusal::Store.reply(None))?;
-    Ok(Some((automatic, mode, saved.level)))
+    Ok(Some((automatic, mode, saved.level, saved.data_tier)))
 }
 
 #[cfg(test)]

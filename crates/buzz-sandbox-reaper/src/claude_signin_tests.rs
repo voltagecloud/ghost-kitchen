@@ -222,6 +222,7 @@ async fn fixture(claude_status: Status) -> Fixture {
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     };
     Store::write(
         client.clone(),
@@ -1056,6 +1057,7 @@ async fn unified_codex_and_gemini_browser_signin_persist_broker_and_login() {
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     });
     accounts.push(Stored {
         id: gemini_id.clone(),
@@ -1070,6 +1072,7 @@ async fn unified_codex_and_gemini_browser_signin_persist_broker_and_login() {
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     });
     Store::write(
         f.client.clone(),
@@ -1218,6 +1221,7 @@ async fn concurrent_revoke_during_codex_claim_cleans_up_broker_secret_and_fails(
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     });
     let written = Store::write(
         f.client.clone(),
@@ -1359,6 +1363,7 @@ async fn unified_codex_renew_preserves_model_policy_and_clears_legacy_worker() {
         codex_grant: None,
         token: Some(legacy_token),
         token_expires_at: None,
+        max_data_tier: None,
     });
     let policy = crate::model_policy::ModelPolicy::defaults();
     Store::write_with_policy(
@@ -1488,6 +1493,7 @@ async fn grok_signin_progress_claim_and_mark_cleanup_track_grok_account_label() 
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     });
     Store::write(
         f.client.clone(),

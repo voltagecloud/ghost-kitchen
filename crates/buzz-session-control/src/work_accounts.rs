@@ -43,6 +43,72 @@ pub fn is_provider(provider: &str) -> bool {
     PROVIDERS.contains(&provider)
 }
 
+/// Ordered data sensitivity / trust tier correlating work-account subscription
+/// terms with worker repository sensitivity (`Public < Private < Confidential`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DataTier {
+    /// Public / open-source work only (e.g. consumer plans with broad content rights).
+    Public,
+    /// Private repositories and internal company work. Fail-closed default for workers.
+    #[default]
+    Private,
+    /// Confidential / TEE / zero-data-retention work only.
+    Confidential,
+}
+
+impl DataTier {
+    /// Every supported tier in ascending sensitivity order.
+    pub const ALL: [Self; 3] = [Self::Public, Self::Private, Self::Confidential];
+
+    /// Canonical lowercase wire/storage spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Confidential => "confidential",
+        }
+    }
+
+    /// Parse a lowercase wire/storage tier identifier.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "public" => Some(Self::Public),
+            "private" => Some(Self::Private),
+            "confidential" => Some(Self::Confidential),
+            _ => None,
+        }
+    }
+
+    /// Whether an account cleared up to `self` may handle a worker at `required`.
+    pub const fn allows(self, required: Self) -> bool {
+        (self as u8) >= (required as u8)
+    }
+
+    /// Default highest data sensitivity tier for `provider` when an account
+    /// has no explicit `max_data_tier` override.
+    ///
+    /// Uses an explicit allowlist: commercial/team providers (`claude`,
+    /// `codex`, `gemini`) default to `Private` (keeping existing private
+    /// workers working while reserving `Confidential` for explicit opt-in).
+    /// Consumer-terms providers (`grok`) and any unknown future provider
+    /// default fail-closed to `Public`.
+    pub fn default_max_for_provider(provider: &str) -> Self {
+        match provider {
+            "claude" | "codex" | "gemini" => Self::Private,
+            _ => Self::Public,
+        }
+    }
+}
+
+impl fmt::Display for DataTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// An immutable account ID: `wa_` and 26 lowercase RFC 4648 base32 characters.
 pub fn is_account_id(id: &str) -> bool {
     id.strip_prefix(ACCOUNT_ID_PREFIX).is_some_and(|rest| {
@@ -462,6 +528,11 @@ pub struct Account {
     /// managers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<u64>,
+    /// Highest data sensitivity tier this account is cleared for (`public`,
+    /// `private`, or `confidential`). When absent, the manager applies the
+    /// provider default ([`DataTier::default_max_for_provider`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_data_tier: Option<DataTier>,
 }
 
 /// Whether `revision` is a bounded Kubernetes resource version.
@@ -696,11 +767,14 @@ pub struct ListAccountsRequest {
 pub struct ConnectAccountRequest {
     /// Store revision; empty string creates a new store.
     pub revision: String,
-    /// Provider name (`claude`, `codex`, or `gemini`).
+    /// Provider name (`claude`, `codex`, `gemini`, or `grok`).
     pub provider: String,
     /// Optional display alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// Optional initial highest data sensitivity tier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_data_tier: Option<DataTier>,
 }
 
 impl ConnectAccountRequest {
@@ -808,6 +882,27 @@ impl RenameAccountRequest {
     /// Validate revision, account ID, and alias.
     pub fn valid(&self) -> bool {
         is_revision(&self.revision, false) && is_account_id(&self.account) && is_alias(&self.alias)
+    }
+}
+
+/// Payload for [`WorkAccountAction::SetAccountTier`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAccountTierRequest {
+    /// Store revision (non-empty).
+    pub revision: String,
+    /// Target account ID.
+    pub account: String,
+    /// Highest data sensitivity tier cleared for this account, or `None` (`null`)
+    /// to revert to the provider default.
+    #[serde(default)]
+    pub max_data_tier: Option<DataTier>,
+}
+
+impl SetAccountTierRequest {
+    /// Validate revision and account ID.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, false) && is_account_id(&self.account)
     }
 }
 
@@ -1036,6 +1131,29 @@ impl SetLevelRequest {
     }
 }
 
+/// Payload for [`WorkAccountAction::SetDataTier`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetDataTierRequest {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+    /// Registration revision (non-empty).
+    pub revision: String,
+    /// Required data sensitivity tier, or `None` (`null`) to revert to the
+    /// fail-closed default (`private`).
+    #[serde(default)]
+    pub data_tier: Option<DataTier>,
+}
+
+impl SetDataTierRequest {
+    /// Validate relay and revision.
+    pub fn valid(&self) -> bool {
+        !self.relay.is_empty() && is_revision(&self.revision, false)
+    }
+}
+
 /// Payload for [`WorkAccountAction::SetCredentials`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1072,6 +1190,8 @@ pub enum WorkAccountAction {
     SetToken(SetTokenRequest),
     /// Change an account's display alias.
     Rename(RenameAccountRequest),
+    /// Set or clear an account's highest cleared data sensitivity tier.
+    SetAccountTier(SetAccountTierRequest),
     /// Revoke an account.
     Revoke(AccountRevisionRequest),
     /// Discard a never-ready pending account.
@@ -1106,6 +1226,8 @@ pub enum WorkAccountAction {
     SetModelPolicy(SetModelPolicyRequest),
     /// Set or clear one persona's model-policy complexity level.
     SetLevel(SetLevelRequest),
+    /// Set or clear one worker's required data sensitivity tier.
+    SetDataTier(SetDataTierRequest),
     /// Update daemon-only credentials in the hosted Paseo Secret.
     SetCredentials(SetCredentialsRequest),
 }
@@ -1120,6 +1242,7 @@ impl WorkAccountAction {
             Self::EnableCodex(r) | Self::Revoke(r) | Self::Discard(r) => r.valid(),
             Self::SetToken(r) => r.valid(),
             Self::Rename(r) => r.valid(),
+            Self::SetAccountTier(r) => r.valid(),
             Self::Pool(r) => r.valid(),
             Self::Read(r) => !r.relay.is_empty(),
             Self::Assign(r) => r.valid(),
@@ -1132,6 +1255,7 @@ impl WorkAccountAction {
             Self::SetMode(r) => r.valid(),
             Self::SetModelPolicy(r) => r.valid(),
             Self::SetLevel(r) => r.valid(),
+            Self::SetDataTier(r) => r.valid(),
             Self::SetCredentials(r) => r.credentials.is_object(),
         }
     }
@@ -1146,6 +1270,7 @@ impl fmt::Debug for WorkAccountAction {
             Self::EnableCodex(r) => f.debug_tuple("EnableCodex").field(r).finish(),
             Self::SetToken(r) => f.debug_tuple("SetToken").field(r).finish(),
             Self::Rename(r) => f.debug_tuple("Rename").field(r).finish(),
+            Self::SetAccountTier(r) => f.debug_tuple("SetAccountTier").field(r).finish(),
             Self::Revoke(r) => f.debug_tuple("Revoke").field(r).finish(),
             Self::Discard(r) => f.debug_tuple("Discard").field(r).finish(),
             Self::Pool(r) => f.debug_tuple("Pool").field(r).finish(),
@@ -1161,6 +1286,7 @@ impl fmt::Debug for WorkAccountAction {
             Self::SetMode(r) => f.debug_tuple("SetMode").field(r).finish(),
             Self::SetModelPolicy(r) => f.debug_tuple("SetModelPolicy").field(r).finish(),
             Self::SetLevel(r) => f.debug_tuple("SetLevel").field(r).finish(),
+            Self::SetDataTier(r) => f.debug_tuple("SetDataTier").field(r).finish(),
             Self::SetCredentials(r) => f.debug_tuple("SetCredentials").field(r).finish(),
         }
     }
@@ -1386,5 +1512,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(account.token_expires_at, Some(1_900_000_000));
+        assert_eq!(account.max_data_tier, None);
+    }
+
+    #[test]
+    fn data_tier_ordering_defaults_and_action_wire_format() {
+        assert!(DataTier::Public < DataTier::Private);
+        assert!(DataTier::Private < DataTier::Confidential);
+        assert_eq!(DataTier::default(), DataTier::Private);
+
+        assert!(DataTier::Public.allows(DataTier::Public));
+        assert!(!DataTier::Public.allows(DataTier::Private));
+        assert!(!DataTier::Public.allows(DataTier::Confidential));
+        assert!(DataTier::Private.allows(DataTier::Public));
+        assert!(DataTier::Private.allows(DataTier::Private));
+        assert!(!DataTier::Private.allows(DataTier::Confidential));
+        assert!(DataTier::Confidential.allows(DataTier::Confidential));
+
+        assert_eq!(DataTier::default_max_for_provider("grok"), DataTier::Public);
+        assert_eq!(
+            DataTier::default_max_for_provider("codex"),
+            DataTier::Private
+        );
+        assert_eq!(
+            DataTier::default_max_for_provider("claude"),
+            DataTier::Private
+        );
+        assert_eq!(
+            DataTier::default_max_for_provider("gemini"),
+            DataTier::Private
+        );
+        assert_eq!(
+            DataTier::default_max_for_provider("future-consumer-provider"),
+            DataTier::Public
+        );
+
+        let id = format!("wa_{}", "a".repeat(26));
+        let set_tier: WorkAccountAction = serde_json::from_str(&format!(
+            r#"{{"action":"set_account_tier","revision":"1","account":"{id}","max_data_tier":"private"}}"#
+        ))
+        .unwrap();
+        assert!(set_tier.valid());
+        let clear_tier: WorkAccountAction = serde_json::from_str(&format!(
+            r#"{{"action":"set_account_tier","revision":"1","account":"{id}","max_data_tier":null}}"#
+        ))
+        .unwrap();
+        assert!(clear_tier.valid());
+
+        let agent = nostr::Keys::generate().public_key();
+        let set_worker_tier: WorkAccountAction = serde_json::from_str(&format!(
+            r#"{{"action":"set_data_tier","agent":"{agent}","relay":"wss://r.example","revision":"2","data_tier":"public"}}"#
+        ))
+        .unwrap();
+        assert!(set_worker_tier.valid());
     }
 }

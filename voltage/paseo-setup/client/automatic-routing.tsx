@@ -3,8 +3,8 @@ import { View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import {
-  defaultModelPolicy, hostedList, hostedProviders, hostedRouting, hostedSetDefault, hostedSetLevel, hostedSetMode, providerLabel, workerAssign,
-  type HostedAccounts, type HostedProvider, type OwnerDefault, type RoutingPreview, type RoutingRow, type WorkerAccounts,
+  dataTierLabels, dataTiers, defaultModelPolicy, hostedList, hostedProviders, hostedRouting, hostedSetDataTier, hostedSetDefault, hostedSetLevel, hostedSetMode, providerLabel, workerAssign,
+  type DataTier, type HostedAccounts, type HostedProvider, type OwnerDefault, type RoutingPreview, type RoutingRow, type WorkerAccounts,
 } from "../shared/hosted-accounts";
 import { Announce, message, useOnce, type Notice } from "./hosted-accounts";
 import { ModelPolicyEditor, ModelSummary } from "./model-policy";
@@ -26,6 +26,7 @@ const reasons: Record<string, string> = {
   provider_unsupported: "Hosted agents cannot run on this provider's subscription yet.",
   no_connected_account: `Eligible for automatic routing. No work account is connected. We recommend connecting a subscription for new threads. ${CONNECT}`,
   no_ready_account: `None of your accounts it can use is ready, so its launches stop until one is. ${CONNECT} Or choose the developer profile.`,
+  data_tier_denied: "None of your ready accounts is cleared for this agent's data sensitivity tier. Raise an account's tier in Accounts or lower this agent's tier below.",
 };
 const explain = (reason: string | undefined) => reason ? reasons[reason] ?? `Reason: ${reason}.` : undefined;
 
@@ -69,7 +70,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
 }) {
   const list = useRpc(hostedList), routing = useRpc(hostedRouting);
   const setDefault = useRpc(hostedSetDefault), setMode = useRpc(hostedSetMode);
-  const setLevel = useRpc(hostedSetLevel), assign = useRpc(workerAssign);
+  const setLevel = useRpc(hostedSetLevel), setDataTier = useRpc(hostedSetDataTier), assign = useRpc(workerAssign);
   const [accounts, setAccounts] = useState<HostedAccounts | null>(null);
   const [reviewed, setReviewed] = useState(snapshot);
   const [lastPreview, setLastPreview] = useState<RoutingPreview | null>(null);
@@ -83,11 +84,12 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
   const [drafts, setDrafts] = useState<Record<string, Choice>>({});
   const [pinDrafts, setPinDrafts] = useState<Record<string, string>>({});
   const [levelDrafts, setLevelDrafts] = useState<Record<string, string>>({});
+  const [tierDrafts, setTierDrafts] = useState<Record<string, DataTier | "">>({});
   const [notice, setNotice] = useState<Notice>(null);
   const { busy, perform, active } = useOnce();
 
   // A successful write can outlive several failed attempts to confirm the new preview.
-  type SavedField = { agent: string; field: "mode" | "level" };
+  type SavedField = { agent: string; field: "mode" | "level" | "data_tier" };
   const pending = useRef<SavedField | null>(null);
   const read = async (saved?: SavedField) => {
     if (saved) pending.current = saved;
@@ -113,6 +115,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
       const previous = new Map(lastPreview?.workers.map(row => [row.agent, row] as const));
       const retained: Record<string, Choice> = {};
       const retainedLevels: Record<string, string> = {};
+      const retainedTiers: Record<string, DataTier | ""> = {};
       for (const row of result.workers) {
         const base = previous.get(row.agent);
         if (!base) continue;
@@ -123,10 +126,13 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
         if (draft && sameMode && written !== "mode") retained[row.agent] = draft;
         const levelDraft = levelDrafts[row.agent];
         if (levelDraft !== undefined && base.level === row.level && written !== "level") retainedLevels[row.agent] = levelDraft;
+        const tierDraft = tierDrafts[row.agent];
+        if (tierDraft !== undefined && base.data_tier === row.data_tier && written !== "data_tier") retainedTiers[row.agent] = tierDraft;
       }
       pending.current = null;
       setDrafts(retained);
       setLevelDrafts(retainedLevels);
+      setTierDrafts(retainedTiers);
       setLastPreview(result); setFailed(false); setNotice(null);
       return true;
     } catch {
@@ -238,15 +244,17 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
           ? displayLevel(Object.hasOwn(policy.levels, currentLevel) ? currentLevel : policy.default_level)
           : inheritLabel;
         const levelChoice = levelDrafts[row.agent] ?? currentLevel;
+        const currentTier: DataTier | "" = row.data_tier ?? "";
+        const tierChoice: DataTier | "" = tierDrafts[row.agent] ?? currentTier;
         const pinChoice = pinDrafts[row.agent] ?? "";
         return <View key={row.agent}>
           <SettingsAction actionLabel={expanded ? "Close editor" : `Edit ${name}`} disabled={locked}
             onPress={() => selectAgent(expanded ? "" : row.agent)}
             label={`${name}: ${summary(row, accounts, expanded)}${row.review ? " (review)" : ""}`}
             hint={[
-              `${effective} (${currentLevel ? "override" : "inherited"}) · ${current === "default" ? "default routing" : "routing override"}.`,
+              `${effective} (${currentLevel ? "override" : "inherited"}) · ${current === "default" ? "default routing" : "routing override"}${currentTier ? ` · ${dataTierLabels[currentTier]}` : ""}.`,
               currentLevel && !Object.hasOwn(policy.levels, currentLevel) ? `Saved level ${currentLevel} is missing. Using the policy default.` : undefined,
-              levelChoice !== currentLevel || (choice && choice !== current) || pinChoice ? "Unsaved changes." : undefined,
+              levelChoice !== currentLevel || tierChoice !== currentTier || (choice && choice !== current) || pinChoice ? "Unsaved changes." : undefined,
               current === "custom" ? "Custom order. Edit it in the agent's account list, or replace it below." : undefined,
               explain(row.reason),
               recommend(row, readyAccounts.length, routingOff),
@@ -280,6 +288,32 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
                 const refreshed = active.current && await read({ agent: row.agent, field: "level" });
                 if (refreshed && active.current) setNotice({ message: `${name}: ${levelChoice ? displayLevel(levelChoice) : "inherited"} level saved.`, error: false });
               }, error => setNotice({ message: message(error, `Could not update level for ${name}.`), error: true }))}
+            />
+            <SettingsSelect<DataTier | "">
+              label={`Data sensitivity tier for ${name}`}
+              value={tierChoice}
+              disabled={locked || routingOff}
+              options={[
+                { value: "", label: "Default (Private repos)" },
+                ...dataTiers.map(tier => ({ value: tier, label: dataTierLabels[tier] })),
+              ]}
+              onValueChange={value => setTierDrafts(all => ({ ...all, [row.agent]: value }))}
+            />
+            <SettingsAction
+              label={`Require ${tierChoice ? dataTierLabels[tierChoice].toLowerCase() : "private repos (default)"} clearance for ${name}.`}
+              actionLabel={`Save data tier for ${name}`}
+              disabled={locked || routingOff || tierChoice === currentTier}
+              onPress={() => !locked && !routingOff && tierChoice !== currentTier && void perform(async () => {
+                const worker = await setDataTier({
+                  targetRevision,
+                  agent: row.agent,
+                  revision: row.revision,
+                  data_tier: tierChoice || null,
+                });
+                if (active.current) onLevelSaved?.(worker, row.revision);
+                const refreshed = active.current && await read({ agent: row.agent, field: "data_tier" });
+                if (refreshed && active.current) setNotice({ message: `${name}: ${tierChoice ? dataTierLabels[tierChoice] : "default (private)"} data tier saved.`, error: false });
+              }, error => setNotice({ message: message(error, `Could not update data tier for ${name}.`), error: true }))}
             />
             <SettingsSelect<Choice | ""> label={`Routing for ${name}`} value={choice ?? ""} disabled={locked}
               options={[...(current === "custom" ? [{ value: "" as const, label: "Custom order (current)" }] : []),

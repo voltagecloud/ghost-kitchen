@@ -658,6 +658,8 @@ struct PaseoRegistration {
     cross_provider: bool,
     #[serde(default)]
     level: Option<String>,
+    #[serde(default)]
+    data_tier: Option<buzz_session_control::work_accounts::DataTier>,
 }
 
 /// `label` as an ID the daemon accepts, `^[a-z][a-z0-9-]*$`.
@@ -899,6 +901,7 @@ impl DaemonSecrets {
             automatic: parsed.automatic,
             cross_provider: parsed.cross_provider,
             level: parsed.level,
+            data_tier: parsed.data_tier,
             mode: None,
         };
         let valid = saved.supported()

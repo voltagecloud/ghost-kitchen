@@ -672,6 +672,7 @@ fn work_account_action_wire_tags_validation_and_redaction() {
                 revision: String::new(),
                 provider: "claude".into(),
                 alias: Some("Work A".into()),
+                max_data_tier: None,
             }),
         ),
         (

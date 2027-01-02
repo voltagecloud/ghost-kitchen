@@ -3,7 +3,7 @@ import { registerBundleUpdates } from "./updates";
 import { registeredAgents, registeredList, registeredRead, registeredApply, registeredSummary } from "../shared/registered-settings";
 import { browserProviders, connectReply, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus, providerRenew } from "../shared/provider-connect";
 import { accountsUnconfirmed, workAccountFailure } from "./work-account-errors";
-import { claudeSignin, daemonCredentialPresence, delegationSummary, enableCodex, hostedAccounts, hostedConnect, hostedCredentialsStatus, hostedDiscard, hostedList, hostedPool, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetCredentials, hostedSetDefault, hostedSetLevel, hostedSetMode, hostedSetModelPolicy, hostedProviderModels, hostedSetToken, isAccountRoute, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
+import { claudeSignin, daemonCredentialPresence, delegationSummary, enableCodex, hostedAccounts, hostedConnect, hostedCredentialsStatus, hostedDiscard, hostedList, hostedPool, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetAccountTier, hostedSetCredentials, hostedSetDataTier, hostedSetDefault, hostedSetLevel, hostedSetMode, hostedSetModelPolicy, hostedProviderModels, hostedSetToken, isAccountRoute, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
 import { agentSettingsRead, agentSettingsSave, agentSettingsApply, agentSettingsSummary } from "../shared/agent-settings";
 import release from "../shared/release.json";
 import chatgptTarget from "../shared/chatgpt-target.json";
@@ -949,10 +949,12 @@ export default function contribute(server: PluginServerContext) {
   };
   server.handle(hostedList, request => accountsCall(hostedAccounts, ["list"], undefined, request.targetRevision, true));
   server.handle(hostedRoster, request => accountsCall(rosterAccounts, ["roster"], undefined, request.targetRevision, true));
-  server.handle(hostedConnect, ({ targetRevision, revision, provider, alias }) =>
-    accountsCall(hostedAccounts, ["connect"], { revision, provider, alias }, targetRevision, false));
+  server.handle(hostedConnect, ({ targetRevision, revision, provider, alias, max_data_tier }) =>
+    accountsCall(hostedAccounts, ["connect"], { revision, provider, alias, ...(max_data_tier !== undefined ? { max_data_tier } : {}) }, targetRevision, false));
   server.handle(hostedRename, ({ targetRevision, revision, account, alias }) =>
     accountsCall(hostedAccounts, ["rename"], { revision, account, alias }, targetRevision, false));
+  server.handle(hostedSetAccountTier, ({ targetRevision, revision, account, max_data_tier }) =>
+    accountsCall(hostedAccounts, ["set-account-tier"], { revision, account, max_data_tier }, targetRevision, false));
   server.handle(hostedDiscard, ({ targetRevision, revision, account }) =>
     accountsCall(hostedAccounts, ["discard"], { revision, account }, targetRevision, false));
   server.handle(hostedPool, ({ targetRevision, revision, tiers }) =>
@@ -969,6 +971,8 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(hostedSetLevel, ({ targetRevision, agent, revision, level }) =>
     accountsCall(workerAccounts, ["--agent=" + agent, "set-level"], { revision, level }, targetRevision, false));
+  server.handle(hostedSetDataTier, ({ targetRevision, agent, revision, data_tier }) =>
+    accountsCall(workerAccounts, ["--agent=" + agent, "set-data-tier"], { revision, data_tier }, targetRevision, false));
   server.handle(enableCodex, ({ targetRevision, revision, account }) => {
     if (hosted) throw new Error("Enable Codex for workers on your personal host.");
     return accountsCall(hostedAccounts, ["enable-codex"], { revision, account }, targetRevision, false);

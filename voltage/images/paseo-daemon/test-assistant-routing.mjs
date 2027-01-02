@@ -2048,3 +2048,41 @@ test("LAB-486: flag-only cancellation wakes queued waiter and cleans up its poll
   assert.equal((await first).action, "continued");
   assert.equal(activeTimers.size, 0, "no dangling poll timers remain");
 });
+
+test("Personal Assistant skips public-only Grok accounts by default and admits them once raised to private", async () => {
+  const g = "wa_" + "g".repeat(26);
+  const { state, router } = fixture([[g], [b]], async () => null);
+  state.roster.accounts.unshift({
+    id: g, provider: "grok", alias: "Personal Grok", org: null, status: "ready", token: false,
+  });
+  state.mounted.unshift({ id: g, provider: "grok", alias: "Personal Grok", login: Buffer.from(JSON.stringify({ access_token: "grok-tok" })).toString("base64") });
+  state.providers[wa(g)] = {
+    extends: "acp", enabled: true, command: ["/usr/local/bin/node", "/usr/local/lib/paseo-buzz/work-account-launch.mjs", g, "grok"],
+  };
+
+  // Default Grok account (max_data_tier omitted -> public) is skipped in favor of tier-2 Codex account b.
+  const first = await launch(router);
+  assert.equal(first.config.provider, wa(b));
+
+  // Raising Grok account to private makes tier-1 Grok eligible for the Personal Assistant.
+  state.roster.accounts[0].max_data_tier = "private";
+  const second = await launch(router);
+  assert.equal(second.config.provider, wa(g));
+
+  // Unrecognized/malformed max_data_tier values fail closed (allowlist, not denylist).
+  for (const badTier of ["", "unknown", "public", null]) {
+    state.roster.accounts[0].max_data_tier = badTier;
+    const picked = await launch(router);
+    assert.equal(picked.config.provider, wa(b), `tier ${JSON.stringify(badTier)} must be skipped`);
+  }
+
+  // An existing chat pinned to Grok fails closed in prepareTurn if max_data_tier is lowered back to public.
+  state.roster.accounts[0].max_data_tier = "private";
+  const grokLaunch = await launch(router);
+  assert.equal(grokLaunch.config.provider, wa(g));
+  const grokAgent = { id: "chat-grok", provider: wa(g), config: grokLaunch.config, labels: grokLaunch.labels, session: makeSession(wa(g)) };
+  state.roster.accounts[0].max_data_tier = "public";
+  const manager = makeManager();
+  await assert.rejects(router.prepareTurn(manager, grokAgent), /unavailable/);
+  assert.equal(manager.created.length, 0);
+});

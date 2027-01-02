@@ -11,8 +11,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use zeroize::Zeroize;
 
 use buzz_session_control::work_accounts::{
-    is_account_id, is_alias, is_provider, is_subscription_token, routes_valid, Account, Entry,
-    ListPolicy, Pool, Status, ACCOUNT_ID_CHARS, ACCOUNT_ID_PREFIX, MAX_ACCOUNTS,
+    is_account_id, is_alias, is_provider, is_subscription_token, routes_valid, Account, DataTier,
+    Entry, ListPolicy, Pool, Status, ACCOUNT_ID_CHARS, ACCOUNT_ID_PREFIX, MAX_ACCOUNTS,
 };
 use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::{api::core::v1::Secret, ByteString};
@@ -275,6 +275,11 @@ pub(crate) struct Stored {
     /// skips expired tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) token_expires_at: Option<u64>,
+    /// Highest data sensitivity tier this account is cleared for. When absent,
+    /// [`DataTier::default_max_for_provider`] applies (`public` for `grok`,
+    /// `private` for other providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_data_tier: Option<DataTier>,
 }
 
 impl Stored {
@@ -314,6 +319,17 @@ impl Stored {
             .flatten()
     }
 
+    /// Highest data sensitivity tier this account is cleared for.
+    pub(crate) fn effective_max_data_tier(&self) -> DataTier {
+        self.max_data_tier
+            .unwrap_or_else(|| DataTier::default_max_for_provider(&self.provider))
+    }
+
+    /// Whether this account is cleared to handle a worker requiring `required`.
+    pub(crate) fn allows_data_tier(&self, required: DataTier) -> bool {
+        self.effective_max_data_tier().allows(required)
+    }
+
     fn view(&self) -> Account {
         Account {
             id: self.id.clone(),
@@ -324,6 +340,7 @@ impl Stored {
             cleanup_pending: false,
             token: self.token.is_some(),
             token_expires_at: self.token_expires_at,
+            max_data_tier: self.max_data_tier,
         }
     }
 }
@@ -616,6 +633,8 @@ pub(crate) enum Request {
         provider: String,
         #[serde(default)]
         alias: Option<String>,
+        #[serde(default)]
+        max_data_tier: Option<DataTier>,
     },
     /// Enroll or rotate a named Gemini account using native Google sign-in.
     #[serde(rename = "enroll_gemini")]
@@ -642,6 +661,14 @@ pub(crate) enum Request {
         revision: String,
         account: String,
         alias: String,
+    },
+    /// Set or clear an account's highest cleared data sensitivity tier.
+    #[serde(rename = "set_account_tier")]
+    SetAccountTier {
+        revision: String,
+        account: String,
+        #[serde(default)]
+        max_data_tier: Option<DataTier>,
     },
     /// Revoke an account. Launches routed to it fail; none falls through.
     /// The account stays in the pool, where selection skips it.
@@ -725,6 +752,16 @@ pub(crate) enum Request {
         #[serde(default)]
         level: Option<String>,
     },
+    /// Set or clear one worker's required data sensitivity tier (`public`,
+    /// `private`, or `confidential`).
+    #[serde(rename = "set_data_tier")]
+    SetDataTier {
+        agent: PublicKey,
+        relay: String,
+        revision: String,
+        #[serde(default)]
+        data_tier: Option<DataTier>,
+    },
     /// Write one authorization code to the browser-flow sign-in runner
     /// `attempt` names. The code is passed on once and never logged or
     /// stored.
@@ -803,6 +840,7 @@ impl Request {
             | Self::Connect { .. }
             | Self::SetToken { .. }
             | Self::Rename { .. }
+            | Self::SetAccountTier { .. }
             | Self::Assign { .. }
             | Self::SignIn { .. }
             | Self::SignInStatus { .. }
@@ -816,6 +854,7 @@ impl Request {
             | Self::Pool { .. }
             | Self::SetModelPolicy { .. }
             | Self::SetLevel { .. }
+            | Self::SetDataTier { .. }
             | Self::SetCredentials { .. } => true,
             // A Gemini login is a credential: like `enroll`, owner-key only.
             Self::Revoke { .. } | Self::EnrollGemini { .. } | Self::EnableCodex { .. } => false,
@@ -832,15 +871,17 @@ impl Request {
     }
 
     /// Whether a success can change what the hosted Paseo daemon receives
-    /// ([`hosted_accounts`]): a token, Gemini enrollment, an alias, or a
-    /// revoke. Connect, Discard, and the pool never change delivered accounts,
-    /// so they never report a delivery failure after their write is saved.
+    /// ([`hosted_accounts`]): a token, Gemini enrollment, an alias, an account
+    /// data-tier clearance change, or a revoke. Connect, Discard, and the pool
+    /// never change delivered accounts, so they never report a delivery
+    /// failure after their write is saved.
     pub(crate) fn changes_delivery(&self) -> bool {
         matches!(
             self,
             Self::SetToken { .. }
                 | Self::EnrollGemini { .. }
                 | Self::Rename { .. }
+                | Self::SetAccountTier { .. }
                 | Self::Revoke { .. }
         )
     }
@@ -938,6 +979,27 @@ impl Request {
                 .await?;
                 worker(&client, namespace, &secret, &saved).await
             }
+            Self::SetDataTier {
+                agent,
+                relay,
+                revision,
+                data_tier,
+            } => {
+                let relay =
+                    relay_endpoint(&relay).map_err(|_| failed(RefusalCode::InvalidWorkAccounts))?;
+                if revision.is_empty() || revision.len() > 256 {
+                    return Err(failed(RefusalCode::InvalidWorkAccounts));
+                }
+                let (secret, saved) = rewrite(
+                    &client,
+                    (namespace, owner, agent, &relay),
+                    &revision,
+                    |saved| saved.data_tier == data_tier,
+                    |saved| saved.data_tier = data_tier,
+                )
+                .await?;
+                worker(&client, namespace, &secret, &saved).await
+            }
             Self::Read { agent, relay } => {
                 let relay =
                     relay_endpoint(&relay).map_err(|_| failed(RefusalCode::InvalidWorkAccounts))?;
@@ -989,6 +1051,7 @@ impl Request {
                         revision,
                         provider,
                         alias,
+                        max_data_tier,
                     } => {
                         let alias = alias.unwrap_or_else(|| default_alias(&provider).to_owned());
                         if !is_provider(&provider) || !is_alias(&alias) {
@@ -1011,6 +1074,7 @@ impl Request {
                             codex_grant: None,
                             token: None,
                             token_expires_at: None,
+                            max_data_tier,
                         });
                         (
                             revision,
@@ -1141,6 +1205,24 @@ impl Request {
                             .filter(|_| is_alias(&alias))
                             .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
                         entry.alias = alias;
+                        (
+                            revision,
+                            accounts,
+                            store.pool.clone(),
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::SetAccountTier {
+                        revision,
+                        account,
+                        max_data_tier,
+                    } => {
+                        let mut accounts = store.accounts.clone();
+                        let entry = accounts
+                            .iter_mut()
+                            .find(|a| a.id == account && a.status != Status::Revoked)
+                            .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
+                        entry.max_data_tier = max_data_tier;
                         (
                             revision,
                             accounts,
@@ -1592,6 +1674,9 @@ async fn worker(
         "pins": pins, "pins_truncated": truncated});
     if let Some(level) = &saved.level {
         reply["level"] = json!(level);
+    }
+    if let Some(data_tier) = saved.data_tier {
+        reply["data_tier"] = json!(data_tier);
     }
     Ok(reply)
 }

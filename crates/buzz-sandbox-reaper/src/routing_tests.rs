@@ -41,6 +41,7 @@ fn account(c: char, provider: &str, status: Status, org: Option<&str>) -> Stored
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     }
 }
 fn route(c: char, provider: &str) -> Route {
@@ -64,6 +65,7 @@ fn no_pool() -> Pooling<'static> {
         fallback: Fallback::None,
         compatible: &Provider::ALL,
         spread: 0,
+        data_tier: DataTier::Private,
     }
 }
 fn store(accounts: Vec<Stored>) -> Store {
@@ -198,6 +200,8 @@ async fn a_claude_delivery_scrubs_codex_settings_from_every_environment() {
         admission: Admission {
             owner: owner().public_key(),
             route: route('a', CLAUDE),
+            worker: None,
+            required_tier: DataTier::Private,
             login: None,
             grok_login: None,
             codex: None,
@@ -552,6 +556,7 @@ fn a_selector_spreads_within_a_tier_and_moves_tiers_only_when_exhausted() {
         fallback: Fallback::None,
         compatible: &Provider::ALL,
         spread,
+        data_tier: DataTier::Private,
     };
     let pick = |selector: Entry,
                 spread,
@@ -646,6 +651,7 @@ fn a_busy_tier_falls_through_to_the_next_tier() {
             fallback,
             compatible: &Provider::ALL,
             spread: 0,
+            data_tier: DataTier::Private,
         };
         let pick = |exhausted: &dyn Fn(&str) -> Option<Option<u64>>,
                     busy: &dyn Fn(&Route) -> bool| {
@@ -683,6 +689,7 @@ fn a_selector_without_a_usable_pool_account_is_refused() {
         fallback: Fallback::None,
         compatible: &Provider::ALL,
         spread: 0,
+        data_tier: DataTier::Private,
     };
     let refused = |entry: Entry, pooling: &Pooling<'_>, requester| {
         select(
@@ -731,6 +738,7 @@ fn fallback_pool_follows_an_exhausted_list() {
                 fallback,
                 compatible: &Provider::ALL,
                 spread: 1,
+                data_tier: DataTier::Private,
             },
             Requester::Owner,
             false,
@@ -1395,7 +1403,7 @@ async fn a_deploy_rereads_its_registration_after_the_scan() {
     saved.save(client.clone(), NS).await.unwrap();
     assert_eq!(
         deploy_setting(&api, owner, agent, RELAY).await.unwrap(),
-        Some((Some(Setting::Default), Some(Setting::Default), None))
+        Some((Some(Setting::Default), Some(Setting::Default), None, None))
     );
     let state = routed(
         vec![account('a', "codex", Status::Ready, None)],
@@ -1419,6 +1427,8 @@ async fn codex_admission_rechecks_the_worker_credential_after_sandbox_creation()
     let admission = Admission {
         owner: owner().public_key(),
         route: route('a', CODEX),
+        worker: None,
+        required_tier: DataTier::Private,
         login: None,
         grok_login: None,
         codex: Some(serde_json::from_value(json!("at-fixture")).unwrap()),
@@ -1714,6 +1724,7 @@ fn expired_claude_tokens_are_skipped_in_explicit_and_pool_selection() {
         fallback: Fallback::None,
         compatible: &Provider::ALL,
         spread: 0,
+        data_tier: DataTier::Private,
     };
     let from_pool_picked = select_at(
         &[Entry::Select(Default::default())],
@@ -1800,6 +1811,8 @@ async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
         admission: Admission {
             owner: owner().public_key(),
             route: route('b', CODEX),
+            worker: None,
+            required_tier: DataTier::Private,
             login: None,
             grok_login: None,
             codex: None,
@@ -1839,6 +1852,8 @@ async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
         admission: Admission {
             owner: owner().public_key(),
             route: route('a', CLAUDE),
+            worker: None,
+            required_tier: DataTier::Private,
             login: None,
             grok_login: None,
             codex: None,
@@ -1948,6 +1963,8 @@ async fn grok_delivery_admission_live_route_and_cross_provider_scrubbing() {
         admission: Admission {
             owner: owner().public_key(),
             route: route('g', "grok"),
+            worker: None,
+            required_tier: DataTier::Public,
             login: None,
             grok_login: Some(login.clone()),
             codex: None,
@@ -1998,6 +2015,8 @@ async fn grok_delivery_admission_live_route_and_cross_provider_scrubbing() {
         admission: Admission {
             owner: owner().public_key(),
             route: route('a', CLAUDE),
+            worker: None,
+            required_tier: DataTier::Private,
             login: None,
             grok_login: None,
             codex: None,
@@ -2046,6 +2065,8 @@ async fn grok_delivery_admission_live_route_and_cross_provider_scrubbing() {
     let admission = Admission {
         owner: owner().public_key(),
         route: route('g', "grok"),
+        worker: None,
+        required_tier: DataTier::Public,
         login: None,
         grok_login: Some(login),
         codex: None,
@@ -2114,4 +2135,455 @@ async fn grok_delivery_admission_live_route_and_cross_provider_scrubbing() {
             .unwrap(),
         Some(Some("g".repeat(26)))
     );
+}
+
+#[tokio::test]
+async fn data_tier_blocks_public_only_grok_on_private_workers_across_selection_pins_and_admission()
+{
+    use crate::work_accounts::GrokLogin;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let valid_b64 = STANDARD.encode(r#"{"access_token":"grok-dt-token"}"#);
+    let login = GrokLogin::new(valid_b64);
+
+    let mut grok_public = account('g', "grok", Status::Ready, None);
+    grok_public.grok_login = Some(login.clone());
+    assert_eq!(grok_public.effective_max_data_tier(), DataTier::Public);
+
+    let codex_private = account('c', "codex", Status::Ready, None);
+    assert_eq!(codex_private.effective_max_data_tier(), DataTier::Private);
+
+    let mut store = Store {
+        accounts: vec![grok_public.clone(), codex_private.clone()],
+        pool: Pool {
+            tiers: vec![vec![grok_public.id.clone(), codex_private.id.clone()]],
+        },
+        ..Default::default()
+    };
+
+    // 1. Private worker with explicit [grok] list refuses with DataTierDenied.
+    let private_pooling = Pooling {
+        pool: &store.pool,
+        fallback: Fallback::None,
+        compatible: &Provider::ALL,
+        spread: 0,
+        data_tier: DataTier::Private,
+    };
+    let err = select(
+        &[Entry::from(route('g', "grok"))],
+        &store,
+        &private_pooling,
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+    )
+    .unwrap_err();
+    assert_eq!(err.0, Refusal::DataTierDenied);
+
+    // 2. Private worker with [grok, codex] skips public-only Grok and picks Codex.
+    let picked = select(
+        &[
+            Entry::from(route('g', "grok")),
+            Entry::from(route('c', "codex")),
+        ],
+        &store,
+        &private_pooling,
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(picked.account, codex_private.id);
+
+    // 3. Private worker selecting Grok from pool refuses with DataTierDenied.
+    let err = select(
+        &[Entry::Select(
+            buzz_session_control::work_accounts::PoolEntry {
+                select: Selector {
+                    provider: Some("grok".into()),
+                    model: None,
+                },
+            },
+        )],
+        &store,
+        &private_pooling,
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+    )
+    .unwrap_err();
+    assert_eq!(err.0, Refusal::DataTierDenied);
+
+    // 4. Public worker selecting Grok succeeds.
+    let public_pooling = Pooling {
+        data_tier: DataTier::Public,
+        ..private_pooling
+    };
+    let picked_public = select(
+        &[Entry::from(route('g', "grok"))],
+        &store,
+        &public_pooling,
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(picked_public.account, grok_public.id);
+
+    // 5. Confidential worker refuses default Private Codex until explicitly elevated.
+    let confidential_pooling = Pooling {
+        data_tier: DataTier::Confidential,
+        ..private_pooling
+    };
+    let err = select(
+        &[Entry::from(route('c', "codex"))],
+        &store,
+        &confidential_pooling,
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+    )
+    .unwrap_err();
+    assert_eq!(err.0, Refusal::DataTierDenied);
+
+    store.accounts[1].max_data_tier = Some(DataTier::Confidential);
+    let picked_conf = select(
+        &[Entry::from(route('c', "codex"))],
+        &store,
+        &confidential_pooling,
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(picked_conf.account, codex_private.id);
+
+    // 6. Existing Grok pin fails closed when worker tier is raised to Private, and
+    // Admission::admit fails closed when account max_data_tier is lowered mid-launch.
+    let state = Arc::new(Mutex::new(sandbox_fake::State::default()));
+    let client = sandbox_fake::client(&state);
+    let mut grok_elevated = grok_public.clone();
+    grok_elevated.max_data_tier = Some(DataTier::Private);
+    Store::write(
+        client.clone(),
+        NS,
+        owner().public_key(),
+        "",
+        vec![grok_elevated],
+        Pool::default(),
+    )
+    .await
+    .unwrap();
+    let admission = Admission {
+        owner: owner().public_key(),
+        route: route('g', "grok"),
+        worker: None,
+        required_tier: DataTier::Private,
+        login: None,
+        grok_login: Some(login),
+        codex: None,
+        codex_grant: None,
+        claude_token: None,
+    };
+    admission.admit(&client, NS).await.unwrap();
+
+    // Lower Grok account back to provider default (Public) -> Admission refuses.
+    let mut live_store = Store::load(client.clone(), NS, admission.owner)
+        .await
+        .unwrap();
+    live_store.accounts[0].max_data_tier = None;
+    Store::write(
+        client.clone(),
+        NS,
+        admission.owner,
+        &live_store.revision,
+        live_store.accounts,
+        live_store.pool,
+    )
+    .await
+    .unwrap();
+    let err = admission.admit(&client, NS).await.unwrap_err().to_string();
+    assert!(
+        err.contains("work_account_data_tier_denied"),
+        "expected work_account_data_tier_denied, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn data_tier_enforced_across_pinned_resolve_deliver_admission_worker_tier_and_deploy() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let mut grok = account('g', "grok", Status::Ready, None);
+    let login = crate::work_accounts::GrokLogin::new(
+        STANDARD.encode(r#"{"access_token":"grok-tier-seam-tok","refresh_token":"grok-rt"}"#),
+    );
+    grok.grok_login = Some(login.clone());
+    let codex = account('c', "codex", Status::Ready, Some("org-c"));
+
+    let state = routed(vec![grok.clone(), codex.clone()], vec![route('g', "grok")]).await;
+    let client = sandbox_fake::client(&state);
+    let reg_name = Registration::name(owner().public_key(), agent().public_key(), RELAY);
+
+    // Helper to update worker data_tier via owner work_accounts op.
+    let set_worker_tier = |tier: Option<&'static str>| {
+        let state = state.clone();
+        let reg_name = reg_name.clone();
+        async move {
+            let rev = state.lock().unwrap().secrets[&reg_name]["metadata"]["resourceVersion"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let req: Op = serde_json::from_value(json!({
+                "action": "set_data_tier",
+                "agent": agent().public_key(),
+                "relay": RELAY,
+                "revision": rev,
+                "data_tier": tier,
+            }))
+            .unwrap();
+            let reply = req
+                .run(sandbox_fake::client(&state), NS, owner().public_key(), true)
+                .await;
+            assert_eq!(reply["ok"], true, "set_data_tier failed: {reply}");
+        }
+    };
+
+    // 1. Lower worker to Public: resolve pins Grok, deliver succeeds, and
+    //    agent-signed deploy (plan_provider_deploy) succeeds.
+    set_worker_tier(Some("public")).await;
+
+    let mut saved =
+        Registration::new(owner().public_key(), agent().public_key(), launch()).unwrap();
+    saved.set_routes(vec![entry('g', "grok")], Default::default());
+    saved.data_tier = Some(DataTier::Public);
+
+    let event = mention(vec![]);
+    let scope = json!({"channel_id": CHANNEL, "thread_root": event.id.to_hex()});
+    let mut bound = None;
+    let pinned_grok = resolve_binding_with_apps(
+        &client,
+        NS,
+        &policy(),
+        None,
+        &saved,
+        &scope,
+        Requester::Owner,
+        None,
+        &mut bound,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(pinned_grok.route.account, grok.id);
+
+    let delivered = deliver(&client, NS, &policy(), &saved, &scope, &pinned_grok)
+        .await
+        .unwrap();
+    let Delivery::Grok { admission, .. } = delivered else {
+        panic!("expected Grok delivery");
+    };
+    admission.admit(&client, NS).await.unwrap();
+
+    // Agent-signed deploy on Public worker succeeds.
+    let deploy_req = {
+        let req = buzz_backend_kubernetes::provider::parse(json!({
+            "op": "deploy",
+            "agent": launch(),
+            "provider_config": {"sandbox": {"channel_id": CHANNEL, "thread_root": "d".repeat(64)}}
+        }))
+        .unwrap();
+        let buzz_backend_kubernetes::wire::Request::Deploy(d) = req else {
+            panic!()
+        };
+        d
+    };
+    let deploy_plan =
+        plan_provider_deploy(&client, NS, &policy(), owner().public_key(), &deploy_req)
+            .await
+            .unwrap();
+    assert!(matches!(deploy_plan.delivery, Some(Delivery::Grok { .. })));
+
+    // 2. Raise worker tier back to Private (None):
+    //    - In-flight Admission captured under Public MUST now refuse via live Registration re-read!
+    set_worker_tier(None).await;
+    let admit_err = admission.admit(&client, NS).await.unwrap_err().to_string();
+    assert!(
+        admit_err.contains("work_account_data_tier_denied"),
+        "expected live worker tier raise to block in-flight admission, got: {admit_err}"
+    );
+
+    //    - Existing Grok pin refuses in resolve_binding_with_apps -> pinned().
+    saved.data_tier = None;
+    let mut bound = None;
+    let pin_err = resolve_binding_with_apps(
+        &client,
+        NS,
+        &policy(),
+        None,
+        &saved,
+        &scope,
+        Requester::Owner,
+        None,
+        &mut bound,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(pin_err["code"], "work_account_data_tier_denied");
+
+    //    - deliver() itself refuses public-only Grok for a Private worker.
+    let deliver_err = deliver(&client, NS, &policy(), &saved, &scope, &pinned_grok)
+        .await
+        .unwrap_err();
+    assert_eq!(deliver_err["code"], "work_account_data_tier_denied");
+
+    //    - Agent-signed deploy on the now-Private worker refuses Grok with DataTierDenied.
+    let deploy_err =
+        plan_provider_deploy(&client, NS, &policy(), owner().public_key(), &deploy_req)
+            .await
+            .err()
+            .expect("Private worker must refuse public-only Grok deploy");
+    assert_eq!(deploy_err["code"], "work_account_data_tier_denied");
+
+    // 3. Automatic worker: deploy_setting surfaces data_tier, and exhausted-pin
+    //    repin when the automatic pool is emptied by tier_blocked returns
+    //    work_account_data_tier_denied (not AutoUnavailable).
+    let auto_state: sandbox_fake::Shared = Arc::new(Mutex::new(Default::default()));
+    let auto_client = sandbox_fake::client(&auto_state);
+    Registration::new(owner().public_key(), agent().public_key(), launch())
+        .unwrap()
+        .save(auto_client.clone(), NS)
+        .await
+        .unwrap();
+    let mut codex_priv = codex.clone();
+    codex_priv.max_data_tier = Some(DataTier::Private);
+    Store::write(
+        auto_client.clone(),
+        NS,
+        owner().public_key(),
+        "",
+        vec![codex_priv.clone(), grok.clone()],
+        Pool {
+            tiers: vec![vec![codex_priv.id.clone(), grok.id.clone()]],
+        },
+    )
+    .await
+    .unwrap();
+    let auto_rev = || {
+        auto_state.lock().unwrap().secrets[&reg_name]["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let set_auto: Op = serde_json::from_value(json!({
+        "action": "set_mode",
+        "agent": agent().public_key(),
+        "relay": RELAY,
+        "revision": auto_rev(),
+        "mode": "auto",
+    }))
+    .unwrap();
+    assert_eq!(
+        crate::auto_routing::run(
+            set_auto,
+            auto_client.clone(),
+            NS,
+            owner().public_key(),
+            &policy()
+        )
+        .await["ok"],
+        true
+    );
+    let set_priv: Op = serde_json::from_value(json!({
+        "action": "set_data_tier",
+        "agent": agent().public_key(),
+        "relay": RELAY,
+        "revision": auto_rev(),
+        "data_tier": "private",
+    }))
+    .unwrap();
+    assert_eq!(
+        set_priv
+            .run(auto_client.clone(), NS, owner().public_key(), true)
+            .await["ok"],
+        true
+    );
+    let auto_api: Api<Secret> = Api::namespaced(auto_client.clone(), NS);
+    let ds = deploy_setting(&auto_api, owner().public_key(), agent().public_key(), RELAY)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ds.3, Some(DataTier::Private));
+
+    let load_auto_reg = || {
+        let auto_api = auto_api.clone();
+        let reg_name = reg_name.clone();
+        async move {
+            let secret = auto_api.get(&reg_name).await.unwrap();
+            let mut reg = serde_json::from_slice::<Registration>(
+                &secret.data.as_ref().unwrap()[crate::mobile_launch::DATA_KEY].0,
+            )
+            .unwrap();
+            reg.mode = crate::auto_routing::setting_of(&secret, &reg).unwrap();
+            reg
+        }
+    };
+    let auto_reg_priv = load_auto_reg().await;
+    let repin_event = mention(vec![]);
+    let repin_scope = json!({"channel_id": CHANNEL, "thread_root": repin_event.id.to_hex()});
+    let mut bound = None;
+    let first_pin = resolve_binding_with_apps(
+        &auto_client,
+        NS,
+        &policy(),
+        None,
+        &auto_reg_priv,
+        &repin_scope,
+        Requester::Owner,
+        None,
+        &mut bound,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(first_pin.route.account, codex_priv.id);
+
+    // Exhaust the pinned Codex account AND raise worker tier to Confidential
+    // so the automatic pool becomes empty solely due to tier_blocked.
+    mark(&auto_state, &codex_priv.id).await;
+    let set_conf: Op = serde_json::from_value(json!({
+        "action": "set_data_tier",
+        "agent": agent().public_key(),
+        "relay": RELAY,
+        "revision": auto_rev(),
+        "data_tier": "confidential",
+    }))
+    .unwrap();
+    assert_eq!(
+        set_conf
+            .run(auto_client.clone(), NS, owner().public_key(), true)
+            .await["ok"],
+        true
+    );
+    let auto_reg_conf = load_auto_reg().await;
+    let mut bound = None;
+    let repin_err = resolve_binding_with_apps(
+        &auto_client,
+        NS,
+        &policy(),
+        None,
+        &auto_reg_conf,
+        &repin_scope,
+        Requester::Owner,
+        None,
+        &mut bound,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(repin_err["code"], "work_account_data_tier_denied");
 }
