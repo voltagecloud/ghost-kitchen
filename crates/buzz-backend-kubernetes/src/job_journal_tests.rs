@@ -660,6 +660,190 @@ async fn direct_http_ingest_fails_closed_on_missing_token_or_bad_url() {
     assert!(wrong_path.state.lock().unwrap().sandboxes.is_empty());
 }
 
+#[test]
+fn workflow_draft_v1_and_v2_journal_validation_and_strip() {
+    let fx = super::workflow_tests::WorkflowJournalFixture::new();
+    let env = fx.base_env();
+
+    let raw_v1 = serde_json::to_string(&fx.workflow_draft_v1()).unwrap();
+    assert_eq!(
+        validate_journal_workflow_draft(&raw_v1, true, &env, &fx.owner, &fx.ids, None, fx.now),
+        Ok(())
+    );
+    // Non-isolated fails closed.
+    assert_eq!(
+        validate_journal_workflow_draft(&raw_v1, false, &env, &fx.owner, &fx.ids, None, fx.now),
+        Err(REFUSED)
+    );
+
+    let raw_v2 = serde_json::to_string(&fx.workflow_draft_v2()).unwrap();
+    assert_eq!(
+        validate_journal_workflow_draft(&raw_v2, true, &env, &fx.owner, &fx.ids, None, fx.now),
+        Ok(())
+    );
+    // Combining with read-only, parent_pr, or revision fails closed.
+    for forbidden in [
+        "BUZZ_JOB_EVENT_READ_ONLY",
+        "BUZZ_JOB_EVENT_PARENT_PR",
+        "BUZZ_JOB_EVENT_REVISION",
+    ] {
+        let mut bad_env = env.clone();
+        bad_env.insert(forbidden.into(), "1".into());
+        assert_eq!(
+            validate_journal_workflow_draft(
+                &raw_v2, true, &bad_env, &fx.owner, &fx.ids, None, fx.now,
+            ),
+            Err(REFUSED),
+            "expected refusal when {forbidden} is set"
+        );
+    }
+
+    // Unmanaged Target::Kubeconfig strips BUZZ_JOB_EVENT_WORKFLOW_DRAFT.
+    let request = super::workflow_tests::WorkflowJournalFixture::strip_request_env(BTreeMap::from(
+        [(WORKFLOW_DRAFT.into(), raw_v2)],
+    ));
+    assert!(!request.agent.env_vars.contains_key(WORKFLOW_DRAFT));
+}
+
+#[tokio::test]
+async fn journal_workflow_proposal_validates_bounds_and_denies_reuse_or_mixed_modes() {
+    use buzz_sdk::workflow_draft::expected_branch_for_run;
+
+    let fx = super::workflow_tests::WorkflowJournalFixture::new();
+    let validated = fx.validated_proposal();
+    assert_eq!(
+        validated.normalized().branch,
+        expected_branch_for_run(&fx.run)
+    );
+    let raw_prop = validated.into_env_json().unwrap();
+    let env = fx.base_env();
+
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            true,
+            &env,
+            &fx.owner,
+            &fx.agent,
+            &fx.channel_id.to_string(),
+            &fx.thread_root.to_hex(),
+            &fx.ids,
+            None,
+            fx.now,
+        ),
+        Ok(())
+    );
+    // Non-isolated or mixed modes fail closed.
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            false,
+            &env,
+            &fx.owner,
+            &fx.agent,
+            &fx.channel_id.to_string(),
+            &fx.thread_root.to_hex(),
+            &fx.ids,
+            None,
+            fx.now,
+        ),
+        Err(REFUSED)
+    );
+    for forbidden in [
+        "BUZZ_JOB_EVENT_READ_ONLY",
+        "BUZZ_JOB_EVENT_REVIEW_PR",
+        "BUZZ_JOB_EVENT_PARENT_PR",
+        "BUZZ_JOB_EVENT_REVISION",
+        "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION",
+        WORKFLOW_DRAFT,
+        "ORDER_UP_PUBLISH_POLICY",
+    ] {
+        let mut bad_env = env.clone();
+        bad_env.insert(forbidden.into(), "1".into());
+        assert_eq!(
+            validate_journal_workflow_proposal(
+                &raw_prop,
+                true,
+                &bad_env,
+                &fx.owner,
+                &fx.agent,
+                &fx.channel_id.to_string(),
+                &fx.thread_root.to_hex(),
+                &fx.ids,
+                None,
+                fx.now,
+            ),
+            Err(REFUSED),
+            "expected refusal when {forbidden} is set"
+        );
+    }
+
+    // Expired or wrong repo fails closed.
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            true,
+            &env,
+            &fx.owner,
+            &fx.agent,
+            &fx.channel_id.to_string(),
+            &fx.thread_root.to_hex(),
+            &fx.ids,
+            None,
+            fx.now + 1800,
+        ),
+        Err(REFUSED)
+    );
+    let mut wrong_repo = env.clone();
+    wrong_repo.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), "other/repo".into());
+    assert_eq!(
+        validate_journal_workflow_proposal(
+            &raw_prop,
+            true,
+            &wrong_repo,
+            &fx.owner,
+            &fx.agent,
+            &fx.channel_id.to_string(),
+            &fx.thread_root.to_hex(),
+            &fx.ids,
+            None,
+            fx.now,
+        ),
+        Err(REFUSED)
+    );
+
+    // Resolve both journals through Journal::resolve (compatible across trees) and
+    // align their pin so mode isolation is proven independently of pin mismatch.
+    let prop_journal = fx.resolve_http_proposal_journal(&raw_prop);
+    let mut same_pin_ordinary = fx.resolve_http_ordinary_journal();
+    same_pin_ordinary.pin = prop_journal.pin.clone();
+    assert_eq!(prop_journal.pin, same_pin_ordinary.pin);
+    assert_eq!(prop_journal.intent(), same_pin_ordinary.intent());
+
+    let prop_intent = prop_journal.launch_intent();
+    assert!(prop_intent.ends_with(WORKFLOW_PROPOSAL_SUFFIX));
+    assert_ne!(prop_intent, same_pin_ordinary.launch_intent());
+    assert_eq!(
+        Journal::check_previous(&prop_intent, Some(&prop_journal)),
+        Ok(())
+    );
+    assert_eq!(
+        Journal::check_previous(&prop_intent, Some(&same_pin_ordinary)),
+        Err(REFUSED)
+    );
+    assert_eq!(
+        Journal::check_previous(&same_pin_ordinary.launch_intent(), Some(&prop_journal)),
+        Err(REFUSED)
+    );
+    assert_eq!(Journal::check_previous(&prop_intent, None), Err(REFUSED));
+
+    // Unmanaged Target::Kubeconfig strips BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL.
+    let request = super::workflow_tests::WorkflowJournalFixture::strip_request_env(BTreeMap::from(
+        [(WORKFLOW_PROPOSAL.into(), raw_prop)],
+    ));
+    assert!(!request.agent.env_vars.contains_key(WORKFLOW_PROPOSAL));
+}
+
 #[tokio::test]
 async fn eks_job_identity_is_confined_to_the_agent_and_verified_after_admission() {
     let mut launch = Launch::new();
