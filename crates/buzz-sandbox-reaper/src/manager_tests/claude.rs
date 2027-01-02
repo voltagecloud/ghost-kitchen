@@ -174,6 +174,7 @@ async fn fixture(routes: Value) -> Fixture {
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     };
     Store::write(
         client.clone(),

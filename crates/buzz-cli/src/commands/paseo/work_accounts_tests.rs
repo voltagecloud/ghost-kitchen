@@ -676,6 +676,87 @@ fn wave3_actions_validate_and_project_all_three_providers_policy_level_and_crede
     assert_eq!(level_req["action"], "set_level");
     assert_eq!(level_req["level"], "deep");
 
+    let acct_id = format!("wa_{}", "g".repeat(26));
+    let acct_tier_req = account_request(
+        "set-account-tier",
+        &json!({"revision": "5", "account": acct_id, "max_data_tier": "private"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(acct_tier_req["action"], "set_account_tier");
+    assert_eq!(acct_tier_req["max_data_tier"], "private");
+
+    let worker_tier_req = data_tier_request(
+        &json!({"revision": "9", "data_tier": "public"}).to_string(),
+        agent(),
+        "wss://relay.example.invalid",
+    )
+    .unwrap();
+    assert_eq!(worker_tier_req["action"], "set_data_tier");
+    assert_eq!(worker_tier_req["data_tier"], "public");
+
+    let row_projected = routing_row(&json!({
+        "agent": agent(),
+        "name": "OSS Worker",
+        "revision": "10",
+        "setting": "auto",
+        "uses": "auto",
+        "accounts": [],
+        "reason": "data_tier_denied",
+        "review": false,
+        "data_tier": "confidential"
+    }))
+    .unwrap();
+    assert_eq!(row_projected["data_tier"], "confidential");
+    assert_eq!(row_projected["reason"], "data_tier_denied");
+
+    // Clap CLI parsing must accept set-account-tier (no --agent) and
+    // set-data-tier (requiring --agent).
+    use clap::Parser;
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: super::super::PaseoCmd,
+    }
+    let mgr = "33".repeat(32);
+    let parsed_acct = TestCli::try_parse_from([
+        "paseo",
+        "work-accounts",
+        "--manager",
+        &mgr,
+        "set-account-tier",
+    ])
+    .expect("set-account-tier must parse through clap");
+    assert!(matches!(
+        parsed_acct.cmd,
+        super::super::PaseoCmd::WorkAccounts { ref action, agent: None, .. } if action == "set-account-tier"
+    ));
+
+    let agent_hex = agent().to_hex();
+    let parsed_worker = TestCli::try_parse_from([
+        "paseo",
+        "work-accounts",
+        "--manager",
+        &mgr,
+        "--agent",
+        &agent_hex,
+        "set-data-tier",
+    ])
+    .expect("set-data-tier with --agent must parse through clap");
+    assert!(matches!(
+        parsed_worker.cmd,
+        super::super::PaseoCmd::WorkAccounts { ref action, agent: Some(_), .. } if action == "set-data-tier"
+    ));
+
+    // Missing --agent on set-data-tier must fail clap parsing.
+    assert!(TestCli::try_parse_from([
+        "paseo",
+        "work-accounts",
+        "--manager",
+        &mgr,
+        "set-data-tier",
+    ])
+    .is_err());
+
     // Daemon-only credentials
     let creds_req = credentials_request(
         &json!({"github_read_token": "github_pat_fixtureToken123"}).to_string(),

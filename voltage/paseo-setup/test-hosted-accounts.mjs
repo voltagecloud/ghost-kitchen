@@ -1473,3 +1473,39 @@ test("Hosted GitHub edits target one read-only owner and refresh the owner list"
   }
   await view.unmount();
 });
+
+test("Accounts edits max_data_tier and Routing edits worker data_tier and explains data_tier_denied", async () => {
+  const fixture = rpc();
+  const grokAcct = account("g", { provider: "grok", alias: "Personal Grok", status: "ready" });
+  const initialStore = { enabled: true, revision: "3", accounts: [grokAcct] };
+  const accountsView = await mount(HostedWorkAccounts, { targetRevision: "t", disabled: false });
+  await fixture.answer("list", initialStore);
+  await act(() => accountsView.action("Manage Personal Grok").props.onPress());
+  await act(() => accountsView.field("Data tier clearance for Personal Grok").props.onValueChange("private"));
+  await act(() => accountsView.action("Save data tier for Personal Grok").props.onPress());
+  assert.deepEqual(fixture.last("set-account-tier").input, {
+    targetRevision: "t", revision: "3", account: id("g"), max_data_tier: "private",
+  });
+  await fixture.answer("set-account-tier", {
+    enabled: true, revision: "4", accounts: [{ ...grokAcct, max_data_tier: "private" }],
+  });
+  assert.match(accountsView.text(), /cleared up to private repos/i);
+  await accountsView.unmount();
+
+  const routingFixture = rpc();
+  const blockedRow = row({ setting: "auto", uses: "auto", accounts: [], reason: "data_tier_denied" });
+  const routingView = await mount(AutomaticRouting, { targetRevision: "t", disabled: false, snapshot: initialStore });
+  await routingFixture.answer("routing", preview([blockedRow]));
+  assert.match(routingView.text(), /not cleared|cleared for this agent's data sensitivity tier/i);
+  await act(() => routingView.action("Edit Scout").props.onPress());
+  await act(() => routingView.field("Data sensitivity tier for Scout").props.onValueChange("public"));
+  await act(() => routingView.action("Save data tier for Scout").props.onPress());
+  assert.deepEqual(routingFixture.last("set-data-tier").input, {
+    targetRevision: "t", agent: AGENT, revision: "9", data_tier: "public",
+  });
+  await routingFixture.answer("set-data-tier", { ...worker([]), revision: "10", data_tier: "public" });
+  await routingFixture.answer("list", initialStore);
+  await routingFixture.answer("routing", preview([row({ revision: "10", data_tier: "public", accounts: [id("g")] })]));
+  assert.match(routingView.text(), /Public repos only data tier saved/);
+  await routingView.unmount();
+});

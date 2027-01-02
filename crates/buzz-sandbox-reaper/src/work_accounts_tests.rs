@@ -653,6 +653,7 @@ fn stored_account(c: char, provider: &str, status: Status, created_at: u64) -> S
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     }
 }
 
@@ -1004,4 +1005,144 @@ async fn grok_login_validation_redaction_hosted_projection_and_revoke_clearing()
     let entry = reloaded.get(&grok.id).unwrap();
     assert_eq!(entry.status, Status::Revoked);
     assert!(entry.grok_login.is_none());
+}
+
+#[tokio::test]
+async fn set_account_tier_and_set_data_tier_roundtrip_and_persist_across_redeploy() {
+    use buzz_session_control::work_accounts::DataTier;
+
+    let state = fresh();
+    let client = sandbox_fake::client(&state);
+
+    // Connect a Grok account (defaults to Public when max_data_tier is unset).
+    let connected = call(
+        &state,
+        json!({"action": "connect", "revision": "", "provider": "grok", "alias": "Personal Grok"}),
+        true,
+    )
+    .await;
+    assert_eq!(connected["ok"], true);
+    let rev = connected["revision"].as_str().unwrap().to_owned();
+    let acct_id = connected["accounts"][0]["id"].as_str().unwrap().to_owned();
+    assert!(connected["accounts"][0].get("max_data_tier").is_none());
+
+    // Raise account max_data_tier to private, then clear back to provider default.
+    let raised = call(
+        &state,
+        json!({"action": "set_account_tier", "revision": rev, "account": acct_id, "max_data_tier": "private"}),
+        true,
+    )
+    .await;
+    assert_eq!(raised["ok"], true);
+    assert_eq!(raised["accounts"][0]["max_data_tier"], "private");
+    let rev2 = raised["revision"].as_str().unwrap().to_owned();
+    let cleared = call(
+        &state,
+        json!({"action": "set_account_tier", "revision": rev2, "account": acct_id, "max_data_tier": null}),
+        true,
+    )
+    .await;
+    assert_eq!(cleared["ok"], true);
+    assert!(cleared["accounts"][0].get("max_data_tier").is_none());
+
+    // Set worker data_tier to public and verify it persists across Registration::save (redeploy).
+    let agent_keys = nostr::Keys::generate();
+    let payload = json!({
+        "relay_url": RELAY,
+        "launch": {"command": "codex-acp", "owner_pubkey": owner().public_key().to_hex()}
+    });
+    Registration::new(
+        owner().public_key(),
+        agent_keys.public_key(),
+        payload.clone(),
+    )
+    .unwrap()
+    .save(client.clone(), NS)
+    .await
+    .unwrap();
+    let read = call(
+        &state,
+        json!({"action": "read", "agent": agent_keys.public_key(), "relay": RELAY}),
+        true,
+    )
+    .await;
+    let w_rev = read["revision"].as_str().unwrap().to_owned();
+    let updated = call(
+        &state,
+        json!({"action": "set_data_tier", "agent": agent_keys.public_key(), "relay": RELAY, "revision": w_rev, "data_tier": "public"}),
+        true,
+    )
+    .await;
+    assert_eq!(updated["ok"], true);
+    assert_eq!(updated["data_tier"], "public");
+
+    // Agent-signed redeploy via Registration::save must preserve data_tier = Public.
+    Registration::new(
+        owner().public_key(),
+        agent_keys.public_key(),
+        payload.clone(),
+    )
+    .unwrap()
+    .save(client.clone(), NS)
+    .await
+    .unwrap();
+    let (reloaded_secret, reloaded) = registration(
+        &client,
+        NS,
+        owner().public_key(),
+        agent_keys.public_key(),
+        RELAY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reloaded.data_tier, Some(DataTier::Public));
+
+    // Owner clears data_tier back to None (default Private); an in-flight
+    // Registration snapshot carrying stale data_tier = Some(Public) must NOT
+    // resurrect Public over the owner's cleared Secret.
+    let reloaded_rev = reloaded_secret
+        .metadata
+        .resource_version
+        .as_deref()
+        .unwrap();
+    let cleared = call(
+        &state,
+        json!({
+            "action": "set_data_tier",
+            "agent": agent_keys.public_key(),
+            "relay": RELAY,
+            "revision": reloaded_rev,
+            "data_tier": null
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(cleared["ok"], true);
+    assert!(cleared["data_tier"].is_null());
+
+    let mut stale =
+        Registration::new(owner().public_key(), agent_keys.public_key(), payload).unwrap();
+    stale.data_tier = Some(DataTier::Public);
+    stale.save(client.clone(), NS).await.unwrap();
+    let (_, after_stale) = registration(
+        &client,
+        NS,
+        owner().public_key(),
+        agent_keys.public_key(),
+        RELAY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_stale.data_tier, None);
+
+    // Changing an account's max_data_tier changes hosted_accounts delivered to
+    // the hosted Paseo daemon, so changes_delivery() must return true.
+    let tier_req: Request = serde_json::from_value(json!({
+        "action": "set_account_tier",
+        "account": "wa_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "revision": "1",
+        "max_data_tier": "private",
+    }))
+    .unwrap();
+    assert!(tier_req.changes_delivery());
 }

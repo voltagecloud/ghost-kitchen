@@ -45,6 +45,7 @@ fn account(c: char, provider: &str, status: Status) -> Stored {
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     }
 }
 
@@ -239,6 +240,7 @@ async fn plan_of(state: &sandbox_fake::Shared, policy: &Policy, saved: &Registra
 /// An automatic plan over one tier of `ids`, or none.
 fn auto(ids: &[char]) -> Plan {
     Plan::Auto {
+        tier_blocked: false,
         pool: Pool {
             tiers: (!ids.is_empty())
                 .then(|| ids.iter().map(|c| id(*c)).collect())
@@ -2174,4 +2176,106 @@ async fn legacy_codex_rows_do_not_change_billing_but_revoked_worker_enrollment_s
     revoked.codex_worker = Some(crate::work_accounts::CodexWorker::Revoked);
     write_store(&state, &owner(), vec![pending, revoked]).await;
     assert_eq!(plan_of(&state, &Policy::on(), &worker).await, auto(&[]));
+}
+
+#[tokio::test]
+async fn auto_routing_filters_public_only_grok_from_private_workers_and_reports_tier_denial() {
+    use crate::work_accounts::GrokLogin;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use buzz_session_control::work_accounts::DataTier;
+
+    let state = fake();
+    let mut grok = account('g', "grok", Status::Ready);
+    grok.grok_login = Some(GrokLogin::new(
+        STANDARD.encode(r#"{"access_token":"grok-auto-token"}"#),
+    ));
+    let codex = account('c', CODEX, Status::Ready);
+    write_store(&state, &owner(), vec![grok.clone(), codex.clone()]).await;
+
+    // Default (private) worker excludes default-public Grok and keeps Codex.
+    let private_worker = saved("codex-acp");
+    assert_eq!(
+        plan_of(&state, &Policy::on(), &private_worker).await,
+        auto(&['c'])
+    );
+
+    // Public worker includes both Grok and Codex.
+    let mut public_worker = saved("codex-acp");
+    public_worker.data_tier = Some(DataTier::Public);
+    assert_eq!(
+        plan_of(&state, &Policy::on(), &public_worker).await,
+        auto(&['g', 'c'])
+    );
+
+    // Explicit `auto` on a confidential worker with only private/public accounts
+    // returns empty pool with tier_blocked = true and preview reason `data_tier_denied`.
+    let mut conf_worker = saved("codex-acp");
+    conf_worker.set_setting(Some(Setting::Auto));
+    conf_worker.data_tier = Some(DataTier::Confidential);
+    let conf_plan = plan_of(&state, &Policy::on(), &conf_worker).await;
+    assert_eq!(
+        conf_plan,
+        Plan::Auto {
+            pool: Pool::default(),
+            tier_blocked: true,
+        }
+    );
+    let preview = row(&conf_worker, Some("5"), &conf_plan);
+    assert_eq!(preview["reason"], "data_tier_denied");
+    assert_eq!(preview["data_tier"], "confidential");
+
+    // Unbound `default` worker (mode: None, cross_provider: false) with data_tier = Confidential
+    // and Private Codex connected MUST fail closed (Plan::Auto { empty, tier_blocked: true }),
+    // never failing open to Developer(Why::NoAccounts).
+    let mut unbound_conf = saved("codex-acp");
+    unbound_conf.data_tier = Some(DataTier::Confidential);
+    let unbound_conf_plan = plan_of(&state, &Policy::on(), &unbound_conf).await;
+    assert_eq!(
+        unbound_conf_plan,
+        Plan::Auto {
+            pool: Pool::default(),
+            tier_blocked: true,
+        }
+    );
+    assert_eq!(
+        row(&unbound_conf, Some("6"), &unbound_conf_plan)["reason"],
+        "data_tier_denied"
+    );
+
+    // Owner with ONLY a Public Grok account and an unbound Private worker also fails closed
+    // (Plan::Auto { empty, tier_blocked: true }) rather than failing open to developer profile.
+    write_store(&state, &owner(), vec![grok.clone()]).await;
+    let only_grok_plan = plan_of(&state, &Policy::on(), &private_worker).await;
+    assert_eq!(
+        only_grok_plan,
+        Plan::Auto {
+            pool: Pool::default(),
+            tier_blocked: true,
+        }
+    );
+
+    // fence() fails closed if the live registration's effective_data_tier changed after planning.
+    let client = sandbox_fake::client(&state);
+    let mut reg_public = saved("codex-acp");
+    reg_public.data_tier = Some(DataTier::Public);
+    reg_public.save(client.clone(), NS).await.unwrap();
+    // Owner raises the live registration to Private while a launch planned against Public is in flight.
+    let read_reply = crate::work_accounts::Request::Read {
+        agent: agent().public_key(),
+        relay: RELAY.into(),
+    }
+    .run(client.clone(), NS, owner().public_key(), true)
+    .await;
+    let rev = read_reply["revision"].as_str().unwrap().to_owned();
+    let raise_reply = crate::work_accounts::Request::SetDataTier {
+        agent: agent().public_key(),
+        relay: RELAY.into(),
+        revision: rev,
+        data_tier: Some(DataTier::Private),
+    }
+    .run(client.clone(), NS, owner().public_key(), true)
+    .await;
+    assert_eq!(raise_reply["ok"], true, "{raise_reply}");
+    let fence_err = fence(&client, NS, &reg_public).await.unwrap_err();
+    assert_eq!(fence_err["code"], "work_account_store_failed");
 }

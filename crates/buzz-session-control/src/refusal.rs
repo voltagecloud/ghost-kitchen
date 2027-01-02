@@ -168,6 +168,8 @@ refusal_codes! {
     WorkAccountsPoolUnavailable => "work_accounts_pool_unavailable",
     /// A subscription serves only its owner's requests.
     WorkAccountOwnerOnly => "work_account_owner_only",
+    /// The work account is not cleared for the worker's data sensitivity tier.
+    WorkAccountDataTierDenied => "work_account_data_tier_denied",
     /// Claude subscription routing is disabled on this manager.
     WorkAccountClaudeDisabled => "work_account_claude_disabled",
     /// ChatGPT subscription sign-in is disabled on this manager.

@@ -546,3 +546,29 @@ fn daemon_owner_edits_preserve_legacy_default() {
     }
     assert!(env == prior);
 }
+
+#[test]
+fn paseo_registration_deserializes_data_tier_without_unknown_field_error() {
+    let owner = nostr::Keys::parse(&"11".repeat(32)).unwrap().public_key();
+    let agent = nostr::Keys::parse(&"22".repeat(32)).unwrap().public_key();
+    let raw = json!({
+        "version": 2,
+        "owner": owner,
+        "agent": agent,
+        "relay": RELAY_ENDPOINT,
+        "payload": {
+            "launch": {
+                "command": "grok",
+                "args": ["agent", "stdio"],
+                "env": {},
+                "policy_env": {}
+            }
+        },
+        "data_tier": "public"
+    });
+    let parsed: PaseoRegistration = serde_json::from_value(raw).unwrap();
+    assert_eq!(
+        parsed.data_tier,
+        Some(buzz_session_control::work_accounts::DataTier::Public)
+    );
+}

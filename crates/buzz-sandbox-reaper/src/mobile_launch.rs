@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::manager::refusal;
-use buzz_session_control::work_accounts::{routes_valid, Entry, ListPolicy};
+use buzz_session_control::work_accounts::{routes_valid, DataTier, Entry, ListPolicy};
 
 pub(crate) const DATA_KEY: &str = "launch.json";
 pub(crate) const LABEL: &str = "buzz.voltage.cloud/mobile-launch";
@@ -137,6 +137,10 @@ pub(crate) struct Registration {
     /// against the owner's `ModelPolicy` on routed launches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) level: Option<String>,
+    /// Required data sensitivity tier (`public`, `private`, or `confidential`).
+    /// When absent, defaults fail-closed to `DataTier::Private`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) data_tier: Option<DataTier>,
     /// The worker's setting: [`Self::automatic`], or `off` from the
     /// registration Secret's annotation
     /// ([`crate::auto_routing::MODE_ANNOTATION`]). `off` means what an older
@@ -245,8 +249,14 @@ impl Registration {
             automatic: None,
             cross_provider: false,
             level: None,
+            data_tier: None,
             mode: None,
         })
+    }
+
+    /// Effective required data sensitivity tier for this worker (fail-closed `Private`).
+    pub(crate) fn effective_data_tier(&self) -> DataTier {
+        self.data_tier.unwrap_or_default()
     }
 
     /// Classify the registration's stored routing state, or `None` if its
@@ -368,6 +378,7 @@ impl Registration {
                 policy,
                 automatic,
                 level,
+                data_tier,
             } = match prior.as_ref().and_then(|s| s.data.as_ref()?.get(DATA_KEY)) {
                 Some(data) => prior_routes(&data.0).ok_or_else(store_failed)?,
                 None => PriorRegistration::default(),
@@ -383,6 +394,15 @@ impl Registration {
                 automatic: None,
                 cross_provider: false,
                 level: level.or_else(|| self.level.clone()),
+                // Only a first save may carry an initial data_tier. When a prior
+                // registration exists, its stored data_tier (including an owner's
+                // clear back to `None` / Private) always wins so an in-flight
+                // deploy carrying a stale `Some(Public)` can never resurrect it.
+                data_tier: if prior.is_some() {
+                    data_tier
+                } else {
+                    self.data_tier
+                },
                 mode: None,
             };
             saved.set_routes(routes, policy);
@@ -446,6 +466,8 @@ struct PriorRegistration {
     automatic: Option<crate::auto_routing::Setting>,
     #[serde(default)]
     level: Option<String>,
+    #[serde(default)]
+    data_tier: Option<DataTier>,
 }
 
 fn prior_routes(data: &[u8]) -> Option<PriorRegistration> {

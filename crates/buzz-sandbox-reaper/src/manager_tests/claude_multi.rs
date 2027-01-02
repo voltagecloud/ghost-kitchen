@@ -521,6 +521,7 @@ async fn gemini_limit_keeps_the_pin_when_the_worker_cannot_run_claude() {
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     });
     Store::write(
         client.clone(),

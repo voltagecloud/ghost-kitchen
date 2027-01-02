@@ -13,6 +13,7 @@ const common = new Map<string, string>([
   ["work_account_limit", "You already have the most work accounts the manager keeps. Revoke one you no longer use."],
   ["work_accounts_disabled", "Work account routing is not enabled on this Sandbox manager."],
   ["work_account_claude_disabled", "Claude subscription routing is not enabled on this Sandbox manager."],
+  ["work_account_data_tier_denied", "This work account is not cleared for this agent's data sensitivity tier. Raise the account's tier or lower the agent's tier in Ghost Kitchen Setup."],
   ["work_account_busy", "This Claude account's runner is in use. Sign in again when its thread ends."],
   ["work_account_signin_running", "A sign-in for this account is already open. Check it or cancel it first."],
   ["work_account_signin_browser", "A browser sign-in is open for this account. Select Use the browser instead, then Sign in to resume or cancel it."],

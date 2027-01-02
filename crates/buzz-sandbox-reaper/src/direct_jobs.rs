@@ -1336,6 +1336,7 @@ async fn handle_set_work_account_token(
                 revision: req.revision.unwrap_or(store.revision),
                 provider,
                 alias: req.alias,
+                max_data_tier: None,
             }
             .run(client.clone(), &developer.namespace, developer.owner, true)
             .await;

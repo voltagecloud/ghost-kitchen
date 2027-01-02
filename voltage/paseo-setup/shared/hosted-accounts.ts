@@ -11,6 +11,15 @@ export const hostedProviders = [["codex", "Codex"], ["claude", "Claude Code"], [
 export const hostedProvider = z.enum(["codex", "claude", "gemini", "grok"]);
 export type HostedProvider = z.infer<typeof hostedProvider>;
 export const providerLabel = (provider: string) => hostedProviders.find(([id]) => id === provider)?.[1] ?? provider;
+export const dataTiers = ["public", "private", "confidential"] as const;
+export const dataTier = z.enum(dataTiers);
+export type DataTier = z.infer<typeof dataTier>;
+export const dataTierLabels: Record<DataTier, string> = {
+  public: "Public repos only",
+  private: "Private repos",
+  confidential: "Confidential / TEE",
+};
+export const defaultAccountDataTier = (provider: string): DataTier => provider === "grok" ? "public" : "private";
 export const maxRoutes = 8;
 export const accountId = z.string().regex(/^wa_[a-z2-7]{26}$/);
 /** 1 to 48 characters, trimmed, without control or invisible format characters. */
@@ -98,6 +107,7 @@ export const hostedAccount = z.object({
   org: z.string().nullable(), status: accountStatus, cleanup_pending: z.boolean().optional(),
   token: z.boolean().optional(),
   token_expires_at: z.number().int().nonnegative().optional(),
+  max_data_tier: dataTier.optional(),
   exhausted_until: z.number().int().nonnegative().optional(),
   needs_signin: z.boolean().optional(),
 }).strict();
@@ -174,6 +184,7 @@ export const workerAccounts = z.object({
   policy: listPolicy.optional(), compatible_providers: z.array(hostedProvider).max(hostedProviders.length).optional(),
   pins: z.array(threadPin).max(20), pins_truncated: z.boolean(),
   level: levelName.optional(),
+  data_tier: dataTier.optional(),
 }).strict();
 export type WorkerAccounts = z.infer<typeof workerAccounts>;
 
@@ -210,9 +221,11 @@ const target = z.object({ targetRevision: z.string() });
 export const hostedList = defineRpc({ name: "setup.work-accounts.list", input: target, output: hostedAccounts });
 export const hostedRoster = defineRpc({ name: "setup.work-accounts.roster", input: target, output: rosterAccounts });
 export const hostedConnect = defineRpc({ name: "setup.work-accounts.connect",
-  input: target.extend({ revision, provider: hostedProvider, alias: accountAlias.optional() }), output: hostedAccounts });
+  input: target.extend({ revision, provider: hostedProvider, alias: accountAlias.optional(), max_data_tier: dataTier.optional() }), output: hostedAccounts });
 export const hostedRename = defineRpc({ name: "setup.work-accounts.rename",
   input: target.extend({ revision: revision.min(1), account: accountId, alias: accountAlias }), output: hostedAccounts });
+export const hostedSetAccountTier = defineRpc({ name: "setup.work-accounts.set-account-tier",
+  input: target.extend({ revision: revision.min(1), account: accountId, max_data_tier: dataTier.nullable() }), output: hostedAccounts });
 export const hostedDiscard = defineRpc({ name: "setup.work-accounts.discard",
   input: target.extend({ revision: revision.min(1), account: accountId }), output: hostedAccounts });
 export const hostedPool = defineRpc({ name: "setup.work-accounts.pool",
@@ -223,6 +236,8 @@ export const hostedSetModelPolicy = defineRpc({ name: "setup.work-accounts.set-m
 export const hostedProviderModels = defineRpc({ name: "setup.work-accounts.provider-models", input: target, output: providerModels });
 export const hostedSetLevel = defineRpc({ name: "setup.work-accounts.set-level",
   input: target.extend({ agent: publicKey, revision: revision.min(1), level: levelName.nullable() }), output: workerAccounts });
+export const hostedSetDataTier = defineRpc({ name: "setup.work-accounts.set-data-tier",
+  input: target.extend({ agent: publicKey, revision: revision.min(1), data_tier: dataTier.nullable() }), output: workerAccounts });
 /** Authorize the saved workspace token for worker launches with the owner key (legacy compat). */
 export const enableCodex = defineRpc({ name: "setup.work-accounts.enable-codex",
   input: target.extend({ revision: revision.min(1), account: accountId }).strict(), output: hostedAccounts });
@@ -276,6 +291,7 @@ export const routingRow = z.object({
   setting: routingSetting, uses: z.enum(["auto", "developer", "custom", "unknown"]), provider: hostedProvider.optional(),
   accounts: z.array(accountId).max(32), reason: z.string().regex(/^[a-z_]{1,40}$/).optional(), review: z.boolean(),
   level: levelName.optional(),
+  data_tier: dataTier.optional(),
 }).strict();
 export type RoutingRow = z.infer<typeof routingRow>;
 const defaultReply = { default: ownerDefault, default_revision: revision };

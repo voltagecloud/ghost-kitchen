@@ -7,12 +7,12 @@ use buzz_session_control::work_accounts::{
     authorize_url_for, is_account_id, is_alias, is_attempt, is_level_name, is_provider,
     is_revision, is_subscription_token, is_user_code, routes_valid, Account,
     AccountRevisionRequest, AssignRoutesRequest, ConnectAccountRequest, CredentialPresence,
-    EnrollGeminiRequest, Entry, ListAccountsRequest, ListPolicy, ModelPolicy, Pool,
-    ReadWorkerRequest, RenameAccountRequest, Route, RoutingPreviewRequest, SetCredentialsRequest,
-    SetDefaultRoutingRequest, SetLevelRequest, SetModelPolicyRequest, SetPoolRequest,
-    SetTokenRequest, SetWorkerModeRequest, SignInAccountRequest, SignInCancelRequest,
-    SignInCodeRequest, SignInRequest, WorkAccountAction, WorkerRoutingSetting, MAX_ACCOUNTS,
-    PROVIDERS,
+    DataTier, EnrollGeminiRequest, Entry, ListAccountsRequest, ListPolicy, ModelPolicy, Pool,
+    ReadWorkerRequest, RenameAccountRequest, Route, RoutingPreviewRequest, SetAccountTierRequest,
+    SetCredentialsRequest, SetDataTierRequest, SetDefaultRoutingRequest, SetLevelRequest,
+    SetModelPolicyRequest, SetPoolRequest, SetTokenRequest, SetWorkerModeRequest,
+    SignInAccountRequest, SignInCancelRequest, SignInCodeRequest, SignInRequest, WorkAccountAction,
+    WorkerRoutingSetting, MAX_ACCOUNTS, PROVIDERS,
 };
 
 /// Most differing thread pins one `show` carries, matching the manager.
@@ -78,7 +78,7 @@ async fn execute(
             .map_err(|_| invalid_input())?;
             roster(&call(payload).await?)
         }
-        ("connect" | "rename" | "revoke" | "discard" | "enable-codex", None) => {
+        ("connect" | "rename" | "set-account-tier" | "revoke" | "discard" | "enable-codex", None) => {
             let payload = account_request(action, &input()?)?;
             accounts(&call(payload).await?)
         }
@@ -92,6 +92,10 @@ async fn execute(
         }
         ("set-level", Some(agent)) => {
             let payload = level_request(&input()?, agent, &relay)?;
+            worker(&call(payload).await?, agent)
+        }
+        ("set-data-tier", Some(agent)) => {
+            let payload = data_tier_request(&input()?, agent, &relay)?;
             worker(&call(payload).await?, agent)
         }
         ("set-credentials", None) => {
@@ -138,7 +142,7 @@ async fn execute(
             Ok(json!({"worker": row}))
         }
         _ => Err(CliError::Usage(
-            "work-accounts list, roster, connect, rename, revoke, discard, pool, set-token, enable-codex, set-model-policy, set-credentials, routing, set-default, renew and signin take no --agent; show, assign, set-mode and set-level require one"
+            "work-accounts list, roster, connect, rename, set-account-tier, revoke, discard, pool, set-token, enable-codex, set-model-policy, set-credentials, routing, set-default, renew and signin take no --agent; show, assign, set-mode, set-level and set-data-tier require one"
                 .into(),
         )),
     }
@@ -166,6 +170,9 @@ fn account_request(action: &str, input: &str) -> Result<Value, CliError> {
         ),
         "rename" => WorkAccountAction::Rename(
             serde_json::from_str::<RenameAccountRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "set-account-tier" => WorkAccountAction::SetAccountTier(
+            serde_json::from_str::<SetAccountTierRequest>(input).map_err(|_| invalid_input())?,
         ),
         "revoke" => WorkAccountAction::Revoke(
             serde_json::from_str::<AccountRevisionRequest>(input).map_err(|_| invalid_input())?,
@@ -230,6 +237,24 @@ fn level_request(input: &str, agent: PublicKey, relay: &str) -> Result<Value, Cl
         relay: relay.to_owned(),
         revision: request.revision,
         level: request.level,
+    }))
+}
+
+/// The manager's `set_data_tier` payload for `{revision, data_tier}` on one worker.
+fn data_tier_request(input: &str, agent: PublicKey, relay: &str) -> Result<Value, CliError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SetDataTierInput {
+        revision: String,
+        #[serde(default)]
+        data_tier: Option<DataTier>,
+    }
+    let request: SetDataTierInput = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    encode_action(&WorkAccountAction::SetDataTier(SetDataTierRequest {
+        agent,
+        relay: relay.to_owned(),
+        revision: request.revision,
+        data_tier: request.data_tier,
     }))
 }
 
@@ -391,6 +416,8 @@ fn routing_row(row: &Value) -> Result<Value, CliError> {
         review: bool,
         #[serde(default)]
         level: Option<String>,
+        #[serde(default)]
+        data_tier: Option<DataTier>,
     }
     let row: Row = serde_json::from_value(row.clone()).map_err(|_| unavailable())?;
     let valid = !row.name.is_empty()
@@ -420,6 +447,9 @@ fn routing_row(row: &Value) -> Result<Value, CliError> {
     }
     if let Some(level) = row.level {
         output["level"] = level.into();
+    }
+    if let Some(data_tier) = row.data_tier {
+        output["data_tier"] = json!(data_tier);
     }
     Ok(output)
 }
@@ -745,6 +775,11 @@ fn worker(response: &Value, agent: PublicKey) -> Result<Value, CliError> {
             .filter(|l| is_level_name(l))
             .ok_or_else(unavailable)?;
         output["level"] = level.into();
+    }
+    if let Some(data_tier) = response.get("data_tier").filter(|v| !v.is_null()) {
+        let data_tier: DataTier =
+            serde_json::from_value(data_tier.clone()).map_err(|_| unavailable())?;
+        output["data_tier"] = json!(data_tier);
     }
     Ok(output)
 }

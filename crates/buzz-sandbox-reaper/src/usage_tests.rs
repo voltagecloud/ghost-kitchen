@@ -83,6 +83,7 @@ fn targets_are_the_ready_accounts() {
         codex_grant: None,
         token: None,
         token_expires_at: None,
+        max_data_tier: None,
     };
     let store = Store {
         accounts: vec![

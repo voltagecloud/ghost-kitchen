@@ -3,9 +3,9 @@ import { View } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import {
-  accountAlias, accountRoutes, hostedConnect, hostedDiscard, hostedList, hostedRoster, hostedProviders, hostedRename, hostedRevoke,
+  accountAlias, accountRoutes, dataTierLabels, dataTiers, defaultAccountDataTier, hostedConnect, hostedDiscard, hostedList, hostedRoster, hostedProviders, hostedRename, hostedRevoke, hostedSetAccountTier,
   maxRoutes, providerLabel, isAccountRoute, workerAssign, workerShow,
-  type AccountRoute, type HostedAccount, type HostedAccounts, type HostedProvider, type WorkerAccounts,
+  type AccountRoute, type DataTier, type HostedAccount, type HostedAccounts, type HostedProvider, type WorkerAccounts,
 } from "../shared/hosted-accounts";
 import { browserProviders, providerConnect, type ConnectReply } from "../shared/provider-connect";
 import { formatExpiryDate, ProviderConnect } from "./provider-connect";
@@ -109,6 +109,37 @@ function RenameAccount({ account, name, locked, save }: {
   </>;
 }
 
+function AccountDataTier({ account, name, locked, save }: {
+  account: HostedAccount; name: string; locked: boolean; save: (tier: DataTier | null) => void;
+}) {
+  const current = account.max_data_tier ?? "";
+  const [choice, setChoice] = useState<DataTier | "">(current);
+  useEffect(() => { setChoice(account.max_data_tier ?? ""); }, [account.max_data_tier]);
+  const defaultTier = defaultAccountDataTier(account.provider);
+  const effectiveLabel = dataTierLabels[choice || defaultTier];
+  return <>
+    <SettingsSelect<DataTier | "">
+      label={`Data tier clearance for ${name}`}
+      value={choice}
+      disabled={locked}
+      options={[
+        { value: "", label: `Provider default (${dataTierLabels[defaultTier]})` },
+        ...dataTiers.map(tier => ({ value: tier, label: dataTierLabels[tier] })),
+      ]}
+      onValueChange={setChoice}
+    />
+    <SettingsAction
+      label={`Clear ${name} up to ${effectiveLabel.toLowerCase()}.`}
+      actionLabel={`Save data tier for ${name}`}
+      disabled={locked || choice === current}
+      onPress={() => {
+        if (locked || choice === current) return;
+        save(choice || null);
+      }}
+    />
+  </>;
+}
+
 /** Shown with no ready subscription. It does not claim anything about those credentials. */
 export const noSubscriptionsHint =
   " Agents on the Developer profile can use model credentials you enroll separately. Whether those credentials are present or valid is not checked here, so this does not mean your agents are unusable.";
@@ -126,7 +157,7 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, l
   children?: (store: HostedAccounts, update: (next: HostedAccounts) => void) => React.ReactNode;
 }) {
   const list = useRpc(hostedList), connect = useRpc(hostedConnect);
-  const rename = useRpc(hostedRename), discard = useRpc(hostedDiscard), revoke = useRpc(hostedRevoke), signin = useRpc(providerConnect);
+  const rename = useRpc(hostedRename), setAccountTier = useRpc(hostedSetAccountTier), discard = useRpc(hostedDiscard), revoke = useRpc(hostedRevoke), signin = useRpc(providerConnect);
   const [store, setStore] = useState<HostedAccounts | null>(null);
   const [signingInIds, setSigningInIds] = useState<ReadonlySet<string>>(new Set());
   const [provider, setProvider] = useState<HostedProvider>("claude");
@@ -323,6 +354,19 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, l
             actionLabel={`Discard ${name}`}
             disabled={locked}
             onPress={() => executeDiscard(account)} />}
+          {account.status !== "revoked" && <AccountDataTier
+            account={account}
+            name={name}
+            locked={locked}
+            save={nextTier => void perform(async () => {
+              const result = await setAccountTier({ targetRevision, revision: store.revision, account: account.id, max_data_tier: nextTier });
+              if (active.current) {
+                setStore(result);
+                const resolved = nextTier ?? defaultAccountDataTier(account.provider);
+                setNotice({ message: `${name} cleared up to ${dataTierLabels[resolved].toLowerCase()}.`, error: false });
+                onAccountsChanged?.();
+              }
+            }, error => setNotice({ message: message(error, "Could not update the account data tier. Refresh accounts before retrying."), error: true }))} />}
           {account.status !== "revoked" && <RenameAccount
             account={account}
             name={name}

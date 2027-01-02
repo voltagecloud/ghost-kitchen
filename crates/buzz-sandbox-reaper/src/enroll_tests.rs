@@ -950,6 +950,7 @@ fn work_account(
         codex_grant: None,
         token: token.map(|token| serde_json::from_value(json!(token)).unwrap()),
         token_expires_at: None,
+        max_data_tier: None,
     }
 }
 

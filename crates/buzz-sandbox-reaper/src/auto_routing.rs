@@ -18,7 +18,7 @@
 //! no older manager rewrites or drops it.
 use std::collections::{BTreeMap, BTreeSet};
 
-use buzz_session_control::work_accounts::{Entry, Pool, PoolEntry, Status};
+use buzz_session_control::work_accounts::{DataTier, Entry, Pool, PoolEntry, Status};
 use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
@@ -165,10 +165,11 @@ pub(crate) enum Plan {
     Custom,
     /// The developer profile, as before routing.
     Developer(Why),
-    /// The owner's ready accounts that the worker's harness can switch to,
-    /// by pool tier ([`auto_pool`]). Empty when no connected account is
-    /// ready: the launch then fails.
-    Auto { pool: Pool },
+    /// The owner's ready accounts that the worker's harness can switch to and
+    /// that are cleared for the worker's data tier, by pool tier
+    /// ([`auto_pool`]). Empty when no connected account is ready and cleared:
+    /// the launch then fails.
+    Auto { pool: Pool, tier_blocked: bool },
 }
 
 /// A launch variable as the worker's harness sees it.
@@ -252,7 +253,9 @@ fn revoked(store: &Store, provider: Provider, cross_provider: bool) -> bool {
 
 /// Whether the owner has connected an account of a provider hosted workers
 /// can use: one that is ready or on hold. A pending account has never
-/// signed in; a revoked one was disconnected.
+/// signed in; a revoked one was disconnected. Kept independent of
+/// `required_tier` so connecting accounts never fails open to the developer
+/// profile when an account's tier clearance is below a worker's tier.
 fn connected(store: &Store) -> bool {
     store.accounts.iter().any(|account| {
         Provider::parse(&account.provider)
@@ -261,16 +264,31 @@ fn connected(store: &Store) -> bool {
     })
 }
 
+/// Whether the owner has at least one ready, non-expired, compatible account
+/// whose data tier clearance is too low for `required_tier`.
+fn has_ready_tier_blocked(store: &Store, compatible: &[Provider], required_tier: DataTier) -> bool {
+    let now = nostr::Timestamp::now().as_secs();
+    store.accounts.iter().any(|account| {
+        account.status == Status::Ready
+            && !account.is_token_expired(now)
+            && Provider::parse(&account.provider)
+                .is_some_and(|provider| compatible.contains(&provider))
+            && !account.allows_data_tier(required_tier)
+    })
+}
+
 /// The pool an automatic list selects from: the owner's pool tiers, or
 /// without a pool one tier of every account in connection order, keeping
-/// only ready accounts whose provider `compatible` names. Empty tiers are
+/// only ready accounts whose provider `compatible` names and whose
+/// effective `max_data_tier` clears `required_tier`. Empty tiers are
 /// dropped. Selection still skips exhausted and busy accounts at launch.
-pub(crate) fn auto_pool(store: &Store, compatible: &[Provider]) -> Pool {
+pub(crate) fn auto_pool(store: &Store, compatible: &[Provider], required_tier: DataTier) -> Pool {
     let now = nostr::Timestamp::now().as_secs();
     let usable = |id: &String| {
         store.get(id).is_some_and(|account| {
             account.status == Status::Ready
                 && !account.is_token_expired(now)
+                && account.allows_data_tier(required_tier)
                 && Provider::parse(&account.provider)
                     .is_some_and(|provider| compatible.contains(&provider))
         })
@@ -395,6 +413,8 @@ pub(crate) async fn plan(
         return Ok(Plan::Developer(why));
     }
     let explicit = saved.mode == Some(Setting::Auto);
+    let required_tier = saved.effective_data_tier();
+    let compatible = crate::routing::compatible_providers(saved);
     if !connected(store) {
         // Only an owner who never connected an account keeps the developer
         // profile. An explicit `auto`, a worker already bound for
@@ -404,6 +424,7 @@ pub(crate) async fn plan(
         if explicit || revoked(store, provider, saved.cross_provider) {
             return Ok(Plan::Auto {
                 pool: Pool::default(),
+                tier_blocked: false,
             });
         }
         return Ok(Plan::Developer(Why::NoAccounts));
@@ -411,9 +432,9 @@ pub(crate) async fn plan(
     if saved.mode.is_none() && cleared(client, namespace, saved).await? {
         return Ok(Plan::Developer(Why::Cleared));
     }
-    Ok(Plan::Auto {
-        pool: auto_pool(store, crate::routing::compatible_providers(saved)),
-    })
+    let pool = auto_pool(store, compatible, required_tier);
+    let tier_blocked = pool.is_empty() && has_ready_tier_blocked(store, compatible, required_tier);
+    Ok(Plan::Auto { pool, tier_blocked })
 }
 
 /// Why `saved` is set to the developer profile: `off` on another relay
@@ -442,6 +463,7 @@ pub(crate) enum Effective {
         routes: Vec<Entry>,
         pool: Pool,
         store: Store,
+        tier_blocked: bool,
     },
     /// The owner never connected an account. A
     /// new thread keeps the developer profile; a thread with an automatic
@@ -483,10 +505,11 @@ pub(crate) async fn effective(
         .map_err(|_| Refusal::Store.reply(None))?;
     Ok(
         match plan(client, namespace, policy, saved, &store, &mut defaults).await? {
-            Plan::Auto { pool } => Effective::Auto {
+            Plan::Auto { pool, tier_blocked } => Effective::Auto {
                 routes: auto_routes(&pool),
                 pool,
                 store,
+                tier_blocked,
             },
             Plan::Developer(Why::NoAccounts) => Effective::Disconnected(store),
             Plan::Developer(Why::WorkerOff | Why::OwnerOff) => Effective::Off,
@@ -533,6 +556,7 @@ pub(crate) async fn fence(
             || saved.owner != owner
             || saved.agent != agent
             || saved.relay != relay
+            || saved.effective_data_tier() != planned.effective_data_tier()
         {
             return Err(store_failed());
         }
@@ -617,12 +641,14 @@ pub(crate) async fn bind_new(
         )
     };
     let mut bound = snapshot()?;
+    bound.data_tier = registration.data_tier;
     bound.set_setting(Some(Setting::Default));
     // Only a create: a registration created concurrently keeps its
     // snapshot, its setting, and any owner change since.
     bound.create(client.clone(), namespace).await?;
     // That registration can be an unbound first save. Bind it as planned.
     let mut planned = snapshot()?;
+    planned.data_tier = registration.data_tier;
     planned.set_setting(None);
     fence(client, namespace, &planned).await.map(|_| ())
 }
@@ -802,6 +828,9 @@ pub(crate) fn row(saved: &Registration, revision: Option<&str>, plan: &Plan) -> 
     if let Some(level) = &saved.level {
         row["level"] = json!(level);
     }
+    if let Some(data_tier) = saved.data_tier {
+        row["data_tier"] = json!(data_tier);
+    }
     match plan {
         Plan::Custom => {
             let accounts: Vec<&str> = saved
@@ -823,12 +852,17 @@ pub(crate) fn row(saved: &Registration, revision: Option<&str>, plan: &Plan) -> 
         // An automatic row names no provider: its launches select across
         // providers, in pool order. A manager that routed only the
         // worker's own provider named it.
-        Plan::Auto { pool } => {
+        Plan::Auto { pool, tier_blocked } => {
             let accounts: Vec<&String> = pool.tiers.iter().flatten().collect();
             row["uses"] = "auto".into();
             row["accounts"] = json!(accounts);
             if accounts.is_empty() {
-                row["reason"] = "no_ready_account".into();
+                row["reason"] = if *tier_blocked {
+                    "data_tier_denied"
+                } else {
+                    "no_ready_account"
+                }
+                .into();
             }
         }
     }
