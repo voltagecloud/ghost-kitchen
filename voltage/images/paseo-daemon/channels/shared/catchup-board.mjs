@@ -2025,6 +2025,9 @@ export function groupCatchupCards(cards, groupBy) {
   return lanes;
 }
 
+/** Paseo sidebar name for the channel catch-up board. */
+export const BOARD_SIDEBAR_TITLE = "Channels";
+
 /**
  * @param {Record<CatchupBucket, number>} counts
  * @param {{ readyKnown?: boolean }} [options]
@@ -2035,5 +2038,5 @@ export function boardSidebarLabel(counts, { readyKnown = true } = {}) {
   if (counts.needs_you > 0) details.push(`${counts.needs_you} needs you`);
   if (counts.in_progress > 0) details.push(`${counts.in_progress} working`);
   if (readyKnown && counts.ready_to_check > 0) details.push(`${counts.ready_to_check} ready`);
-  return details.length > 0 ? `Board · ${details.join(" · ")}` : "Board";
+  return [BOARD_SIDEBAR_TITLE, ...details].join(" · ");
 }
