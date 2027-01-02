@@ -22,9 +22,9 @@ use crate::lifecycle::{
     annotation, is_checkpoint_key, owned_pod, sandbox_resource, EndedReason, Lifecycle,
     OperatingMode, BIND_TIMEOUT_SECS, CHANNEL, CHECKPOINT, CHECKPOINTING, CHECKPOINTING_DISABLED,
     CHECKPOINTING_ENABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON, GENERATION, INITIAL_POD,
-    LABEL_SWARM_ID, LIFECYCLE, LIFECYCLE_ENDING, OWNER, RECOVERED_FROM, RESTORE_CHECKPOINT,
-    RESTORE_CHECKPOINT_SOURCE, SANDBOX_BINDING_VERSION, SESSION, SWARM_ID, SWARM_OWNED_PATHS,
-    SWARM_PARENT_THREAD, SWARM_ROLE, SWARM_WORKER, THREAD,
+    JOB_SESSION, LABEL_SWARM_ID, LIFECYCLE, LIFECYCLE_ENDING, OWNER, RECOVERED_FROM,
+    RESTORE_CHECKPOINT, RESTORE_CHECKPOINT_SOURCE, SANDBOX_BINDING_VERSION, SESSION, SWARM_ID,
+    SWARM_OWNED_PATHS, SWARM_PARENT_THREAD, SWARM_ROLE, SWARM_WORKER, THREAD,
 };
 use crate::watch::Observation;
 use chrono::{DateTime, Utc};
@@ -168,7 +168,7 @@ impl Options {
         }
     }
 
-    fn recovery(&self) -> Option<Recovery> {
+    pub(crate) fn recovery(&self) -> Option<Recovery> {
         match self {
             Self::Thread { recovery, .. } | Self::DirectMessage { recovery, .. } => *recovery,
         }
@@ -907,10 +907,12 @@ async fn recover(
 ) -> Result<DynamicObject, ProviderError> {
     verify_identity(&tombstone, session.identity, session.scope, session.owner)?;
     let check_journal = |previous: &DynamicObject| {
-        if let Some(pin) = annotation(previous, JOURNAL_PIN) {
-            Journal::check_previous(pin, session.fingerprints.journal.as_ref())?;
-        }
-        Ok::<(), ProviderError>(())
+        Journal::verify_recovery_source(
+            annotation(previous, JOURNAL_PIN),
+            annotation(previous, CHECKPOINT),
+            annotation(previous, JOB_SESSION),
+            session.fingerprints.journal.as_ref(),
+        )
     };
     if Lifecycle::of(&tombstone) == Lifecycle::Live {
         if let Some(previous) = annotation(&tombstone, RECOVERED_FROM).map(str::to_string) {

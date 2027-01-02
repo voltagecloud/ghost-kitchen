@@ -21,8 +21,8 @@ use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use buzz_backend_kubernetes::lifecycle::{
-    annotation, sandbox_resource, CHANNEL, INITIAL_POD, JOB_SESSION, LABEL_MANAGED_BY, MANAGED_BY,
-    OWNER, THREAD,
+    annotation, is_checkpoint_key, sandbox_resource, CHANNEL, INITIAL_POD, JOB_SESSION,
+    LABEL_MANAGED_BY, MANAGED_BY, OWNER, THREAD,
 };
 use buzz_backend_kubernetes::provider::{self, stop_named, SandboxOptions, StopState, Target};
 use buzz_backend_kubernetes::wire::{Request as ProviderRequest, Response as ProviderResponse};
@@ -163,6 +163,17 @@ pub struct DirectJobStartRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub recovery: Option<DirectJobRecovery>,
+    #[serde(default)]
+    pub checkpoint_source: Option<DirectJobCheckpointSource>,
+}
+
+/// Verified prior-attempt source for direct checkpoint retry across attempts.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectJobCheckpointSource {
+    pub session: String,
+    pub attempt: String,
+    pub checkpoint_key: String,
 }
 
 /// Recovery mode for resuming an ended job Sandbox on the same thread.
@@ -790,15 +801,18 @@ async fn handle_start(
         ));
     }
 
-    let pin_key = if let Some((controller, _)) = &nostr_grant {
-        serde_json::to_vec(&(controller, agent, &req.job_events.scope))
-            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
-    } else if let Some((url, _)) = &ingest {
-        serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
-            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
-    } else {
-        unreachable!("checked above")
+    let pin_key_for_scope = |scope: &ScopeIds| -> Result<Vec<u8>, ApiError> {
+        if let Some((controller, _)) = &nostr_grant {
+            serde_json::to_vec(&(controller, agent, scope))
+                .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))
+        } else if let Some((url, _)) = &ingest {
+            serde_json::to_vec(&("http-ingest-v1", agent, scope, url.as_str()))
+                .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))
+        } else {
+            unreachable!("checked above")
+        }
     };
+    let pin_key = pin_key_for_scope(&req.job_events.scope)?;
     let pin = job_binding::journal_pin_with_key(
         &developer,
         &channel_str,
@@ -807,6 +821,72 @@ async fn handle_start(
         &pin_key,
     )
     .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    let prior_checkpoint = if let Some(source) = &req.checkpoint_source {
+        if !matches!(
+            req.recovery,
+            Some(DirectJobRecovery {
+                mode: DirectJobRecoveryMode::Checkpoint,
+                ..
+            })
+        ) {
+            return Err(ApiError::bad_request(
+                "invalid_checkpoint_source",
+                "checkpoint_source requires recovery.mode=\"checkpoint\"",
+            ));
+        }
+        if source.session == req.job_events.scope.session {
+            return Err(ApiError::bad_request(
+                "invalid_checkpoint_source",
+                "checkpoint_source.session must differ from job_events.scope.session",
+            ));
+        }
+        if !buzz_backend_kubernetes::is_immediate_next_attempt(
+            &source.attempt,
+            &req.job_events.scope.attempt,
+        ) {
+            return Err(ApiError::bad_request(
+                "invalid_checkpoint_source",
+                "checkpoint_source.attempt must immediately precede job_events.scope.attempt",
+            ));
+        }
+        if !is_checkpoint_key(&source.checkpoint_key) {
+            return Err(ApiError::bad_request(
+                "invalid_checkpoint_source",
+                "checkpoint_source.checkpoint_key is invalid",
+            ));
+        }
+        let prior_scope = ScopeIds {
+            kitchen: req.job_events.scope.kitchen.clone(),
+            run: req.job_events.scope.run.clone(),
+            session: source.session.clone(),
+            attempt: source.attempt.clone(),
+            project: req.job_events.scope.project.clone(),
+        };
+        prior_scope.validate().map_err(|_| {
+            ApiError::bad_request(
+                "invalid_checkpoint_source",
+                "checkpoint_source scope identifiers are invalid",
+            )
+        })?;
+        let prior_pin_key = pin_key_for_scope(&prior_scope)?;
+        let prior_pin = job_binding::journal_pin_with_key(
+            &developer,
+            &channel_str,
+            &thread_root_hex,
+            &relay_url,
+            &prior_pin_key,
+        )
+        .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+        Some((
+            prior_pin,
+            source.session.clone(),
+            source.attempt.clone(),
+            source.checkpoint_key.clone(),
+        ))
+    } else {
+        None
+    };
 
     let start = Start::direct_job(
         developer.owner,
@@ -852,6 +932,16 @@ async fn handle_start(
     target_env.insert("BUZZ_JOB_EVENT_SCOPE".into(), scope_json);
     target_env.insert("BUZZ_JOB_EVENT_SOCKET".into(), JOB_JOURNAL_SOCKET.into());
     target_env.insert("BUZZ_JOB_EVENT_JOURNAL".into(), pin);
+    if let Some((prior_pin, prior_session, prior_attempt, prior_checkpoint_key)) = prior_checkpoint
+    {
+        target_env.insert("BUZZ_JOB_EVENT_PRIOR_JOURNAL".into(), prior_pin);
+        target_env.insert("BUZZ_JOB_EVENT_PRIOR_SESSION".into(), prior_session);
+        target_env.insert("BUZZ_JOB_EVENT_PRIOR_ATTEMPT".into(), prior_attempt);
+        target_env.insert(
+            "BUZZ_JOB_EVENT_PRIOR_CHECKPOINT_KEY".into(),
+            prior_checkpoint_key,
+        );
+    }
     if req.job_events.isolated {
         target_env.insert("BUZZ_JOB_EVENT_ISOLATED".into(), "1".into());
     }
@@ -1309,19 +1399,19 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tower::ServiceExt;
 
-    struct TestFixture {
+    pub(super) struct TestFixture {
         _dir: tempfile::TempDir,
         token_file: PathBuf,
-        token: String,
-        state: sandbox_fake::Shared,
+        pub(super) token: String,
+        pub(super) state: sandbox_fake::Shared,
         manager: Arc<Manager>,
         owner: Keys,
         controller: Keys,
-        agent: Keys,
+        pub(super) agent: Keys,
     }
 
     impl TestFixture {
-        async fn new() -> Self {
+        pub(super) async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let token = "super-secret-direct-jobs-token-0123456789".to_owned();
             let token_file = dir.path().join("jobs.token");
@@ -1423,7 +1513,12 @@ mod tests {
             (status, json)
         }
 
-        async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+        pub(super) async fn post(
+            &self,
+            path: &str,
+            token: Option<&str>,
+            body: Value,
+        ) -> (StatusCode, Value) {
             let mut req = axum::http::Request::post(path)
                 .header(axum::http::header::CONTENT_TYPE, "application/json");
             if let Some(tok) = token {
@@ -1441,7 +1536,7 @@ mod tests {
         }
     }
 
-    fn decode_secret_val(value: &Value) -> String {
+    pub(super) fn decode_secret_val(value: &Value) -> String {
         let encoded = value.as_str().expect("base64 string");
         let raw: k8s_openapi::ByteString = serde_json::from_value(json!(encoded)).unwrap();
         String::from_utf8(raw.0).unwrap()
@@ -2806,3 +2901,7 @@ mod tests {
         assert!(data.get("BUZZ_ACP_CHECKPOINT_ON_STOP").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "direct_jobs_checkpoint_tests.rs"]
+mod checkpoint_tests;

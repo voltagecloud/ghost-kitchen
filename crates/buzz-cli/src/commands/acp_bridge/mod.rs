@@ -35,6 +35,9 @@ mod workspaces;
 mod tests;
 
 #[cfg(test)]
+mod checkpoint_retry_tests;
+
+#[cfg(test)]
 #[path = "relay_stream_tests.rs"]
 mod relay_stream_tests;
 
@@ -241,7 +244,7 @@ impl BridgeRelay for ClientRelay {
         mut prompt: prompt::Prompt,
         thread_root: Option<String>,
     ) -> Result<Event, CliError> {
-        let (_, clean_text) = strip_order_up_bind_marker(&prompt.text);
+        let (_, clean_text) = strip_order_up_launch_markers(&prompt.text);
         prompt.text = clean_text;
         if prompt.text.trim().is_empty() && !prompt.context.is_empty() {
             prompt.text = "User attached files.".into();
@@ -329,24 +332,22 @@ impl BridgeRelay for ClientRelay {
             .map_err(|error| CliError::Other(error.to_string()))
     }
 
+    async fn resolve_checkpoint_thread(
+        &self,
+        channel: uuid::Uuid,
+        nonce: &str,
+    ) -> Result<String, CliError> {
+        let (bind_url, agent) = self.order_up_job_bind_target()?;
+        resolve_order_up_checkpoint_thread(&bind_url, nonce, agent, channel).await
+    }
+
     async fn bind_job_thread(
         &self,
         channel: uuid::Uuid,
         thread_root: &str,
         nonce: &str,
     ) -> Result<(), CliError> {
-        let bind_url = std::env::var(ORDER_UP_JOB_BIND_URL_ENV)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CliError::Other(format!(
-                    "Order Up job-bind marker present but {ORDER_UP_JOB_BIND_URL_ENV} is unset"
-                ))
-            })?;
-        let agent = self.scope.agent.ok_or_else(|| {
-            CliError::Other("Order Up job-bind marker requires single-agent acp-bridge".into())
-        })?;
+        let (bind_url, agent) = self.order_up_job_bind_target()?;
         notify_order_up_job_bind(&bind_url, nonce, agent, channel, thread_root).await
     }
 
@@ -364,6 +365,24 @@ impl BridgeRelay for ClientRelay {
 
     async fn publish_ephemeral(&self, event: Event) -> Result<(), CliError> {
         self.client.publish_ephemeral_event(event).await.map(drop)
+    }
+}
+
+impl ClientRelay {
+    fn order_up_job_bind_target(&self) -> Result<(String, PublicKey), CliError> {
+        let bind_url = std::env::var(ORDER_UP_JOB_BIND_URL_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CliError::Other(format!(
+                    "Order Up job-bind marker present but {ORDER_UP_JOB_BIND_URL_ENV} is unset"
+                ))
+            })?;
+        let agent = self.scope.agent.ok_or_else(|| {
+            CliError::Other("Order Up job-bind marker requires single-agent acp-bridge".into())
+        })?;
+        Ok((bind_url, agent))
     }
 }
 
@@ -731,11 +750,43 @@ const ORDER_UP_JOB_BIND_TOKEN_ENV: &str = "ORDER_UP_JOB_BIND_TOKEN";
 const ORDER_UP_JOB_BIND_TOKEN_FILE_ENV: &str = "ORDER_UP_JOB_BIND_TOKEN_FILE";
 const ORDER_UP_BIND_MARKER_PREFIX: &str = "<!-- order-up-bind:";
 const ORDER_UP_BIND_MARKER_SUFFIX: &str = " -->";
+const ORDER_UP_CHECKPOINT_MARKER: &str = "<!-- order-up-checkpoint-v1 -->";
 // Allow the receiver to wait for a worker node, its storage driver and a journal.
 // Keep this above the hosted 210s bind budget plus the controller process timeout.
 const ORDER_UP_JOB_BIND_TIMEOUT: Duration = Duration::from_secs(240);
 /// Generous ceiling for the local Order Up bind bearer token file (16 KiB).
 const ORDER_UP_JOB_BIND_TOKEN_MAX_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OrderUpBindMarker {
+    pub(super) nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OrderUpLaunchMarker {
+    /// Ordinary hosted job launch (`<!-- order-up-bind:<32-hex> -->`).
+    Bind(OrderUpBindMarker),
+    /// Direct checkpoint retry (`<!-- order-up-bind:<32-hex> -->` followed by
+    /// `<!-- order-up-checkpoint-v1 -->`). The second line carries no routing
+    /// authority; the bridge must resolve the prior thread root from the local
+    /// Order Up bind endpoint before signing.
+    CheckpointRetry(OrderUpBindMarker),
+}
+
+impl OrderUpLaunchMarker {
+    pub(super) fn into_nonce(self) -> String {
+        match self {
+            Self::Bind(marker) | Self::CheckpointRetry(marker) => marker.nonce,
+        }
+    }
+}
+
+pub(super) fn is_lowercase_hex_64(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 static ORDER_UP_JOB_BIND_CLIENT: std::sync::LazyLock<Result<reqwest::Client, String>> =
     std::sync::LazyLock::new(|| {
@@ -748,8 +799,9 @@ static ORDER_UP_JOB_BIND_CLIENT: std::sync::LazyLock<Result<reqwest::Client, Str
     });
 
 /// Strip a leading single-use Order Up bind marker line (`<!-- order-up-bind:<32-hex> -->`)
-/// so the opaque correlation token never enters the channel message or agent prompt.
-fn strip_order_up_bind_marker(text: &str) -> (Option<String>, String) {
+/// and optional exact second line (`<!-- order-up-checkpoint-v1 -->`) so neither
+/// control line enters the channel message, agent prompt, or replay text.
+pub(super) fn strip_order_up_launch_markers(text: &str) -> (Option<OrderUpLaunchMarker>, String) {
     let Some(rest) = text.strip_prefix(ORDER_UP_BIND_MARKER_PREFIX) else {
         return (None, text.to_owned());
     };
@@ -767,18 +819,29 @@ fn strip_order_up_bind_marker(text: &str) -> (Option<String>, String) {
     {
         return (None, text.to_owned());
     }
-    (Some(nonce.to_owned()), remainder.to_owned())
+    let marker = OrderUpBindMarker {
+        nonce: nonce.to_owned(),
+    };
+    let (second_line, after_second) = match remainder.split_once('\n') {
+        Some((l, rem)) => (l.strip_suffix('\r').unwrap_or(l), rem),
+        None => (remainder.strip_suffix('\r').unwrap_or(remainder), ""),
+    };
+    if second_line == ORDER_UP_CHECKPOINT_MARKER {
+        return (
+            Some(OrderUpLaunchMarker::CheckpointRetry(marker)),
+            after_second.to_owned(),
+        );
+    }
+    (
+        Some(OrderUpLaunchMarker::Bind(marker)),
+        remainder.to_owned(),
+    )
 }
 
-/// Notify the sibling Order Up controller over pod-local loopback before
-/// publishing a signed mention event so `Op::JobBind` completes first.
-async fn notify_order_up_job_bind(
+async fn post_order_up_job_bind(
     raw_url: &str,
-    nonce: &str,
-    agent: PublicKey,
-    channel: Uuid,
-    thread_root: &str,
-) -> Result<(), CliError> {
+    body: &serde_json::Value,
+) -> Result<(reqwest::StatusCode, serde_json::Value), CliError> {
     let parsed = url::Url::parse(raw_url)
         .map_err(|_| CliError::Other("invalid ORDER_UP_JOB_BIND_URL".into()))?;
     let is_loopback = match parsed.host() {
@@ -802,16 +865,10 @@ async fn notify_order_up_job_bind(
     let client = ORDER_UP_JOB_BIND_CLIENT
         .as_ref()
         .map_err(|err| CliError::Other(err.clone()))?;
-    let body = json!({
-        "nonce": nonce,
-        "agent": agent.to_hex(),
-        "channel_id": channel.to_string(),
-        "thread_root": thread_root,
-    });
     let mut req = client
         .post(parsed)
         .header("x-order-up-local", "1")
-        .json(&body);
+        .json(body);
     let bind_token = if let Ok(path) = std::env::var(ORDER_UP_JOB_BIND_TOKEN_FILE_ENV) {
         let trimmed_path = path.trim().to_owned();
         if trimmed_path.is_empty() {
@@ -861,6 +918,84 @@ async fn notify_order_up_job_bind(
         .map_err(|err| CliError::Other(format!("calling Order Up job-bind callback: {err}")))?;
     let status = resp.status();
     let payload: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    Ok((status, payload))
+}
+
+/// Resolve the prior attempt's thread root from the sibling Order Up controller
+/// before signing a direct checkpoint retry reply. Does not consume the nonce
+/// or start any job.
+async fn resolve_order_up_checkpoint_thread(
+    raw_url: &str,
+    nonce: &str,
+    agent: PublicKey,
+    channel: Uuid,
+) -> Result<String, CliError> {
+    let agent_hex = agent.to_hex();
+    let channel_str = channel.to_string();
+    let body = json!({
+        "op": "resolve_checkpoint",
+        "nonce": nonce,
+        "agent": agent_hex,
+        "channel_id": channel_str,
+    });
+    let (status, payload) = post_order_up_job_bind(raw_url, &body).await?;
+    if status != reqwest::StatusCode::OK
+        || payload
+            .get("ok")
+            .is_some_and(|ok| ok.as_bool() != Some(true))
+    {
+        let reason = payload
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("checkpoint thread resolution refused");
+        return Err(CliError::Other(format!(
+            "Order Up checkpoint resolution failed (HTTP {}): {reason}",
+            status.as_u16()
+        )));
+    }
+    if let Some(resp_agent) = payload.get("agent").and_then(serde_json::Value::as_str) {
+        if resp_agent != agent_hex {
+            return Err(CliError::Other(
+                "Order Up checkpoint resolution returned mismatched agent".into(),
+            ));
+        }
+    }
+    if let Some(resp_channel) = payload
+        .get("channel_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        if resp_channel != channel_str {
+            return Err(CliError::Other(
+                "Order Up checkpoint resolution returned mismatched channel_id".into(),
+            ));
+        }
+    }
+    let thread_root = payload
+        .get("thread_root")
+        .and_then(serde_json::Value::as_str)
+        .filter(|root| is_lowercase_hex_64(root))
+        .ok_or_else(|| {
+            CliError::Other("Order Up checkpoint resolution returned invalid thread_root".into())
+        })?;
+    Ok(thread_root.to_owned())
+}
+
+/// Notify the sibling Order Up controller over pod-local loopback before
+/// publishing a signed mention event so `Op::JobBind` completes first.
+async fn notify_order_up_job_bind(
+    raw_url: &str,
+    nonce: &str,
+    agent: PublicKey,
+    channel: Uuid,
+    thread_root: &str,
+) -> Result<(), CliError> {
+    let body = json!({
+        "nonce": nonce,
+        "agent": agent.to_hex(),
+        "channel_id": channel.to_string(),
+        "thread_root": thread_root,
+    });
+    let (status, payload) = post_order_up_job_bind(raw_url, &body).await?;
     if status != reqwest::StatusCode::OK
         || payload.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
     {
@@ -887,17 +1022,25 @@ mod job_bind_tests {
     fn strip_order_up_bind_marker_accepts_only_exact_hex32_prefix() {
         let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         let (found, rest) =
-            strip_order_up_bind_marker(&format!("<!-- order-up-bind:{nonce} -->\nHello task"));
-        assert_eq!(found.as_deref(), Some(nonce));
+            strip_order_up_launch_markers(&format!("<!-- order-up-bind:{nonce} -->\nHello task"));
+        assert_eq!(
+            found,
+            Some(OrderUpLaunchMarker::Bind(OrderUpBindMarker {
+                nonce: nonce.into()
+            }))
+        );
         assert_eq!(rest, "Hello task");
 
         // Non-hex or wrong length stays untouched.
         let bad = "<!-- order-up-bind:not-hex -->\nHello";
-        assert_eq!(strip_order_up_bind_marker(bad), (None, bad.to_owned()));
+        assert_eq!(strip_order_up_launch_markers(bad), (None, bad.to_owned()));
 
         // Ordinary human message stays untouched.
         let plain = "Just a normal prompt";
-        assert_eq!(strip_order_up_bind_marker(plain), (None, plain.to_owned()));
+        assert_eq!(
+            strip_order_up_launch_markers(plain),
+            (None, plain.to_owned())
+        );
     }
 
     #[tokio::test]
