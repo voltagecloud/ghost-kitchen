@@ -262,13 +262,20 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
   let tree = null;
   try {
     // 1. Mount Sidebar + Screen together: sidebar syncs live with check, reopen, and reload.
+    assert.equal(sidebarItems.get("buzz-board").title, "Channels");
+    assert.equal(screens.get("buzz-board").title, "Board");
+    const opened = [];
+    const openScreen = (target) => opened.push(target);
     const Sidebar = sidebarItems.get(BOARD_SCREEN).Component;
     const Screen = screens.get(BOARD_SCREEN).Component;
     await act(async () => {
-      sideTree = create(React.createElement(Sidebar, { openScreen: () => {}, currentScreen: null, theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" } }));
+      sideTree = create(React.createElement(Sidebar, { openScreen, currentScreen: null, theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" } }));
       tree = create(React.createElement(Screen, { theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" }, navigation: { openAgent: () => {} }, params: {} }));
     });
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 ready");
+    const row = sideTree.root.findByType("SidebarRow");
+    assert.equal(row.props.label, "Channels · 1 needs you · 1 ready");
+    row.props.onPress();
+    assert.deepEqual(opened, [{ screenId: "buzz-board" }]);
 
     const fullText = textContent(tree.toJSON());
     assert.match(fullText, /Forger/);
@@ -295,7 +302,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
     assert.equal(checkCall?.input.channel, opsChannel);
     assert.equal(checkCall?.input.root, hex(2));
     assert.match(textContent(tree.toJSON()), /Done 1/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Channels · 1 needs you");
 
     // Switch to Done pill and click Reopen -> sidebar immediately reflects `1 ready` again!
     const doneTab = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel?.startsWith("Done,"));
@@ -303,7 +310,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
     const reopenBtn = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Move Board deck memo back to Ready to check");
     assert.ok(reopenBtn);
     await act(async () => { await reopenBtn.props.onPress(); });
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 ready");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Channels · 1 needs you · 1 ready");
 
     // Switch to Catch up + By persona cleanly.
     const catchupTab = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel?.startsWith("Catch up,"));
@@ -320,7 +327,7 @@ test("phone layout renders filter pills with >=44px targets, personas, live side
     const afterFail = textContent(tree.toJSON());
     assert.match(afterFail, /Disk read-only/);
     assert.match(afterFail, /Check 1/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 ready");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Channels · 1 needs you · 1 ready");
   } finally {
     if (sideTree) await act(async () => { sideTree.unmount(); });
     if (tree) await act(async () => { tree.unmount(); });
@@ -652,7 +659,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
       tree = create(React.createElement(Screen, { theme, host: { id: "h1", label: "host" }, layout: { compact: true, platform: "ios" }, navigation: { openAgent: () => { if (navShouldThrow) throw new Error("Navigation crashed"); } }, params: {} }));
     });
     // Before initial catchup.state resolves, sidebar omits unverified `check` count!
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Channels");
 
     // Start overlapping checks on Card A and Card B while initialPoll is still in flight.
     const btnA = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Mark Card A checked");
@@ -673,7 +680,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
     const btnA2 = tree.root.findAllByType("Pressable").find((p) => p.props.accessibilityLabel === "Mark Card A checked");
     await act(async () => { btnA2.props.onPress(); await Promise.resolve(); });
     assert.match(textContent(tree.toJSON()), /Done 1/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Channels");
 
     // Stale initialPoll resolves (carrying only B persisted before A was checked):
     // fenced out so it cannot overwrite A, AND triggers retryPoll because full state wasn't loaded yet!
@@ -697,7 +704,7 @@ test("deferred RPC concurrency, failed thread.open deferral, honest empty feed s
     });
     assert.match(textContent(tree.toJSON()), /Check 0/);
     assert.match(textContent(tree.toJSON()), /Done 2/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Channels");
   } finally {
     if (sideTree) await act(async () => { sideTree.unmount(); });
     if (tree) await act(async () => { tree.unmount(); });
@@ -1625,7 +1632,7 @@ test("authenticated linkedRuns consumer enforces viewer isolation, revocation, a
     assert.match(rendered, /1 needs you · 1 working · 0 done today/);
     assert.match(rendered, /Approve staging DB migration\?/);
     assert.doesNotMatch(rendered, /SECRET_OTHER_VIEWER_QUESTION/);
-    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Board · 1 needs you · 1 working");
+    assert.equal(sideTree.root.findByType("SidebarRow").props.label, "Channels · 1 needs you · 1 working");
 
     // Clicking "Open run ↗" on Card A re-authorizes via linkedRuns before calling openExternalUrl!
     const openRunBtn = tree.root
@@ -2635,7 +2642,7 @@ test("Engineering drill-down renders Order Up Expediter status without polluting
     return { screens, sidebarItems, stop };
   };
 
-  // 1. Healthy shadow mode renders mode, scope boundary, and aggregate counts while sidebar stays clean ("Board").
+  // 1. Healthy shadow mode renders mode, scope boundary, and aggregate counts while sidebar stays clean ("Channels").
   const shadow = makeHarness({
     mode: "shadow",
     corrupt: false,
@@ -2665,7 +2672,7 @@ test("Engineering drill-down renders Order Up Expediter status without polluting
       );
     });
     const sidebarRow = sidebarTree.root.findByType("SidebarRow");
-    assert.equal(sidebarRow.props.label, "Board", "Order Up Expediter must not pollute workspace sidebar counts");
+    assert.equal(sidebarRow.props.label, "Channels", "Order Up Expediter must not pollute workspace sidebar counts");
 
     const engToggle = tree.root
       .findAllByType("Pressable")

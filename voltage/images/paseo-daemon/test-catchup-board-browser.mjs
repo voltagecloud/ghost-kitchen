@@ -721,6 +721,7 @@ test("desktop (1280x800): 4-column swim lanes, keyboard nav, persona grouping, c
     const { page } = session;
     await session.mount(false);
     await page.getByRole("heading", { name: "Board", exact: true }).waitFor();
+    await inViewport(page, page.getByRole("button", { name: /^Channels(?: · |$)/ }));
     await page.getByText("Q3 vendor renewal checklist").waitFor();
 
     // 1. Zero horizontal overflow on 1280px desktop.
@@ -894,6 +895,7 @@ test("phone (390x844, touch): >=44px tap targets, zero overflow, persona groupin
     const { page } = session;
     await session.mount(true);
     await page.getByRole("heading", { name: "Board", exact: true }).waitFor();
+    await inViewport(page, page.getByRole("button", { name: /^Channels(?: · |$)/ }));
     await page.getByRole("tab", { name: /^Catch up,/ }).waitFor();
 
     // 1. Non-software host (`orderUp: null`): Engineering toggle is absent.
