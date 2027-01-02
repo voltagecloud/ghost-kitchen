@@ -757,6 +757,7 @@ async fn handle_start(
     };
 
     let now = Timestamp::now().as_secs();
+    let mut grant_expires_at: Option<u64> = None;
     let nostr_grant = match (&req.job_events.owner, &req.job_events.grant) {
         (Some(owner_hex), Some(grant_tag)) => {
             let controller = PublicKey::from_hex(owner_hex).map_err(|_| {
@@ -771,7 +772,8 @@ async fn handle_start(
                 now,
             )
             .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
-            Some((controller, grant_tag.clone(), grant.expires_at))
+            grant_expires_at = Some(grant.expires_at);
+            Some((controller, grant_tag.clone()))
         }
         (None, None) => None,
         _ => {
@@ -788,6 +790,49 @@ async fn handle_start(
             "job_events must specify either (owner, grant) or (ingest_url, ingest_token)",
         ));
     }
+
+    let pin_key = if let Some((controller, _)) = &nostr_grant {
+        serde_json::to_vec(&(controller, agent, &req.job_events.scope))
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+    } else if let Some((url, _)) = &ingest {
+        serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+    } else {
+        unreachable!("checked above")
+    };
+    let pin = job_binding::journal_pin_with_key(
+        &developer,
+        &channel_str,
+        &thread_root_hex,
+        &relay_url,
+        &pin_key,
+    )
+    .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    let start = Start::direct_job(
+        developer.owner,
+        agent,
+        &relay_url,
+        &channel_str,
+        &thread_root_hex,
+        now,
+    )
+    .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    let mut launch = start
+        .request(
+            state.manager.client().clone(),
+            &developer.namespace,
+            state.manager.routing(),
+        )
+        .await
+        .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    // Strip all untrusted BUZZ_JOB_EVENT_* and reserved keys before merging into launch env.
+    merge_request_env(&mut launch.request, strip_untrusted_env(&req.env));
+
+    let scope_json = serde_json::to_string(&req.job_events.scope)
+        .map_err(|_| ApiError::bad_request("invalid_scope", "could not encode job scope"))?;
 
     if req.job_events.workflow_draft.is_some() && req.job_events.workflow_proposal.is_some() {
         return Err(ApiError::bad_request(
@@ -830,7 +875,7 @@ async fn handle_start(
                 thread_root,
                 scope: &req.job_events.scope,
                 repository: repo,
-                max_expires: nostr_grant.as_ref().map(|(_, _, exp)| *exp),
+                max_expires: grant_expires_at,
                 now,
             },
         )
@@ -887,7 +932,7 @@ async fn handle_start(
                 thread_root,
                 scope: &req.job_events.scope,
                 repository: repo,
-                max_expires: nostr_grant.as_ref().map(|(_, _, exp)| *exp),
+                max_expires: grant_expires_at,
                 now,
             },
         )
@@ -900,58 +945,73 @@ async fn handle_start(
     let is_workflow_proposal_only =
         matches!(workflow_mode, DirectJobWorkflowMode::WorkflowProposal(_));
 
-    let pin_key = match (&nostr_grant, &ingest, &workflow_mode) {
-        (Some((controller, _, _)), _, DirectJobWorkflowMode::Standard) => {
-            serde_json::to_vec(&(controller, agent, &req.job_events.scope))
-                .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
-        }
-        (Some((controller, _, _)), _, DirectJobWorkflowMode::WorkflowDraft(verified)) => {
+    let pin = match (&nostr_grant, &ingest, &workflow_mode) {
+        (_, _, DirectJobWorkflowMode::Standard) => pin,
+        (Some((controller, _)), _, DirectJobWorkflowMode::WorkflowDraft(verified)) => {
             let raw_wf = verified.normalized().to_env_json().map_err(|_| {
                 ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
             })?;
-            serde_json::to_vec(&(
+            let wf_key = serde_json::to_vec(&(
                 "grant-wf-v1",
                 controller,
                 agent,
                 &req.job_events.scope,
                 raw_wf.as_str(),
             ))
-            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?;
+            job_binding::journal_pin_with_key(
+                &developer,
+                &channel_str,
+                &thread_root_hex,
+                &relay_url,
+                &wf_key,
+            )
+            .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?
         }
-        (Some((controller, _, _)), _, DirectJobWorkflowMode::WorkflowProposal(validated)) => {
+        (Some((controller, _)), _, DirectJobWorkflowMode::WorkflowProposal(validated)) => {
             let raw_prop = validated.normalized().to_env_json().map_err(|_| {
                 ApiError::bad_request(
                     "invalid_workflow_proposal",
                     "could not encode workflow proposal",
                 )
             })?;
-            serde_json::to_vec(&(
+            let wf_key = serde_json::to_vec(&(
                 "grant-wf-proposal-v1",
                 controller,
                 agent,
                 &req.job_events.scope,
                 raw_prop.as_str(),
             ))
-            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
-        }
-        (None, Some((url, _)), DirectJobWorkflowMode::Standard) => {
-            serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
-                .map_err(|_| {
-                    ApiError::bad_request("job_bind_invalid", "invalid job ingest scope")
-                })?
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?;
+            job_binding::journal_pin_with_key(
+                &developer,
+                &channel_str,
+                &thread_root_hex,
+                &relay_url,
+                &wf_key,
+            )
+            .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?
         }
         (None, Some((url, _)), DirectJobWorkflowMode::WorkflowDraft(verified)) => {
             let raw_wf = verified.normalized().to_env_json().map_err(|_| {
                 ApiError::bad_request("invalid_workflow_draft", "could not encode workflow draft")
             })?;
-            serde_json::to_vec(&(
+            let wf_key = serde_json::to_vec(&(
                 "http-ingest-wf-v1",
                 agent,
                 &req.job_events.scope,
                 url.as_str(),
                 raw_wf.as_str(),
             ))
-            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?;
+            job_binding::journal_pin_with_key(
+                &developer,
+                &channel_str,
+                &thread_root_hex,
+                &relay_url,
+                &wf_key,
+            )
+            .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?
         }
         (None, Some((url, _)), DirectJobWorkflowMode::WorkflowProposal(validated)) => {
             let raw_prop = validated.normalized().to_env_json().map_err(|_| {
@@ -960,50 +1020,25 @@ async fn handle_start(
                     "could not encode workflow proposal",
                 )
             })?;
-            serde_json::to_vec(&(
+            let wf_key = serde_json::to_vec(&(
                 "http-ingest-wf-proposal-v1",
                 agent,
                 &req.job_events.scope,
                 url.as_str(),
                 raw_prop.as_str(),
             ))
-            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?;
+            job_binding::journal_pin_with_key(
+                &developer,
+                &channel_str,
+                &thread_root_hex,
+                &relay_url,
+                &wf_key,
+            )
+            .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?
         }
         (None, None, _) => unreachable!("checked above"),
     };
-    let pin = job_binding::journal_pin_with_key(
-        &developer,
-        &channel_str,
-        &thread_root_hex,
-        &relay_url,
-        &pin_key,
-    )
-    .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
-
-    let start = Start::direct_job(
-        developer.owner,
-        agent,
-        &relay_url,
-        &channel_str,
-        &thread_root_hex,
-        now,
-    )
-    .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
-
-    let mut launch = start
-        .request(
-            state.manager.client().clone(),
-            &developer.namespace,
-            state.manager.routing(),
-        )
-        .await
-        .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
-
-    // Strip all untrusted BUZZ_JOB_EVENT_* and reserved keys before merging into launch env.
-    merge_request_env(&mut launch.request, strip_untrusted_env(&req.env));
-
-    let scope_json = serde_json::to_string(&req.job_events.scope)
-        .map_err(|_| ApiError::bad_request("invalid_scope", "could not encode job scope"))?;
 
     let mut target_env = state.manager.shared_env(&developer);
     if !req.job_events.read_only {
@@ -1028,6 +1063,12 @@ async fn handle_start(
     }
     match workflow_mode {
         DirectJobWorkflowMode::WorkflowDraft(verified) => {
+            if target_env.contains_key("BUZZ_JOB_EVENT_PRIOR_JOURNAL") {
+                return Err(ApiError::bad_request(
+                    "invalid_workflow_draft",
+                    "workflow draft cannot be combined with checkpoint_source",
+                ));
+            }
             let client = state.manager.client().clone();
             let ns = developer.namespace.clone();
             let consumed = verified
@@ -1043,6 +1084,12 @@ async fn handle_start(
             target_env.insert(JOB_WORKFLOW_DRAFT_ENV.into(), env_json);
         }
         DirectJobWorkflowMode::WorkflowProposal(validated) => {
+            if target_env.contains_key("BUZZ_JOB_EVENT_PRIOR_JOURNAL") {
+                return Err(ApiError::bad_request(
+                    "invalid_workflow_proposal",
+                    "workflow proposal cannot be combined with checkpoint_source",
+                ));
+            }
             let env_json = validated.into_env_json().map_err(|_| {
                 ApiError::bad_request(
                     "invalid_workflow_proposal",
@@ -1068,7 +1115,7 @@ async fn handle_start(
     if let Some(repo) = repository {
         target_env.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), repo);
     }
-    if let Some((controller, grant_tag, _)) = nostr_grant {
+    if let Some((controller, grant_tag)) = nostr_grant {
         let grant_json = serde_json::to_string(&grant_tag)
             .map_err(|_| ApiError::bad_request("job_bind_invalid", "could not encode job grant"))?;
         target_env.insert("BUZZ_JOB_EVENT_OWNER".into(), controller.to_hex());

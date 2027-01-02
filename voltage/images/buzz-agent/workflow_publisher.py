@@ -43,6 +43,14 @@ import time
 VERSION_V2 = 2
 PURPOSE_V2 = 'buzz:workflow-draft:v2'
 MERGE_MODE = 'human_manual'
+PROPOSAL_STATUS_PROPOSED = 'proposed'
+PROPOSAL_STATUS_REVIEW_ONLY = 'review_only'
+PROPOSAL_ALLOWED_STATUSES = frozenset({
+    PROPOSAL_STATUS_PROPOSED,
+    PROPOSAL_STATUS_REVIEW_ONLY,
+})
+REVIEW_ONLY_REASON = 'publication_policy_denied'
+REVIEW_ONLY_SUBDIR = 'review-only'
 MAX_PATCH_BYTES = 16 * 1024 * 1024
 MAX_WORKFLOW_BYTES = 256 * 1024
 MAX_WORKER_PROPOSAL_JSON_BYTES = 64 * 1024
@@ -524,7 +532,7 @@ def review_workflow_yaml(path: str, base_text: str, candidate_text: str) -> dict
     }
 
 
-def verify_candidate_diff(
+def _validate_candidate_diff_structure(
     git_fn,
     *,
     base_oid: str,
@@ -532,15 +540,15 @@ def verify_candidate_diff(
     approved_workflows: frozenset[str],
     approved_ci_tests: frozenset[str],
     expected_paths: list[str] | None = None,
-) -> tuple[list[str], list[dict]]:
-    """Independently verify the entire base-to-candidate tree diff and run workflow review.
+) -> tuple[list[str], list[tuple[str, str, str]]]:
+    """Validate structural authorization of the base-to-candidate diff without running publication policy.
 
     Fails closed on:
       - empty diff
       - renames, copies, deletions, mode changes, symlinks, submodules, special files
       - case-insensitive path collisions in .github / .github/workflows / changed paths
       - unapproved paths or mixed approved + unapproved paths
-      - any workflow safety violation
+      - new (non-existing) workflow creation, oversized workflow blobs, or non-UTF-8 workflow content
     """
     raw = git_fn('diff-tree', '--no-renames', '--raw', '-r', '-z', base_oid, candidate_tree)
     tokens = raw.split(b'\0')
@@ -644,7 +652,7 @@ def verify_candidate_diff(
                 )
             wf_lower_map[low] = name
 
-    reviews: list[dict] = []
+    workflow_blobs: list[tuple[str, str, str]] = []
     for path, _old_mode, _new_mode, old_oid, new_oid, status in entries:
         if path in approved_workflows:
             # Support approved *existing* workflows only (no unapproved new workflow creation).
@@ -659,11 +667,92 @@ def verify_candidate_diff(
                     FailureCategory.INVALID_PROPOSAL,
                     f'workflow {path} is empty or exceeds size limit',
                 )
-            base_blob = git_fn('cat-file', 'blob', old_oid).decode('utf-8')
-            cand_blob = git_fn('cat-file', 'blob', new_oid).decode('utf-8')
-            reviews.append(review_workflow_yaml(path, base_blob, cand_blob))
+            try:
+                base_blob = git_fn('cat-file', 'blob', old_oid).decode('utf-8')
+                cand_blob = git_fn('cat-file', 'blob', new_oid).decode('utf-8')
+            except UnicodeDecodeError:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    f'workflow {path} must be valid UTF-8',
+                ) from None
+            workflow_blobs.append((path, base_blob, cand_blob))
 
+    return sorted_paths, workflow_blobs
+
+
+def verify_candidate_diff(
+    git_fn,
+    *,
+    base_oid: str,
+    candidate_tree: str,
+    approved_workflows: frozenset[str],
+    approved_ci_tests: frozenset[str],
+    expected_paths: list[str] | None = None,
+) -> tuple[list[str], list[dict]]:
+    """Independently verify the entire base-to-candidate tree diff and run strict publication review.
+
+    Fails closed on any structural violation OR any static YAML publication policy violation.
+    """
+    sorted_paths, workflow_blobs = _validate_candidate_diff_structure(
+        git_fn,
+        base_oid=base_oid,
+        candidate_tree=candidate_tree,
+        approved_workflows=approved_workflows,
+        approved_ci_tests=approved_ci_tests,
+        expected_paths=expected_paths,
+    )
+    reviews = [
+        review_workflow_yaml(path, base_blob, cand_blob)
+        for path, base_blob, cand_blob in workflow_blobs
+    ]
     return sorted_paths, reviews
+
+
+def evaluate_candidate_proposal(
+    git_fn,
+    *,
+    base_oid: str,
+    candidate_tree: str,
+    approved_workflows: frozenset[str],
+    approved_ci_tests: frozenset[str],
+    expected_paths: list[str] | None = None,
+) -> tuple[str, list[str], list[dict]]:
+    """Separate structural authorization from static YAML publication policy for Phase 1 retention.
+
+    Structural violations always raise PublisherRefusal (hard reject).
+    When structural authorization succeeds:
+      - If every modified approved workflow passes review_workflow_yaml, returns
+        ('proposed', sorted_paths, reviews).
+      - If any modified approved existing workflow is denied by static YAML
+        publication policy (PRIVILEGE_ESCALATION), returns ('review_only', sorted_paths, reviews)
+        where each denied workflow is recorded strictly as
+        {'path': path, 'passed': False, 'reason': 'publication_policy_denied'}
+        with no raw findings or file content. Never converts a denial into a pass.
+    """
+    sorted_paths, workflow_blobs = _validate_candidate_diff_structure(
+        git_fn,
+        base_oid=base_oid,
+        candidate_tree=candidate_tree,
+        approved_workflows=approved_workflows,
+        approved_ci_tests=approved_ci_tests,
+        expected_paths=expected_paths,
+    )
+    reviews: list[dict] = []
+    denied = False
+    for path, base_blob, cand_blob in workflow_blobs:
+        try:
+            reviews.append(review_workflow_yaml(path, base_blob, cand_blob))
+        except PublisherRefusal as err:
+            if err.category != FailureCategory.PRIVILEGE_ESCALATION:
+                raise
+            denied = True
+            reviews.append({
+                'path': path,
+                'passed': False,
+                'reason': REVIEW_ONLY_REASON,
+            })
+    status = PROPOSAL_STATUS_REVIEW_ONLY if denied else PROPOSAL_STATUS_PROPOSED
+    return status, sorted_paths, reviews
 
 
 class ProposalStore:
@@ -707,9 +796,14 @@ class ProposalStore:
                 FailureCategory.INVALID_PROPOSAL,
                 'retained workflow proposal store is full',
             )
+        if any(not isinstance(r, dict) or r.get('passed') is not True for r in reviews):
+            raise PublisherRefusal(
+                FailureCategory.PRIVILEGE_ESCALATION,
+                'ProposalStore only retains proposals with passing reviews',
+            )
         created_at = int(time.time()) if now is None else int(now)
         record = {
-            'status': 'proposed',
+            'status': PROPOSAL_STATUS_PROPOSED,
             'proposal_id': proposal_id,
             'repository': repository,
             'base_ref': base_ref,
@@ -752,8 +846,14 @@ class ProposalStore:
     @staticmethod
     def public_metadata(record: dict) -> dict:
         """Return ONLY #402-compatible worker metadata (never raw patch, attempt, or secret material)."""
+        status = record.get('status')
+        if status not in PROPOSAL_ALLOWED_STATUSES:
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                'invalid proposal status',
+            )
         out = {
-            'status': 'proposed',
+            'status': status,
             'proposal_id': record['proposal_id'],
             'repository': record['repository'],
             'base_ref': record['base_ref'],
@@ -813,6 +913,189 @@ class ProposalStore:
             raise PublisherRefusal(
                 FailureCategory.PATCH_MISMATCH,
                 'retained patch digest does not match proposal metadata',
+            )
+        return meta_bytes, patch_bytes, meta
+
+    def load(self, proposal_id: str) -> tuple[dict, bytes]:
+        _meta_bytes, patch_bytes, meta = self.load_raw(proposal_id)
+        return meta, patch_bytes
+
+
+def _validate_review_only_reviews(reviews: object, paths: list[str]) -> list[dict]:
+    """Validate reviews list for a review_only proposal: strict schema, no raw findings, >=1 denial."""
+    if not isinstance(reviews, list) or not (0 < len(reviews) <= MAX_V2_PATHS):
+        raise PublisherRefusal(
+            FailureCategory.INVALID_PROPOSAL,
+            'review_only proposal requires non-empty bounded reviews',
+        )
+    path_set = set(paths)
+    denied_count = 0
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid review entry')
+        rpath = rev.get('path')
+        if not (isinstance(rpath, str) and rpath in path_set):
+            raise PublisherRefusal(
+                FailureCategory.UNAPPROVED_PATH,
+                'review entry path must match proposal paths',
+            )
+        passed = rev.get('passed')
+        if passed is False:
+            if set(rev) != {'path', 'passed', 'reason'} or rev.get('reason') != REVIEW_ONLY_REASON:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'denied review entry must contain only path, passed=false, and publication_policy_denied',
+                )
+            denied_count += 1
+        elif passed is True:
+            dims = rev.get('checked_dimensions')
+            if set(rev) != {'path', 'passed', 'checked_dimensions'} or not (
+                isinstance(dims, list) and all(isinstance(d, str) for d in dims)
+            ):
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'passing review entry has invalid schema',
+                )
+        else:
+            raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid review passed flag')
+    if denied_count < 1:
+        raise PublisherRefusal(
+            FailureCategory.INVALID_PROPOSAL,
+            'review_only proposal must include at least one publication_policy_denied review',
+        )
+    return list(reviews)
+
+
+class ReviewOnlyProposalStore:
+    """Isolated provider-private deny-only storage for publication-policy-denied workflow patches.
+
+    Never shares a directory with ProposalStore and never accepts publishable 'proposed'
+    records. Retained pairs are strictly for restricted owner private review and cannot
+    be loaded or converted by TrustedWorkflowPublisher.
+    """
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
+
+    def _proposal_paths(self, proposal_id: str) -> tuple[Path, Path]:
+        if not SHA256_RE.fullmatch(proposal_id):
+            raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid proposal_id')
+        return self.root / f'{proposal_id}.json', self.root / f'{proposal_id}.patch'
+
+    def retain(
+        self,
+        *,
+        repository: str,
+        base_ref: str,
+        base: str,
+        branch: str,
+        run: str,
+        paths: list[str],
+        candidate_tree: str,
+        patch_bytes: bytes,
+        reviews: list[dict],
+        attempt: str | None = None,
+        now: int | None = None,
+    ) -> dict:
+        if not (0 < len(patch_bytes) <= MAX_PATCH_BYTES):
+            raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'patch empty or too large')
+        validated_paths = validate_v2_paths(list(paths))
+        validated_reviews = _validate_review_only_reviews(reviews, validated_paths)
+        existing = list(self.root.glob('*.json'))
+        patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
+        proposal_id = hashlib.sha256(
+            f'{repository}\0{base}\0{candidate_tree}\0{patch_sha256}'.encode('ascii')
+        ).hexdigest()
+        meta_path, patch_path = self._proposal_paths(proposal_id)
+        if not meta_path.exists() and len(existing) >= MAX_PROPOSALS:
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                'retained review-only proposal store is full',
+            )
+        created_at = int(time.time()) if now is None else int(now)
+        record = {
+            'status': PROPOSAL_STATUS_REVIEW_ONLY,
+            'proposal_id': proposal_id,
+            'repository': repository,
+            'base_ref': base_ref,
+            'base': base,
+            'branch': branch,
+            'run': run,
+            'paths': validated_paths,
+            'candidate_tree': candidate_tree,
+            'patch_sha256': patch_sha256,
+            'patch_bytes': len(patch_bytes),
+            'draft_only': True,
+            'created_at': created_at,
+            'reviews': validated_reviews,
+        }
+        if attempt is not None:
+            if not is_valid_decimal_attempt(attempt):
+                raise PublisherRefusal(
+                    FailureCategory.ATTEMPT_MISMATCH,
+                    'review-only proposal requires a canonical decimal attempt',
+                )
+            record['attempt'] = attempt
+        meta_bytes = json.dumps(record, sort_keys=True).encode('utf-8')
+        if not (0 < len(meta_bytes) <= MAX_PROPOSAL_META_BYTES):
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                f'proposal metadata exceeds {MAX_PROPOSAL_META_BYTES} byte limit',
+            )
+        public = ProposalStore.public_metadata(record)
+        if meta_path.exists() and patch_path.exists():
+            _existing_meta_bytes, existing_patch, existing_meta = self.load_raw(proposal_id)
+            comparable_new = {k: v for k, v in record.items() if k != 'created_at'}
+            comparable_old = {k: v for k, v in existing_meta.items() if k != 'created_at'}
+            if existing_patch == patch_bytes and comparable_old == comparable_new:
+                return ProposalStore.public_metadata(existing_meta)
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_CONFLICT,
+                'conflicting review-only proposal already exists in store',
+            )
+        _atomic_write_bytes(patch_path, patch_bytes, mode=0o600)
+        _atomic_write_bytes(meta_path, meta_bytes, mode=0o600)
+        return public
+
+    def load_raw(self, proposal_id: str) -> tuple[bytes, bytes, dict]:
+        """Load the exact retained review-only .json and .patch bytes with O_NOFOLLOW checks."""
+        if not SHA256_RE.fullmatch(proposal_id):
+            raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid proposal_id')
+        dir_fd = _require_private_dir_fd(self.root, label='review-only proposal store directory')
+        try:
+            meta_bytes = _read_private_regular_file(
+                dir_fd,
+                f'{proposal_id}.json',
+                max_bytes=MAX_PROPOSAL_META_BYTES,
+                label='review-only proposal metadata',
+            )
+            patch_bytes = _read_private_regular_file(
+                dir_fd,
+                f'{proposal_id}.patch',
+                max_bytes=MAX_PATCH_BYTES,
+                label='review-only proposal patch',
+            )
+        finally:
+            os.close(dir_fd)
+        try:
+            meta = json.loads(meta_bytes.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                'retained review-only proposal metadata is not valid UTF-8 JSON',
+            ) from None
+        if not isinstance(meta, dict) or meta.get('status') != PROPOSAL_STATUS_REVIEW_ONLY:
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                'retained review-only proposal metadata must have status review_only',
+            )
+        actual_sha = hashlib.sha256(patch_bytes).hexdigest()
+        if actual_sha != meta.get('patch_sha256'):
+            raise PublisherRefusal(
+                FailureCategory.PATCH_MISMATCH,
+                'retained review-only patch digest does not match metadata',
             )
         return meta_bytes, patch_bytes, meta
 
@@ -991,6 +1274,21 @@ def validate_v2_authorization(
             FailureCategory.SCOPE_MISMATCH,
             'authorization contains unknown or missing fields',
         )
+    if 'status' in proposal_meta and proposal_meta['status'] != PROPOSAL_STATUS_PROPOSED:
+        raise PublisherRefusal(
+            FailureCategory.PRIVILEGE_ESCALATION,
+            'only proposals with status proposed may be published; review_only proposals cannot be published',
+        )
+    if 'reviews' in proposal_meta:
+        prop_reviews = proposal_meta['reviews']
+        if not isinstance(prop_reviews, list) or any(
+            not isinstance(r, dict) or r.get('passed') is not True for r in prop_reviews
+        ):
+            raise PublisherRefusal(
+                FailureCategory.PRIVILEGE_ESCALATION,
+                'proposal contains unpassed workflow safety review and cannot be published',
+            )
+
     if auth['version'] != VERSION_V2 or auth['purpose'] != PURPOSE_V2:
         raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'unsupported authorization version/purpose')
     if auth['draft_only'] is not True or auth['merge_mode'] != MERGE_MODE:
@@ -1115,6 +1413,19 @@ class TrustedWorkflowPublisher:
             opt_in = parse_operator_opt_in(self.operator_opt_in_raw)
             token = self.authority.validate()
             proposal_meta, patch_bytes = self.proposals.load(proposal_id)
+            if proposal_meta.get('status') != PROPOSAL_STATUS_PROPOSED:
+                raise PublisherRefusal(
+                    FailureCategory.PRIVILEGE_ESCALATION,
+                    'only proposals with status proposed may be published; review_only proposals cannot be published',
+                )
+            if not isinstance(proposal_meta.get('reviews'), list) or any(
+                not isinstance(r, dict) or r.get('passed') is not True
+                for r in proposal_meta['reviews']
+            ):
+                raise PublisherRefusal(
+                    FailureCategory.PRIVILEGE_ESCALATION,
+                    'proposal contains unpassed workflow safety review and cannot be published',
+                )
             auth = validate_v2_authorization(
                 authorization,
                 expected_owner=expected_owner,
@@ -1704,14 +2015,14 @@ class TrustedProposalAssignment:
         )
 
 
-def validate_proposal_pair(
+def _validate_common_proposal_pair(
     meta_bytes: bytes,
     patch_bytes: bytes,
     *,
     assignment: TrustedProposalAssignment,
     expected_proposal_id: str | None = None,
 ) -> dict:
-    """Strictly validate a proposal (.json, .patch) pair against a trusted assignment."""
+    """Validate common binding, digest, size, and schema invariants for a proposal (.json, .patch) pair."""
     if not (0 < len(meta_bytes) <= assignment.max_meta_bytes):
         raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'proposal metadata empty or too large')
     if not (0 < len(patch_bytes) <= assignment.max_patch_bytes):
@@ -1748,8 +2059,6 @@ def validate_proposal_pair(
             FailureCategory.INVALID_PROPOSAL,
             'proposal metadata has missing or unknown fields',
         )
-    if meta['status'] != 'proposed':
-        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'proposal status must be proposed')
     if meta['draft_only'] is not True:
         raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'proposal must require draft_only=true')
     if type(meta['created_at']) is not int or meta['created_at'] <= 0:
@@ -1809,7 +2118,25 @@ def validate_proposal_pair(
             FailureCategory.INVALID_PROPOSAL,
             'proposal filename does not match derived proposal_id',
         )
+    return meta
 
+
+def validate_proposal_pair(
+    meta_bytes: bytes,
+    patch_bytes: bytes,
+    *,
+    assignment: TrustedProposalAssignment,
+    expected_proposal_id: str | None = None,
+) -> dict:
+    """Strictly validate a publishable ('proposed') proposal (.json, .patch) pair."""
+    meta = _validate_common_proposal_pair(
+        meta_bytes,
+        patch_bytes,
+        assignment=assignment,
+        expected_proposal_id=expected_proposal_id,
+    )
+    if meta['status'] != PROPOSAL_STATUS_PROPOSED:
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'proposal status must be proposed')
     reviews = meta['reviews']
     if not isinstance(reviews, list) or len(reviews) > MAX_V2_PATHS:
         raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid proposal reviews')
@@ -1819,6 +2146,29 @@ def validate_proposal_pair(
                 FailureCategory.PRIVILEGE_ESCALATION,
                 'proposal contains unpassed workflow safety review',
             )
+    return meta
+
+
+def validate_review_only_pair(
+    meta_bytes: bytes,
+    patch_bytes: bytes,
+    *,
+    assignment: TrustedProposalAssignment,
+    expected_proposal_id: str | None = None,
+) -> dict:
+    """Strictly validate a deny-only ('review_only') proposal (.json, .patch) pair."""
+    meta = _validate_common_proposal_pair(
+        meta_bytes,
+        patch_bytes,
+        assignment=assignment,
+        expected_proposal_id=expected_proposal_id,
+    )
+    if meta['status'] != PROPOSAL_STATUS_REVIEW_ONLY:
+        raise PublisherRefusal(
+            FailureCategory.INVALID_PROPOSAL,
+            'review-only proposal status must be review_only',
+        )
+    _validate_review_only_reviews(meta['reviews'], meta['paths'])
     return meta
 
 
@@ -2074,6 +2424,293 @@ class WorkflowProposalCollector:
         }
 
 
+class ReviewOnlyHandoffStager:
+    """Isolated provider-private deny-only staging writer for publication-policy-denied pairs.
+
+    Writes strictly under:
+      <staging_root>/review-only/<run UUID>/<decimal attempt>/<64-hex proposal_id>.{json,patch}
+    Never mixes with publishable 'proposed' staging storage and never confers approval,
+    publish, or retry-conversion authority. Disabled by default.
+    """
+
+    def __init__(
+        self,
+        staging_root: Path,
+        *,
+        assignment: TrustedProposalAssignment,
+        enabled: bool = False,
+    ):
+        if not enabled:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_DISABLED,
+                'review-only proposal handoff staging is disabled by default',
+            )
+        self.staging_root = validate_safe_abs_dir(str(staging_root), label='handoff staging directory')
+        self.assignment = assignment
+        root_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        os.close(root_fd)
+
+    def stage_pair(self, meta_bytes: bytes, patch_bytes: bytes) -> dict:
+        """Validate and atomically stage an exact deny-only (.json, .patch) pair."""
+        meta = validate_review_only_pair(meta_bytes, patch_bytes, assignment=self.assignment)
+        proposal_id = meta['proposal_id']
+        root_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        scope_fd = -1
+        run_fd = -1
+        attempt_fd = -1
+        try:
+            scope_fd = _open_private_subdir_fd(
+                root_fd, REVIEW_ONLY_SUBDIR, create=True, label='review-only staging directory'
+            )
+            run_fd = _open_private_subdir_fd(
+                scope_fd, self.assignment.run, create=True, label='review-only staging run directory'
+            )
+            attempt_fd = _open_private_subdir_fd(
+                run_fd,
+                self.assignment.attempt,
+                create=True,
+                label='review-only staging attempt directory',
+            )
+            existing_jsons = {
+                entry for entry in os.listdir(attempt_fd) if entry.endswith('.json')
+            }
+            if f'{proposal_id}.json' not in existing_jsons and len(existing_jsons) >= self.assignment.max_proposals:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'review-only handoff staging store is full for assignment',
+                )
+            outcome = _write_pair_atomically_at(
+                attempt_fd,
+                proposal_id,
+                meta_bytes,
+                patch_bytes,
+                max_meta_bytes=self.assignment.max_meta_bytes,
+                max_patch_bytes=self.assignment.max_patch_bytes,
+            )
+        finally:
+            if attempt_fd >= 0:
+                os.close(attempt_fd)
+            if run_fd >= 0:
+                os.close(run_fd)
+            if scope_fd >= 0:
+                os.close(scope_fd)
+            os.close(root_fd)
+        return {
+            'status': 'staged_review_only',
+            'proposal_status': PROPOSAL_STATUS_REVIEW_ONLY,
+            'proposal_id': proposal_id,
+            'run': self.assignment.run,
+            'attempt': self.assignment.attempt,
+            'write_outcome': outcome,
+            'review_only': True,
+            'publishable': False,
+        }
+
+    def stage_from_store(self, store: ReviewOnlyProposalStore, proposal_id: str) -> dict:
+        """Stage the exact original deny-only (.json, .patch) pair from ReviewOnlyProposalStore."""
+        meta_bytes, patch_bytes, _meta = store.load_raw(proposal_id)
+        return self.stage_pair(meta_bytes, patch_bytes)
+
+
+class ReviewOnlyProposalCollector:
+    """Distinct trusted offline collector for publication-policy-denied ('review_only') pairs.
+
+    Copies validated deny-only pairs from:
+      <staging_root>/review-only/<run UUID>/<decimal attempt>/<64-hex proposal_id>.{json,patch}
+    into:
+      <private_review_dir>/review-only/<run UUID>/<decimal attempt>/<64-hex proposal_id>.{json,patch}
+
+    Isolated from publishable proposal storage. Disabled by default. Never converts
+    review-only records into publishable proposals, approvals, or retries.
+    """
+
+    def __init__(
+        self,
+        *,
+        staging_root: Path,
+        private_review_dir: Path,
+        enabled: bool = False,
+    ):
+        if not enabled:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_DISABLED,
+                'review-only proposal collector is disabled by default',
+            )
+        self.staging_root = validate_safe_abs_dir(str(staging_root), label='handoff staging directory')
+        self.private_review_dir = validate_safe_abs_dir(
+            str(private_review_dir), label='private_review_dir'
+        )
+        src_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        try:
+            dst_fd = _require_private_dir_fd(self.private_review_dir, label='private_review_dir')
+            try:
+                src_st = os.fstat(src_fd)
+                dst_st = os.fstat(dst_fd)
+                if (src_st.st_dev, src_st.st_ino) == (dst_st.st_dev, dst_st.st_ino):
+                    raise PublisherRefusal(
+                        FailureCategory.HANDOFF_INVALID_PATH,
+                        'staging_root and private_review_dir must be distinct directories',
+                    )
+            finally:
+                os.close(dst_fd)
+        finally:
+            os.close(src_fd)
+        src_res = self.staging_root.resolve()
+        dst_res = self.private_review_dir.resolve()
+        if src_res in dst_res.parents or dst_res in src_res.parents:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                'staging_root and private_review_dir must not overlap',
+            )
+
+    def collect_assignment(self, assignment: TrustedProposalAssignment) -> dict:
+        """Validate all staged review-only pairs for a trusted assignment and copy into private_review_dir."""
+        src_root_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        src_scope_fd = -1
+        src_run_fd = -1
+        src_attempt_fd = -1
+        validated_pairs: list[tuple[str, bytes, bytes, dict]] = []
+        try:
+            src_scope_fd = _open_private_subdir_fd(
+                src_root_fd, REVIEW_ONLY_SUBDIR, create=False, label='staged review-only directory'
+            )
+            src_run_fd = _open_private_subdir_fd(
+                src_scope_fd, assignment.run, create=False, label='staged review-only run directory'
+            )
+            src_attempt_fd = _open_private_subdir_fd(
+                src_run_fd,
+                assignment.attempt,
+                create=False,
+                label='staged review-only attempt directory',
+            )
+            entries = sorted(os.listdir(src_attempt_fd))
+            json_ids: set[str] = set()
+            patch_ids: set[str] = set()
+            for name in entries:
+                match = PAIR_FILENAME_RE.fullmatch(name)
+                if match is None:
+                    raise PublisherRefusal(
+                        FailureCategory.HANDOFF_INVALID_PATH,
+                        'unexpected entry in staged review-only directory',
+                    )
+                pid, ext = match.group(1), match.group(2)
+                if ext == 'json':
+                    json_ids.add(pid)
+                else:
+                    patch_ids.add(pid)
+            if json_ids != patch_ids:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'incomplete review-only proposal pair in staged directory',
+                )
+            if len(json_ids) > assignment.max_proposals:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'staged review-only proposal count exceeds assignment bound',
+                )
+            for pid in sorted(json_ids):
+                meta_bytes = _read_private_regular_file(
+                    src_attempt_fd,
+                    f'{pid}.json',
+                    max_bytes=assignment.max_meta_bytes,
+                    label='staged review-only metadata',
+                )
+                patch_bytes = _read_private_regular_file(
+                    src_attempt_fd,
+                    f'{pid}.patch',
+                    max_bytes=assignment.max_patch_bytes,
+                    label='staged review-only patch',
+                )
+                meta = validate_review_only_pair(
+                    meta_bytes,
+                    patch_bytes,
+                    assignment=assignment,
+                    expected_proposal_id=pid,
+                )
+                validated_pairs.append((pid, meta_bytes, patch_bytes, meta))
+        finally:
+            if src_attempt_fd >= 0:
+                os.close(src_attempt_fd)
+            if src_run_fd >= 0:
+                os.close(src_run_fd)
+            if src_scope_fd >= 0:
+                os.close(src_scope_fd)
+            os.close(src_root_fd)
+
+        dst_root_fd = _require_private_dir_fd(self.private_review_dir, label='private_review_dir')
+        dst_scope_fd = -1
+        dst_run_fd = -1
+        dst_attempt_fd = -1
+        collected: list[dict] = []
+        try:
+            dst_scope_fd = _open_private_subdir_fd(
+                dst_root_fd, REVIEW_ONLY_SUBDIR, create=True, label='private review-only directory'
+            )
+            dst_run_fd = _open_private_subdir_fd(
+                dst_scope_fd, assignment.run, create=True, label='private review-only run directory'
+            )
+            dst_attempt_fd = _open_private_subdir_fd(
+                dst_run_fd,
+                assignment.attempt,
+                create=True,
+                label='private review-only attempt directory',
+            )
+            existing_dst_ids = {
+                m.group(1)
+                for entry in os.listdir(dst_attempt_fd)
+                for m in (PAIR_FILENAME_RE.fullmatch(entry),)
+                if m is not None and m.group(2) == 'json'
+            }
+            incoming_ids = {pid for pid, _, _, _ in validated_pairs}
+            if len(existing_dst_ids | incoming_ids) > assignment.max_proposals:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'private_review_dir proposal count exceeds assignment bound',
+                )
+            for pid, meta_bytes, patch_bytes, meta in validated_pairs:
+                outcome = _write_pair_atomically_at(
+                    dst_attempt_fd,
+                    pid,
+                    meta_bytes,
+                    patch_bytes,
+                    max_meta_bytes=assignment.max_meta_bytes,
+                    max_patch_bytes=assignment.max_patch_bytes,
+                )
+                collected.append({
+                    'proposal_id': pid,
+                    'status': PROPOSAL_STATUS_REVIEW_ONLY,
+                    'patch_sha256': meta['patch_sha256'],
+                    'patch_bytes': meta['patch_bytes'],
+                    'candidate_tree': meta['candidate_tree'],
+                    'paths': list(meta['paths']),
+                    'outcome': outcome,
+                })
+        finally:
+            if dst_attempt_fd >= 0:
+                os.close(dst_attempt_fd)
+            if dst_run_fd >= 0:
+                os.close(dst_run_fd)
+            if dst_scope_fd >= 0:
+                os.close(dst_scope_fd)
+            os.close(dst_root_fd)
+
+        return {
+            'status': 'collected_review_only',
+            'proposal_status': PROPOSAL_STATUS_REVIEW_ONLY,
+            'run': assignment.run,
+            'attempt': assignment.attempt,
+            'repository': assignment.repository,
+            'branch': assignment.branch,
+            'count': len(collected),
+            'collected': collected,
+            'review_only': True,
+            'publishable': False,
+            'approval_granted': False,
+            'publish_access': False,
+            'retry_convertible': False,
+        }
+
+
 def _load_trusted_assignment_file(path: Path) -> TrustedProposalAssignment:
     safe_path = validate_safe_abs_dir(str(path), label='assignment file')
     try:
@@ -2141,6 +2778,32 @@ def main(argv: list[str] | None = None) -> int:
         help='Absolute path to private 0600 JSON file binding run, attempt, repo, branch, base, approved_paths.',
     )
 
+    collect_review = sub.add_parser(
+        'collect-review-only',
+        help='Copy validated deny-only (review_only) pairs from isolated staging into private review storage.',
+    )
+    collect_review.add_argument(
+        '--enabled',
+        action='store_true',
+        default=False,
+        help='Explicit operator opt-in (disabled by default).',
+    )
+    collect_review.add_argument(
+        '--staging-dir',
+        required=True,
+        help='Absolute path to private staging root.',
+    )
+    collect_review.add_argument(
+        '--private-review-dir',
+        required=True,
+        help='Absolute path to isolated private review storage root.',
+    )
+    collect_review.add_argument(
+        '--assignment-file',
+        required=True,
+        help='Absolute path to private 0600 JSON file binding run, attempt, repo, branch, base, approved_paths.',
+    )
+
     args = parser.parse_args(argv)
     try:
         if args.command == 'collect-proposal':
@@ -2153,6 +2816,21 @@ def main(argv: list[str] | None = None) -> int:
             collector = WorkflowProposalCollector(
                 staging_root=Path(args.staging_dir),
                 private_artifact_dir=Path(args.private_artifact_dir),
+                enabled=True,
+            )
+            result = collector.collect_assignment(assignment)
+            print(json.dumps(result, sort_keys=True))
+            return 0
+        if args.command == 'collect-review-only':
+            if not args.enabled:
+                raise PublisherRefusal(
+                    FailureCategory.HANDOFF_DISABLED,
+                    'review-only proposal collector is disabled by default; pass --enabled to opt in',
+                )
+            assignment = _load_trusted_assignment_file(Path(args.assignment_file))
+            collector = ReviewOnlyProposalCollector(
+                staging_root=Path(args.staging_dir),
+                private_review_dir=Path(args.private_review_dir),
                 enabled=True,
             )
             result = collector.collect_assignment(assignment)

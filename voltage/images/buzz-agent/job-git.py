@@ -271,7 +271,9 @@ class Forge:
         self.workflow_proposal_only = False
         self.workflow_proposal = None
         self.proposal_dir = None
+        self.review_only_proposal_dir = None
         self.handoff_stager = None
+        self.review_only_stager = None
         if workflow_proposal_only or settings.get('workflow_proposal') is not None:
             check(workflow_proposal_only and isinstance(settings.get('workflow_proposal'), dict),
                   'workflow proposal requires proposal-only mode')
@@ -325,6 +327,11 @@ class Forge:
                         assignment=assignment,
                         enabled=True,
                     )
+                    self.review_only_stager = wp_mod.ReviewOnlyHandoffStager(
+                        Path(parsed_prop['handoff']['staging_dir']),
+                        assignment=assignment,
+                        enabled=True,
+                    )
                 except wp_mod.PublisherRefusal as err:
                     raise Refused(str(err), code=err.category.value) from None
             self.workflow_proposal_only = True
@@ -343,6 +350,7 @@ class Forge:
             self.proposal_dir = Path(
                 raw_prop.get('proposal_dir', '/run/buzz-job/private/workflow-proposals')
             )
+            self.review_only_proposal_dir = self.proposal_dir / wp_mod.REVIEW_ONLY_SUBDIR
         mirror_dir = settings.get('mirror_dir')
         if mirror_dir is not None:
             check(isinstance(mirror_dir, str) and bool(mirror_dir) and '\0' not in mirror_dir,
@@ -1496,6 +1504,8 @@ class Forge:
         check(time.time() < self.workflow_proposal['expires_at'],
               'workflow proposal scope expired', code='grant_expired')
         check(req.get('pr') is None, 'workflow proposal cannot target an existing PR')
+        check(set(req) <= {'action', 'parent', 'tree', 'length', 'pr'},
+              'unsupported workflow proposal request fields')
         check(0 < len(patch) <= MAX_PATCH, 'workflow proposal patch empty or too large')
         parent = req.get('parent')
         req_tree = req.get('tree')
@@ -1509,13 +1519,30 @@ class Forge:
         tree = self.git('write-tree').decode('ascii').strip()
         check(tree == req_tree, 'staged candidate tree did not match', code='tree_mismatch')
         try:
-            paths, reviews = wp_mod.verify_candidate_diff(
+            status, paths, reviews = wp_mod.evaluate_candidate_proposal(
                 self.git,
                 base_oid=parent,
                 candidate_tree=tree,
                 approved_workflows=self.workflow_proposal['approved_workflows'],
                 approved_ci_tests=self.workflow_proposal['approved_ci_tests'],
             )
+            if status == wp_mod.PROPOSAL_STATUS_REVIEW_ONLY:
+                review_store = wp_mod.ReviewOnlyProposalStore(self.review_only_proposal_dir)
+                retained = review_store.retain(
+                    repository=self.repo,
+                    base_ref=self.base,
+                    base=parent,
+                    branch=self.branch,
+                    run=self.run_id or '',
+                    paths=paths,
+                    candidate_tree=tree,
+                    patch_bytes=patch,
+                    reviews=reviews,
+                    attempt=self.attempt,
+                )
+                if self.review_only_stager is not None:
+                    self.review_only_stager.stage_from_store(review_store, retained['proposal_id'])
+                return retained
             store = wp_mod.ProposalStore(self.proposal_dir)
             retained = store.retain(
                 repository=self.repo,

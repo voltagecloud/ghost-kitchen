@@ -1545,6 +1545,397 @@ def test_order_up_402_public_contract_and_size_boundaries():
             assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
 
 
+def test_oidc_deployment_workflow_review_only_retention_and_isolation():
+    """Prove an existing deployment workflow requesting OIDC is retained only as review_only,
+    recoverable after teardown through the distinct deny-only collector, and can never reach
+    signing, push, or PR creation even with a valid owner-signed v2 approval.
+    """
+    oidc_base = f"""name: Deploy Staging
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@{PINNED_SHA}
+      - uses: aws-actions/configure-aws-credentials@{PINNED_SHA}
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/staging-deploy
+          aws-region: us-east-1
+      - run: echo "deploy v1"
+"""
+    oidc_updated = oidc_base.replace('echo "deploy v1"', 'echo "deploy v2"')
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        work = tmp / 'work'
+        work.mkdir()
+        run_git(work, 'init', '-b', 'main')
+        (work / '.github' / 'workflows').mkdir(parents=True)
+        (work / '.github' / 'workflows' / 'deploy.yml').write_text(oidc_base, encoding='utf-8')
+        (work / '.github' / 'workflows' / 'ci.yml').write_text(SAFE_BASE_WORKFLOW, encoding='utf-8')
+        (work / 'README.md').write_text('hello\n', encoding='utf-8')
+        run_git(work, 'add', '.')
+        run_git(work, 'commit', '-m', 'base with oidc deploy workflow')
+        base_oid = run_git(work, 'rev-parse', 'HEAD').decode('ascii').strip()
+        bare = tmp / 'bare.git'
+        run_git(tmp, 'clone', '--bare', str(work), str(bare))
+
+        proposal_dir = tmp / 'private-proposals'
+        staging_dir = tmp / 'private-staging'
+        staging_dir.mkdir(mode=0o700)
+        os.chmod(staging_dir, 0o700)
+        private_artifacts = tmp / 'private-artifacts'
+        private_artifacts.mkdir(mode=0o700)
+        os.chmod(private_artifacts, 0o700)
+        private_review = tmp / 'private-review'
+        private_review.mkdir(mode=0o700)
+        os.chmod(private_review, 0o700)
+
+        opt_in = {
+            'enabled': True,
+            'approved_workflows': ['.github/workflows/deploy.yml', '.github/workflows/ci.yml'],
+            'approved_ci_tests': [],
+        }
+        forge = make_forge(
+            bare,
+            base_oid,
+            proposal_opt_in=opt_in,
+            proposal_dir=proposal_dir,
+            handoff={'enabled': True, 'staging_dir': str(staging_dir)},
+            attempt='2',
+        )
+
+        # 1. Existing deployment workflow requesting OIDC -> retained as review_only (not hard-dropped).
+        patch_bytes, cand_tree = stage_and_diff(
+            work, {'.github/workflows/deploy.yml': oidc_updated}
+        )
+        public_meta = forge.propose_workflow(
+            {'action': 'propose-workflow', 'parent': base_oid, 'tree': cand_tree, 'length': len(patch_bytes)},
+            patch_bytes,
+        )
+        expected_sha = hashlib.sha256(patch_bytes).hexdigest()
+        expected_pid = hashlib.sha256(
+            f'{REPO}\0{base_oid}\0{cand_tree}\0{expected_sha}'.encode('ascii')
+        ).hexdigest()
+
+        assert public_meta['status'] == 'review_only'
+        assert public_meta['proposal_id'] == expected_pid
+        assert public_meta['draft_only'] is True
+        assert 'attempt' not in public_meta
+        assert public_meta['patch_sha256'] == expected_sha
+        assert public_meta['patch_bytes'] == len(patch_bytes)
+        assert public_meta['paths'] == ['.github/workflows/deploy.yml']
+        assert public_meta['reviews'] == [{
+            'path': '.github/workflows/deploy.yml',
+            'passed': False,
+            'reason': 'publication_policy_denied',
+        }]
+        serialized_public = json.dumps(public_meta)
+        assert len(serialized_public.encode('utf-8')) <= WP.MAX_WORKER_PROPOSAL_JSON_BYTES
+        for forbidden_leak in ('id-token', 'role-to-assume', 'configure-aws-credentials', 'deploy v2', 'findings'):
+            assert forbidden_leak not in serialized_public, f'public metadata leaked {forbidden_leak}'
+
+        # 2. Isolated storage: absent from publishable ProposalStore and normal staging dir.
+        assert not (proposal_dir / f'{expected_pid}.json').exists()
+        assert not (proposal_dir / f'{expected_pid}.patch').exists()
+        assert not (staging_dir / RUN_ID / '2' / f'{expected_pid}.json').exists()
+        assert (proposal_dir / 'review-only' / f'{expected_pid}.json').exists()
+        assert (staging_dir / 'review-only' / RUN_ID / '2' / f'{expected_pid}.json').exists()
+
+        assignment = WP.TrustedProposalAssignment(
+            run=RUN_ID,
+            attempt='2',
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            approved_paths=('.github/workflows/ci.yml', '.github/workflows/deploy.yml'),
+        )
+
+        # Normal publishable collector cannot see or collect review_only staged pairs.
+        try:
+            WP.WorkflowProposalCollector(
+                staging_root=staging_dir,
+                private_artifact_dir=private_artifacts,
+                enabled=True,
+            ).collect_assignment(assignment)
+            raise AssertionError('normal WorkflowProposalCollector must not collect review_only pairs')
+        except WP.PublisherRefusal:
+            pass
+        assert not (private_artifacts / RUN_ID / '2' / f'{expected_pid}.json').exists()
+
+        # 3. Simulate sandbox teardown (delete sandbox-local proposal_dir completely).
+        shutil.rmtree(proposal_dir)
+        assert not proposal_dir.exists()
+
+        # 4. Packaged CLI `collect-review-only`: disabled by default, recovers exact pair when --enabled.
+        assign_file = tmp / 'assignment.json'
+        assign_file.write_text(
+            json.dumps({
+                'run': RUN_ID,
+                'attempt': '2',
+                'repository': REPO,
+                'base_ref': BASE_REF,
+                'base': base_oid,
+                'branch': BRANCH,
+                'approved_paths': ['.github/workflows/ci.yml', '.github/workflows/deploy.yml'],
+            }),
+            encoding='utf-8',
+        )
+        os.chmod(assign_file, 0o600)
+
+        denied_proc = subprocess.run(
+            [
+                sys.executable,
+                str(HERE / 'workflow_publisher.py'),
+                'collect-review-only',
+                '--staging-dir',
+                str(staging_dir),
+                '--private-review-dir',
+                str(private_review),
+                '--assignment-file',
+                str(assign_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert denied_proc.returncode == 1
+        assert json.loads(denied_proc.stderr)['category'] == 'handoff_disabled'
+
+        ok_proc = subprocess.run(
+            [
+                sys.executable,
+                str(HERE / 'workflow_publisher.py'),
+                'collect-review-only',
+                '--enabled',
+                '--staging-dir',
+                str(staging_dir),
+                '--private-review-dir',
+                str(private_review),
+                '--assignment-file',
+                str(assign_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok_proc.returncode == 0, ok_proc.stderr
+        collected = json.loads(ok_proc.stdout)
+        assert collected['status'] == 'collected_review_only'
+        assert collected['proposal_status'] == 'review_only'
+        assert collected['review_only'] is True
+        assert collected['publishable'] is False
+        assert collected['approval_granted'] is False
+        assert collected['publish_access'] is False
+        assert collected['retry_convertible'] is False
+        assert collected['count'] == 1
+
+        rec_meta_path = private_review / 'review-only' / RUN_ID / '2' / f'{expected_pid}.json'
+        rec_patch_path = private_review / 'review-only' / RUN_ID / '2' / f'{expected_pid}.patch'
+        assert rec_meta_path.exists() and rec_patch_path.exists()
+        rec_meta = json.loads(rec_meta_path.read_text(encoding='utf-8'))
+        assert rec_meta['status'] == 'review_only'
+        assert rec_meta['attempt'] == '2'
+        assert rec_meta['draft_only'] is True
+        assert rec_meta['reviews'] == [{
+            'path': '.github/workflows/deploy.yml',
+            'passed': False,
+            'reason': 'publication_policy_denied',
+        }]
+        assert rec_patch_path.read_bytes() == patch_bytes
+
+        # 5. Even with a valid owner-signed v2 approval AND manual copy into a ProposalStore,
+        # TrustedWorkflowPublisher refuses before replay consumption, signing, push, or PR creation.
+        evil_store_dir = tmp / 'evil-proposals'
+        evil_store_dir.mkdir(mode=0o700)
+        os.chmod(evil_store_dir, 0o700)
+        shutil.copy2(rec_meta_path, evil_store_dir / f'{expected_pid}.json')
+        shutil.copy2(rec_patch_path, evil_store_dir / f'{expected_pid}.patch')
+        os.chmod(evil_store_dir / f'{expected_pid}.json', 0o600)
+        os.chmod(evil_store_dir / f'{expected_pid}.patch', 0o600)
+
+        calls = {'sign': 0, 'push': 0, 'pr': 0}
+
+        def _sign(_tree, _base, _msg):
+            calls['sign'] += 1
+            return 'a' * 40
+
+        def _push(_repo, _branch, _oid, _tok):
+            calls['push'] += 1
+
+        def _create_pr(_repo, _branch, _base_ref, _title, _body, _tok):
+            calls['pr'] += 1
+            return {'number': 999, 'html_url': 'https://example.invalid/pr/999', 'draft': True}
+
+        replays = WP.ReplayStore(tmp / 'replays')
+        pub = WP.TrustedWorkflowPublisher(
+            operator_opt_in=opt_in,
+            authority=WP.PublisherAuthority(
+                token='ghs_scoped_publisher_token_only',
+                ordinary_tokens=('ghs_ordinary',),
+            ),
+            proposals=WP.ProposalStore(evil_store_dir),
+            replays=replays,
+            journal=WP.PublicationJournal(tmp / 'journal'),
+            audit=WP.AuditLog(tmp / 'audit.jsonl'),
+            git_fn=make_bare_git_fn(bare),
+            sign_commit_fn=_sign,
+            remote_branch_oid_fn=lambda _r, _b, _t: None,
+            push_branch_fn=_push,
+            find_draft_pr_fn=lambda _r, _b, _t: None,
+            create_draft_pr_fn=_create_pr,
+            confirm_draft_pr_fn=lambda _r, _n, _b, _o, _t: True,
+        )
+        now = rec_meta['created_at'] + 10
+        v2_auth = make_v2_auth(rec_meta, now=now)
+        try:
+            pub.publish(
+                proposal_id=expected_pid,
+                authorization=v2_auth,
+                expected_owner=OWNER,
+                expected_repository=REPO,
+                expected_base_ref=BASE_REF,
+                expected_branch=BRANCH,
+                expected_run=RUN_ID,
+                commit_message='ci: attempt to publish review_only',
+                pr_body='body',
+                now=now,
+            )
+            raise AssertionError('review_only proposal must never publish even with owner approval')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.PRIVILEGE_ESCALATION, err.category
+        assert calls == {'sign': 0, 'push': 0, 'pr': 0}
+
+        # Defense-in-depth: even if metadata is tampered to status='proposed' + passed=True,
+        # TrustedWorkflowPublisher still blocks via verify_candidate_diff before signing/push/PR!
+        tampered = dict(rec_meta)
+        tampered['status'] = 'proposed'
+        tampered['reviews'] = [{'path': '.github/workflows/deploy.yml', 'passed': True}]
+        (evil_store_dir / f'{expected_pid}.json').write_bytes(
+            json.dumps(tampered, sort_keys=True).encode('utf-8')
+        )
+        try:
+            pub.publish(
+                proposal_id=expected_pid,
+                authorization=v2_auth,
+                expected_owner=OWNER,
+                expected_repository=REPO,
+                expected_base_ref=BASE_REF,
+                expected_branch=BRANCH,
+                expected_run=RUN_ID,
+                commit_message='ci: tampered publish attempt',
+                pr_body='body',
+                now=now,
+            )
+            raise AssertionError('tampered OIDC workflow must never publish')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.PRIVILEGE_ESCALATION, err.category
+        assert calls == {'sign': 0, 'push': 0, 'pr': 0}
+
+        # 6. Cross-channel & mismatched metadata rejections (fail closed for unsupported peers).
+        rec_meta_bytes = rec_meta_path.read_bytes()
+        rec_patch_bytes = rec_patch_path.read_bytes()
+        # Normal ProposalHandoffStager rejects review_only pair.
+        try:
+            WP.ProposalHandoffStager(staging_dir, assignment=assignment, enabled=True).stage_pair(
+                rec_meta_bytes, rec_patch_bytes
+            )
+            raise AssertionError('ProposalHandoffStager must reject review_only pair')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+
+        # ReviewOnlyHandoffStager rejects normal 'proposed' pair.
+        safe_patch, safe_tree = stage_and_diff(work, {'.github/workflows/ci.yml': SAFE_UPDATED_WORKFLOW})
+        proposal_dir2 = tmp / 'private-proposals-2'
+        forge2 = make_forge(
+            bare,
+            base_oid,
+            proposal_opt_in=opt_in,
+            proposal_dir=proposal_dir2,
+            handoff={'enabled': True, 'staging_dir': str(staging_dir)},
+            attempt='2',
+        )
+        safe_public = forge2.propose_workflow(
+            {'action': 'propose-workflow', 'parent': base_oid, 'tree': safe_tree, 'length': len(safe_patch)},
+            safe_patch,
+        )
+        assert safe_public['status'] == 'proposed'
+        safe_priv_bytes, safe_patch_bytes, _ = WP.ProposalStore(proposal_dir2).load_raw(safe_public['proposal_id'])
+        try:
+            WP.ReviewOnlyHandoffStager(staging_dir, assignment=assignment, enabled=True).stage_pair(
+                safe_priv_bytes, safe_patch_bytes
+            )
+            raise AssertionError('ReviewOnlyHandoffStager must reject proposed pair')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+
+        # Mismatched attempt, base, extra findings key in reviews -> rejected.
+        for mutate, expected_cat in [
+            (lambda m: m.update({'attempt': '3'}), WP.FailureCategory.ATTEMPT_MISMATCH),
+            (lambda m: m.update({'base': '0' * 40}), WP.FailureCategory.BASE_DRIFT),
+            (lambda m: m['reviews'][0].update({'findings': ['raw secret']}), WP.FailureCategory.INVALID_PROPOSAL),
+            (lambda m: m.update({'reviews': [{'path': '.github/workflows/deploy.yml', 'passed': True, 'checked_dimensions': ['oidc']}]}), WP.FailureCategory.INVALID_PROPOSAL),
+        ]:
+            bad = json.loads(rec_meta_bytes.decode('utf-8'))
+            mutate(bad)
+            try:
+                WP.validate_review_only_pair(
+                    json.dumps(bad, sort_keys=True).encode('utf-8'),
+                    rec_patch_bytes,
+                    assignment=assignment,
+                )
+                raise AssertionError(f'expected {expected_cat}')
+            except WP.PublisherRefusal as err:
+                assert err.category == expected_cat, (err.category, expected_cat)
+
+        # 7. Hard rejections preserved: mixed unapproved path, new OIDC workflow, symlink, unsupported req field.
+        mixed_patch, mixed_tree = stage_and_diff(
+            work,
+            {'.github/workflows/deploy.yml': oidc_updated, 'README.md': 'unapproved\n'},
+        )
+        try:
+            forge2.propose_workflow(
+                {'action': 'propose-workflow', 'parent': base_oid, 'tree': mixed_tree, 'length': len(mixed_patch)},
+                mixed_patch,
+            )
+            raise AssertionError('mixed paths must remain hard-rejected')
+        except JG.Refused as err:
+            assert err.code == 'mixed_paths', err.code
+
+        mode_patch, mode_tree = stage_and_diff(
+            work,
+            {'.github/workflows/deploy.yml': oidc_updated},
+            modes={'.github/workflows/deploy.yml': 0o755},
+        )
+        try:
+            forge2.propose_workflow(
+                {'action': 'propose-workflow', 'parent': base_oid, 'tree': mode_tree, 'length': len(mode_patch)},
+                mode_patch,
+            )
+            raise AssertionError('mode change on OIDC workflow must remain hard-rejected')
+        except JG.Refused as err:
+            assert err.code == 'unsafe_diff', err.code
+
+        try:
+            forge2.propose_workflow(
+                {
+                    'action': 'propose-workflow',
+                    'parent': base_oid,
+                    'tree': cand_tree,
+                    'length': len(patch_bytes),
+                    'force_review_only': True,
+                },
+                patch_bytes,
+            )
+            raise AssertionError('unsupported peer request field must fail closed')
+        except JG.Refused:
+            pass
+
+
 if __name__ == '__main__':
     test_phase1_and_ordinary_worker_denials()
     test_workflow_safety_review_blocks_privilege_changes()
@@ -1552,4 +1943,5 @@ if __name__ == '__main__':
     test_golden_v2_fixture_matches_python_validator()
     test_private_handoff_retention_teardown_collection_and_negative_cases()
     test_order_up_402_public_contract_and_size_boundaries()
+    test_oidc_deployment_workflow_review_only_retention_and_isolation()
     print('test-workflow-proposals.py: all tests passed')
