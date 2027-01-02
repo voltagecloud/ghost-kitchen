@@ -912,7 +912,19 @@ and separate scoped publisher credentials are configured.
      runner, external actions, reusable workflows, OIDC, environments, PR/push
      safety), retains the exact patch bytes privately (`0700`/`0600`), and
      returns only metadata and `proposal_id` for review. Ordinary `publish` and
-     protected path restrictions stay completely intact.
+     protected path restrictions stay completely intact. When
+     `workflow_proposal.handoff: {"enabled": true, "staging_dir": "..."}` is
+     explicitly opted in (disabled by default), `profile.py` and `job-git.py`
+     fail closed unless the dedicated `0700` per-assignment provider-private
+     staging mount is present and `scope.attempt` is a canonical decimal
+     integer, atomically staging the exact retained `.patch`/`.json` pair under
+     `<staging_dir>/<run>/<attempt>/` before teardown. A separate trusted
+     offline collector (`workflow_publisher.py collect-proposal --enabled`)
+     validates staged pairs against the trusted assignment (rejecting links,
+     non-private modes, conflicts, incomplete pairs, and cross-attempt
+     substitution) and atomically copies complete pairs into Order Up `#402`'s
+     `private_artifact_dir/<run>/<attempt>/<proposal_id>.{json,patch}` layout
+     without conferring approval or publish access.
   2. **Phase 2 (external trusted publisher outside worker, `workflow_publisher.py`):**
      Runs outside the worker with distinct operator opt-in and a **separate
      scoped GitHub authority** (refuses missing tokens and strictly refuses to

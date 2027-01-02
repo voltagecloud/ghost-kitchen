@@ -585,7 +585,7 @@ def parse_workflow_proposal_opt_in(raw):
     """
     if raw is None:
         return None
-    allowed_keys = {'enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir'}
+    allowed_keys = {'enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir', 'handoff'}
     require(isinstance(raw, dict) and 'enabled' in raw and set(raw) <= allowed_keys,
             'Invalid workflow proposal operator policy')
     require(type(raw['enabled']) is bool, 'Invalid workflow proposal operator policy')
@@ -609,6 +609,22 @@ def parse_workflow_proposal_opt_in(raw):
     require(isinstance(proposal_dir, str) and proposal_dir.startswith('/')
             and '\0' not in proposal_dir and '..' not in Path(proposal_dir).parts,
             'Invalid workflow proposal operator policy')
+    handoff = {'enabled': False}
+    if 'handoff' in raw and raw['handoff'] is not None:
+        raw_handoff = raw['handoff']
+        require(isinstance(raw_handoff, dict)
+                and set(raw_handoff) <= {'enabled', 'staging_dir'}
+                and type(raw_handoff.get('enabled')) is bool,
+                'Invalid workflow proposal operator policy')
+        staging_dir = raw_handoff.get('staging_dir')
+        if staging_dir is not None:
+            require(isinstance(staging_dir, str) and staging_dir.startswith('/')
+                    and '\0' not in staging_dir and '..' not in Path(staging_dir).parts
+                    and staging_dir != '/home/agent' and not staging_dir.startswith('/home/agent/'),
+                    'Invalid workflow proposal operator policy')
+        if raw_handoff['enabled']:
+            require(staging_dir is not None, 'Invalid workflow proposal operator policy')
+            handoff = {'enabled': True, 'staging_dir': str(Path(staging_dir))}
     if not raw['enabled']:
         return None
     require(bool(workflows or ci_tests), 'Invalid workflow proposal operator policy')
@@ -617,6 +633,7 @@ def parse_workflow_proposal_opt_in(raw):
         'approved_workflows': workflows,
         'approved_ci_tests': ci_tests,
         'proposal_dir': proposal_dir,
+        'handoff': handoff,
     }
 
 
@@ -704,7 +721,7 @@ def normalize_workflow_proposal(raw_text, *, opt_in, profile_developer, profile_
             require(path in approved_ci_set,
                     'Workflow proposal path is not permitted by operator policy')
             scoped_ci_tests.append(path)
-    return {
+    normalized = {
         'enabled': True,
         'proposal_only': True,
         'base': raw['base'],
@@ -714,6 +731,24 @@ def normalize_workflow_proposal(raw_text, *, opt_in, profile_developer, profile_
         'expires_at': expires_at,
         'proposal_dir': opt_in['proposal_dir'],
     }
+    handoff = opt_in.get('handoff') or {'enabled': False}
+    if handoff.get('enabled') is True:
+        attempt = scope.get('attempt')
+        require(isinstance(attempt, str)
+                and re.fullmatch(r'[1-9][0-9]{0,9}', attempt, re.ASCII) is not None
+                and int(attempt) <= 2_147_483_647,
+                'Workflow proposal handoff requires a canonical decimal attempt')
+        staging_dir = handoff['staging_dir']
+        require(os.path.ismount(staging_dir),
+                'Workflow proposal handoff staging storage is not mounted')
+        try:
+            st = os.lstat(staging_dir)
+        except OSError:
+            raise Refused('Workflow proposal handoff staging storage is unavailable') from None
+        require(stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o077) == 0,
+                'Workflow proposal handoff staging storage must be a private directory')
+        normalized['handoff'] = {'enabled': True, 'staging_dir': staging_dir}
+    return normalized
 
 
 def normalize_workflow_draft(raw_text, *, opt_in, profile_owner, scope, target,
@@ -792,6 +827,7 @@ def _validate_publish_policy(raw, *, branch=None, parent_pr=None):
         raise Refused('Invalid publish policy') from None
     require(isinstance(policy, dict) and 'workflow_draft' not in policy
             and 'workflow_proposal' not in policy
+            and 'handoff' not in policy
             and 'parent_pr' not in policy
             and isinstance(policy.get('base'), str)
             and re.fullmatch(r'[0-9a-f]{40}', policy['base']) is not None,
@@ -926,6 +962,7 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
             workflow_proposal_only=True,
             workflow_proposal=normalized_proposal,
             run=scope['run'],
+            attempt=scope['attempt'],
         )
         if profile['github'].get('tokens'):
             settings['tokens'] = profile['github']['tokens']

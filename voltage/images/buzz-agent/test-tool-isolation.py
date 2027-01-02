@@ -546,6 +546,64 @@ class ToolIsolation(unittest.TestCase):
                         profile.start_job_git(record, bad_ev, policy)
                     spawn.assert_not_called()
 
+            # 6. Opt-in private handoff: disabled by default, fails closed when staging storage
+            #    is unmounted/missing/non-private or attempt is non-decimal, and stays off on ordinary jobs.
+            staging_dir = Path(self.dir.name) / 'handoff-staging'
+            staging_dir.mkdir(mode=0o700)
+            os.chmod(staging_dir, 0o700)
+            handoff_opt_in = dict(opt_in, handoff={'enabled': True, 'staging_dir': str(staging_dir)})
+            write_policy(dict(base_project, workflow_proposal=handoff_opt_in))
+
+            # Ordinary job on a handoff-enabled project MUST remain completely unchanged.
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, ordinary_events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertNotIn('workflow_proposal', launch)
+                self.assertNotIn('workflow_proposal_only', launch)
+                self.assertNotIn('attempt', launch)
+
+            # Non-decimal attempt ("attempt-1") fails closed when handoff is enabled.
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, proposal_events, policy)
+                spawn.assert_not_called()
+
+            # Decimal attempt ("2") with mounted private 0700 staging dir succeeds and wires handoff!
+            dec_scope = dict(scope, attempt='2')
+            dec_proposal = dict(valid_proposal, scope=dec_scope)
+            dec_events = dict(
+                proposal_events,
+                BUZZ_JOB_EVENT_SCOPE=json.dumps(dec_scope),
+                BUZZ_JOB_EVENT_WORKFLOW_PROPOSAL=json.dumps(dec_proposal),
+            )
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, dec_events, policy)
+                launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertEqual(launch['attempt'], '2')
+                self.assertEqual(
+                    launch['workflow_proposal']['handoff'],
+                    {'enabled': True, 'staging_dir': str(staging_dir)},
+                )
+
+            # Unmounted staging dir fails closed when handoff is enabled.
+            with patch.object(profile.os.path, 'ismount', side_effect=lambda p: p != str(staging_dir)), \
+                    patch.object(profile.subprocess, 'Popen') as spawn:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, dec_events, policy)
+                spawn.assert_not_called()
+
+            # Non-private staging dir (0755) fails closed when handoff is enabled.
+            os.chmod(staging_dir, 0o755)
+            try:
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, dec_events, policy)
+                    spawn.assert_not_called()
+            finally:
+                os.chmod(staging_dir, 0o700)
+
             for mixed_key, mixed_val in (
                 ('BUZZ_JOB_EVENT_READ_ONLY', '1'),
                 ('BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION', '1'),

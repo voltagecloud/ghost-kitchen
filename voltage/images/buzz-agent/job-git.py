@@ -264,11 +264,13 @@ class Forge:
                   and self.repair is None,
                   'read-only mode cannot combine with write leases')
         self.run_id = settings.get('run')
+        self.attempt = settings.get('attempt')
         workflow_proposal_only = settings.get('workflow_proposal_only', False)
         check(type(workflow_proposal_only) is bool, 'invalid workflow_proposal_only setting')
         self.workflow_proposal_only = False
         self.workflow_proposal = None
         self.proposal_dir = None
+        self.handoff_stager = None
         if workflow_proposal_only or settings.get('workflow_proposal') is not None:
             check(workflow_proposal_only and isinstance(settings.get('workflow_proposal'), dict),
                   'workflow proposal requires proposal-only mode')
@@ -293,7 +295,7 @@ class Forge:
                   'invalid workflow proposal run or branch')
             opt_in_subset = {
                 k: raw_prop[k]
-                for k in ('enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir')
+                for k in ('enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir', 'handoff')
                 if k in raw_prop
             }
             try:
@@ -303,6 +305,27 @@ class Forge:
                 raise Refused(str(err), code=err.category.value) from None
             check(parsed_prop['approved_workflows'] | parsed_prop['approved_ci_tests'] == set(prop_paths),
                   'workflow proposal paths mismatch')
+            if parsed_prop['handoff']['enabled']:
+                check(wp_mod.is_valid_decimal_attempt(self.attempt),
+                      'workflow proposal handoff requires a canonical decimal attempt',
+                      code='attempt_mismatch')
+                try:
+                    assignment = wp_mod.TrustedProposalAssignment(
+                        run=self.run_id,
+                        attempt=self.attempt,
+                        repository=self.repo,
+                        base_ref=self.base,
+                        base=prop_base,
+                        branch=self.branch,
+                        approved_paths=tuple(prop_paths),
+                    )
+                    self.handoff_stager = wp_mod.ProposalHandoffStager(
+                        Path(parsed_prop['handoff']['staging_dir']),
+                        assignment=assignment,
+                        enabled=True,
+                    )
+                except wp_mod.PublisherRefusal as err:
+                    raise Refused(str(err), code=err.category.value) from None
             self.workflow_proposal_only = True
             self.workflow_proposal = {
                 'enabled': True,
@@ -312,6 +335,7 @@ class Forge:
                 'approved_workflows': parsed_prop['approved_workflows'],
                 'approved_ci_tests': parsed_prop['approved_ci_tests'],
                 'expires_at': expires_at,
+                'handoff_enabled': parsed_prop['handoff']['enabled'],
             }
             self.policy_base = prop_base
             self.expires = min(self.expires, expires_at)
@@ -1290,7 +1314,10 @@ class Forge:
             return self.tooling_deliver(req, pack)
         check('id' not in req and 'number' not in req and 'expected_sha' not in req
               and 'workflow_draft' not in req and 'workflow_proposal' not in req
-              and 'parent_pr' not in req, 'request refused')
+              and 'parent_pr' not in req and 'handoff' not in req
+              and 'staging_dir' not in req and 'proposal_dir' not in req
+              and 'private_artifact_dir' not in req and 'destination_dir' not in req,
+              'request refused')
         if action == 'propose_workflow':
             return self.propose_workflow(req, patch)
         number = req.get('pr')
@@ -1489,7 +1516,7 @@ class Forge:
                 approved_ci_tests=self.workflow_proposal['approved_ci_tests'],
             )
             store = wp_mod.ProposalStore(self.proposal_dir)
-            return store.retain(
+            retained = store.retain(
                 repository=self.repo,
                 base_ref=self.base,
                 base=parent,
@@ -1499,7 +1526,11 @@ class Forge:
                 candidate_tree=tree,
                 patch_bytes=patch,
                 reviews=reviews,
+                attempt=self.attempt,
             )
+            if self.handoff_stager is not None:
+                self.handoff_stager.stage_from_store(store, retained['proposal_id'])
+            return retained
         except wp_mod.PublisherRefusal as err:
             raise Refused(str(err), code=err.category.value, retryable=err.retryable,
                           extra=err.extra) from None

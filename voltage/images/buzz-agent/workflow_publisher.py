@@ -26,12 +26,16 @@ Phase 2 (external trusted publisher):
 from __future__ import annotations
 
 from dataclasses import dataclass
+import argparse
+import errno
 from enum import Enum
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
+import sys
 import tempfile
 import time
 
@@ -41,6 +45,7 @@ PURPOSE_V2 = 'buzz:workflow-draft:v2'
 MERGE_MODE = 'human_manual'
 MAX_PATCH_BYTES = 16 * 1024 * 1024
 MAX_WORKFLOW_BYTES = 256 * 1024
+MAX_PROPOSAL_META_BYTES = 256 * 1024
 MAX_PROPOSALS = 64
 MAX_V2_PATHS = 64
 MAX_LIFETIME_SECS = 4 * 3600
@@ -49,6 +54,8 @@ OID_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 PUBKEY_RE = re.compile(r'^[0-9a-f]{64}$')
 RUN_ID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+ATTEMPT_RE = re.compile(r'^[1-9][0-9]{0,9}$', re.ASCII)
+PAIR_FILENAME_RE = re.compile(r'^([0-9a-f]{64})\.(json|patch)$', re.ASCII)
 BRANCH_RE = re.compile(r'^order-up/[A-Za-z0-9][A-Za-z0-9_-]{0,150}$')
 REPO_RE = re.compile(r'^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$', re.ASCII)
 BASE_REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$', re.ASCII)
@@ -126,6 +133,11 @@ class FailureCategory(str, Enum):
     SIGNING_UNAVAILABLE = 'signing_unavailable'
     GITHUB_ERROR = 'github_error'
     INVALID_PROPOSAL = 'invalid_proposal'
+    HANDOFF_DISABLED = 'handoff_disabled'
+    HANDOFF_STORAGE_UNAVAILABLE = 'handoff_storage_unavailable'
+    HANDOFF_INVALID_PATH = 'handoff_invalid_path'
+    HANDOFF_CONFLICT = 'handoff_conflict'
+    ATTEMPT_MISMATCH = 'attempt_mismatch'
 
 
 class PublisherRefusal(Exception):
@@ -212,6 +224,58 @@ def validate_v2_paths(paths: list[str]) -> list[str]:
     return list(paths)
 
 
+def is_valid_decimal_attempt(value: object) -> bool:
+    """Validate a canonical positive decimal attempt identifier (no leading zeros)."""
+    return (
+        isinstance(value, str)
+        and ATTEMPT_RE.fullmatch(value) is not None
+        and int(value) <= 2_147_483_647
+    )
+
+
+def validate_safe_abs_dir(value: object, *, label: str) -> Path:
+    """Validate an absolute directory path without NUL bytes or parent traversal."""
+    if not (
+        isinstance(value, str)
+        and 1 <= len(value) <= 4096
+        and value.startswith('/')
+        and '\0' not in value
+    ):
+        raise PublisherRefusal(FailureCategory.HANDOFF_INVALID_PATH, f'invalid {label}')
+    path = Path(value)
+    if '..' in path.parts:
+        raise PublisherRefusal(FailureCategory.HANDOFF_INVALID_PATH, f'invalid {label}')
+    return path
+
+
+def parse_handoff_opt_in(raw: object) -> dict:
+    """Validate optional provider-to-trusted-collector handoff opt-in (disabled by default)."""
+    if raw is None:
+        return {'enabled': False}
+    if not isinstance(raw, dict) or type(raw.get('enabled')) is not bool:
+        raise PublisherRefusal(
+            FailureCategory.OPERATOR_OPT_IN_REQUIRED,
+            'invalid workflow proposal handoff configuration',
+        )
+    allowed_keys = {'enabled', 'staging_dir'}
+    if not (set(raw) <= allowed_keys):
+        raise PublisherRefusal(
+            FailureCategory.OPERATOR_OPT_IN_REQUIRED,
+            'unknown keys in workflow proposal handoff configuration',
+        )
+    staging_dir = raw.get('staging_dir')
+    if staging_dir is not None:
+        validate_safe_abs_dir(staging_dir, label='handoff staging_dir')
+    if not raw['enabled']:
+        return {'enabled': False}
+    if staging_dir is None:
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            'handoff staging_dir is required when proposal handoff is enabled',
+        )
+    return {'enabled': True, 'staging_dir': str(Path(staging_dir))}
+
+
 def parse_operator_opt_in(raw: dict | None) -> dict:
     """Validate distinct operator opt-in for two-phase workflow proposals / publisher.
 
@@ -232,12 +296,13 @@ def parse_operator_opt_in(raw: dict | None) -> dict:
             FailureCategory.OPERATOR_OPT_IN_REQUIRED,
             'workflow proposal/publisher operator opt-in is disabled',
         )
-    allowed_keys = {'enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir'}
+    allowed_keys = {'enabled', 'approved_workflows', 'approved_ci_tests', 'proposal_dir', 'handoff'}
     if not (set(raw) <= allowed_keys):
         raise PublisherRefusal(
             FailureCategory.OPERATOR_OPT_IN_REQUIRED,
             'unknown keys in workflow operator opt-in',
         )
+    handoff = parse_handoff_opt_in(raw.get('handoff'))
     raw_wf = raw.get('approved_workflows', [])
     raw_ci = raw.get('approved_ci_tests', [])
     if not isinstance(raw_wf, list) or not isinstance(raw_ci, list):
@@ -270,6 +335,7 @@ def parse_operator_opt_in(raw: dict | None) -> dict:
         'enabled': True,
         'approved_workflows': frozenset(approved_wf),
         'approved_ci_tests': frozenset(approved_ci),
+        'handoff': handoff,
     }
 
 
@@ -607,6 +673,7 @@ class ProposalStore:
         candidate_tree: str,
         patch_bytes: bytes,
         reviews: list[dict],
+        attempt: str | None = None,
         now: int | None = None,
     ) -> dict:
         if not (0 < len(patch_bytes) <= MAX_PATCH_BYTES):
@@ -639,6 +706,20 @@ class ProposalStore:
             'created_at': created_at,
             'reviews': reviews,
         }
+        if attempt is not None:
+            if not (isinstance(attempt, str) and 0 < len(attempt) <= 64 and '\0' not in attempt):
+                raise PublisherRefusal(FailureCategory.ATTEMPT_MISMATCH, 'invalid proposal attempt')
+            record['attempt'] = attempt
+        if meta_path.exists() and patch_path.exists():
+            _existing_meta_bytes, existing_patch, existing_meta = self.load_raw(proposal_id)
+            comparable_new = {k: v for k, v in record.items() if k != 'created_at'}
+            comparable_old = {k: v for k, v in existing_meta.items() if k != 'created_at'}
+            if existing_patch == patch_bytes and comparable_old == comparable_new:
+                return self.public_metadata(existing_meta)
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_CONFLICT,
+                'conflicting proposal already exists in proposal store',
+            )
         _atomic_write_bytes(patch_path, patch_bytes, mode=0o600)
         _atomic_write_bytes(meta_path, json.dumps(record, sort_keys=True).encode('utf-8'), mode=0o600)
         return self.public_metadata(record)
@@ -646,7 +727,7 @@ class ProposalStore:
     @staticmethod
     def public_metadata(record: dict) -> dict:
         """Return ONLY review metadata/reference (never raw patch or secret material)."""
-        return {
+        out = {
             'status': 'proposed',
             'proposal_id': record['proposal_id'],
             'repository': record['repository'],
@@ -662,19 +743,52 @@ class ProposalStore:
             'created_at': record['created_at'],
             'reviews': list(record.get('reviews', [])),
         }
+        if 'attempt' in record:
+            out['attempt'] = record['attempt']
+        return out
 
-    def load(self, proposal_id: str) -> tuple[dict, bytes]:
-        meta_path, patch_path = self._proposal_paths(proposal_id)
-        if not meta_path.is_file() or not patch_path.is_file():
-            raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'retained proposal not found')
-        meta = json.loads(meta_path.read_text(encoding='utf-8'))
-        patch_bytes = patch_path.read_bytes()
+    def load_raw(self, proposal_id: str) -> tuple[bytes, bytes, dict]:
+        """Load the exact retained .json and .patch bytes with O_NOFOLLOW + private-file checks."""
+        if not SHA256_RE.fullmatch(proposal_id):
+            raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid proposal_id')
+        dir_fd = _require_private_dir_fd(self.root, label='proposal store directory')
+        try:
+            meta_bytes = _read_private_regular_file(
+                dir_fd,
+                f'{proposal_id}.json',
+                max_bytes=MAX_PROPOSAL_META_BYTES,
+                label='proposal metadata',
+            )
+            patch_bytes = _read_private_regular_file(
+                dir_fd,
+                f'{proposal_id}.patch',
+                max_bytes=MAX_PATCH_BYTES,
+                label='proposal patch',
+            )
+        finally:
+            os.close(dir_fd)
+        try:
+            meta = json.loads(meta_bytes.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                'retained proposal metadata is not valid UTF-8 JSON',
+            ) from None
+        if not isinstance(meta, dict):
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                'retained proposal metadata must be a JSON object',
+            )
         actual_sha = hashlib.sha256(patch_bytes).hexdigest()
         if actual_sha != meta.get('patch_sha256'):
             raise PublisherRefusal(
                 FailureCategory.PATCH_MISMATCH,
                 'retained patch digest does not match proposal metadata',
             )
+        return meta_bytes, patch_bytes, meta
+
+    def load(self, proposal_id: str) -> tuple[dict, bytes]:
+        _meta_bytes, patch_bytes, meta = self.load_raw(proposal_id)
         return meta, patch_bytes
 
 
@@ -1211,3 +1325,825 @@ class TrustedWorkflowPublisher:
             'pr_url': pr_url,
             'reconciled': reconciled,
         }
+
+
+# ---------------------------------------------------------------------------
+# Opt-in provider-to-trusted-collector private proposal handoff (Order Up #402)
+# ---------------------------------------------------------------------------
+
+
+def _validate_single_segment(name: str, *, label: str) -> str:
+    if not (isinstance(name, str) and name and '/' not in name and '\0' not in name and name not in ('.', '..')):
+        raise PublisherRefusal(FailureCategory.HANDOFF_INVALID_PATH, f'invalid {label}')
+    return name
+
+
+def _require_private_dir_fd(path: Path, *, label: str) -> int:
+    """Open an existing, non-symlink, private (0700 or stricter) directory via O_NOFOLLOW."""
+    safe_path = validate_safe_abs_dir(str(path), label=label)
+    try:
+        fd = os.open(str(safe_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            f'{label} does not exist',
+        ) from None
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must be a real directory, not a symlink',
+            ) from None
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            f'{label} is inaccessible',
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PublisherRefusal(FailureCategory.HANDOFF_INVALID_PATH, f'{label} must be a directory')
+        if (st.st_mode & 0o077) != 0:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must enforce private permissions (no group or other access)',
+            )
+        if st.st_uid not in (os.geteuid(), 0):
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must be owned by the current user or root',
+            )
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _open_private_subdir_fd(parent_fd: int, name: str, *, create: bool, label: str) -> int:
+    """Open (optionally creating 0700) a non-symlink private child directory via dir_fd."""
+    _validate_single_segment(name, label=label)
+    created = False
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+                f'could not create {label}',
+            ) from None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            f'{label} does not exist',
+        ) from None
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must be a real directory, not a symlink',
+            ) from None
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            f'{label} is inaccessible',
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PublisherRefusal(FailureCategory.HANDOFF_INVALID_PATH, f'{label} must be a directory')
+        if created:
+            os.fchmod(fd, 0o700)
+            os.fsync(parent_fd)
+            st = os.fstat(fd)
+        if (st.st_mode & 0o077) != 0:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must enforce private permissions (no group or other access)',
+            )
+        if st.st_uid not in (os.geteuid(), 0):
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must be owned by the current user or root',
+            )
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_private_regular_file(dir_fd: int, name: str, *, max_bytes: int, label: str) -> bytes:
+    """Read a bounded private regular file via dir_fd + O_NOFOLLOW, rejecting symlinks and hard links."""
+    _validate_single_segment(name, label=label)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, f'{label} not found') from None
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must not be a symlink',
+            ) from None
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            f'{label} is inaccessible',
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PublisherRefusal(FailureCategory.HANDOFF_INVALID_PATH, f'{label} must be a regular file')
+        if st.st_nlink != 1:
+            raise PublisherRefusal(FailureCategory.HANDOFF_INVALID_PATH, f'{label} must not be a hard link')
+        if (st.st_mode & 0o077) != 0:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must enforce private permissions (no group or other access)',
+            )
+        if st.st_uid not in (os.geteuid(), 0):
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                f'{label} must be owned by the current user or root',
+            )
+        if not (0 < st.st_size <= max_bytes):
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                f'{label} is empty or exceeds size limit',
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not (0 < total <= max_bytes) or total != st.st_size:
+            raise PublisherRefusal(
+                FailureCategory.INVALID_PROPOSAL,
+                f'{label} size changed or exceeds size limit',
+            )
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_private_file_at(dir_fd: int, name: str, data: bytes, *, mode: int = 0o600) -> None:
+    """Atomically create/replace a 0600 regular file inside dir_fd via temp file + fsync + replace."""
+    _validate_single_segment(name, label='target file')
+    tmp_name = f'.tmp-{os.getpid()}-{os.urandom(12).hex()}'
+    tmp_fd = os.open(
+        tmp_name,
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+        mode,
+        dir_fd=dir_fd,
+    )
+    try:
+        os.fchmod(tmp_fd, mode)
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(tmp_fd, view[written:])
+            if n <= 0:
+                raise OSError('short write')
+            written += n
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = -1
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except Exception:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _lstat_exists_at(dir_fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+
+
+def _write_pair_atomically_at(
+    dir_fd: int,
+    proposal_id: str,
+    meta_bytes: bytes,
+    patch_bytes: bytes,
+    *,
+    max_meta_bytes: int,
+    max_patch_bytes: int,
+) -> str:
+    """Atomically expose a complete (patch, json) pair inside dir_fd.
+
+    Writes `.patch` first (durably fsynced) and `.json` second (commit marker).
+    - If both exist with identical bytes: returns 'idempotent'.
+    - If only `.patch` exists with identical bytes (interrupted prior write):
+      completes `.json` atomically and returns 'recovered'.
+    - If neither exists: writes `.patch` then `.json` and returns 'written'.
+    - Any symlink, hard link, bad permission, orphaned `.json`, or differing
+      bytes fails closed with HANDOFF_CONFLICT / HANDOFF_INVALID_PATH.
+    """
+    meta_name = f'{proposal_id}.json'
+    patch_name = f'{proposal_id}.patch'
+    meta_st = _lstat_exists_at(dir_fd, meta_name)
+    patch_st = _lstat_exists_at(dir_fd, patch_name)
+
+    if meta_st is not None and patch_st is None:
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_CONFLICT,
+            'orphaned proposal metadata exists without patch at destination',
+        )
+
+    if patch_st is not None and meta_st is not None:
+        existing_patch = _read_private_regular_file(
+            dir_fd, patch_name, max_bytes=max_patch_bytes, label='existing proposal patch'
+        )
+        existing_meta = _read_private_regular_file(
+            dir_fd, meta_name, max_bytes=max_meta_bytes, label='existing proposal metadata'
+        )
+        if existing_patch == patch_bytes and existing_meta == meta_bytes:
+            return 'idempotent'
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_CONFLICT,
+            'conflicting proposal pair already exists at destination',
+        )
+
+    if patch_st is not None and meta_st is None:
+        existing_patch = _read_private_regular_file(
+            dir_fd, patch_name, max_bytes=max_patch_bytes, label='existing partial proposal patch'
+        )
+        if existing_patch != patch_bytes:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_CONFLICT,
+                'conflicting partial proposal patch exists at destination',
+            )
+        _atomic_write_private_file_at(dir_fd, meta_name, meta_bytes, mode=0o600)
+        return 'recovered'
+
+    _atomic_write_private_file_at(dir_fd, patch_name, patch_bytes, mode=0o600)
+    _atomic_write_private_file_at(dir_fd, meta_name, meta_bytes, mode=0o600)
+    return 'written'
+
+
+@dataclass(frozen=True)
+class TrustedProposalAssignment:
+    """Trusted per-assignment binding for private proposal staging and collection.
+
+    Constructed ONLY from trusted operator/controller assignment state, never
+    from worker-chosen paths, metadata, or environment variables.
+    """
+
+    run: str
+    attempt: str
+    repository: str
+    base_ref: str
+    base: str
+    branch: str
+    approved_paths: tuple[str, ...]
+    max_proposals: int = MAX_PROPOSALS
+    max_patch_bytes: int = MAX_PATCH_BYTES
+    max_meta_bytes: int = MAX_PROPOSAL_META_BYTES
+
+    def __post_init__(self) -> None:
+        if not (isinstance(self.run, str) and RUN_ID_RE.fullmatch(self.run)):
+            raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'invalid assignment run UUID')
+        if not is_valid_decimal_attempt(self.attempt):
+            raise PublisherRefusal(
+                FailureCategory.ATTEMPT_MISMATCH,
+                'assignment attempt must be a canonical positive decimal integer',
+            )
+        if not (
+            isinstance(self.repository, str)
+            and REPO_RE.fullmatch(self.repository)
+            and not any(part in ('.', '..') for part in self.repository.split('/'))
+        ):
+            raise PublisherRefusal(FailureCategory.REPOSITORY_MISMATCH, 'invalid assignment repository')
+        if not (isinstance(self.base_ref, str) and BASE_REF_RE.fullmatch(self.base_ref)):
+            raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'invalid assignment base_ref')
+        if not (isinstance(self.base, str) and OID_RE.fullmatch(self.base)):
+            raise PublisherRefusal(FailureCategory.BASE_DRIFT, 'invalid assignment base OID')
+        derived_branch = f'order-up/pa-{self.run[:8]}-{self.run[:8]}'
+        if not (
+            isinstance(self.branch, str)
+            and BRANCH_RE.fullmatch(self.branch)
+            and self.branch == derived_branch
+        ):
+            raise PublisherRefusal(FailureCategory.BRANCH_MISMATCH, 'assignment branch mismatch')
+        validated_paths = tuple(validate_v2_paths(list(self.approved_paths)))
+        object.__setattr__(self, 'approved_paths', validated_paths)
+        if type(self.max_proposals) is not int or not (1 <= self.max_proposals <= MAX_PROPOSALS):
+            raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'invalid assignment max_proposals')
+        if type(self.max_patch_bytes) is not int or not (1 <= self.max_patch_bytes <= MAX_PATCH_BYTES):
+            raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'invalid assignment max_patch_bytes')
+        if type(self.max_meta_bytes) is not int or not (1 <= self.max_meta_bytes <= MAX_PROPOSAL_META_BYTES):
+            raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'invalid assignment max_meta_bytes')
+
+    @classmethod
+    def from_dict(cls, raw: object) -> 'TrustedProposalAssignment':
+        if not isinstance(raw, dict):
+            raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'invalid trusted assignment object')
+        required = {'run', 'attempt', 'repository', 'base_ref', 'base', 'branch', 'approved_paths'}
+        optional = {'max_proposals', 'max_patch_bytes', 'max_meta_bytes'}
+        if not (required <= set(raw) <= (required | optional)):
+            raise PublisherRefusal(
+                FailureCategory.SCOPE_MISMATCH,
+                'trusted assignment has missing or unknown fields',
+            )
+        if not isinstance(raw['approved_paths'], list):
+            raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'approved_paths must be a list')
+        return cls(
+            run=raw['run'],
+            attempt=raw['attempt'],
+            repository=raw['repository'],
+            base_ref=raw['base_ref'],
+            base=raw['base'],
+            branch=raw['branch'],
+            approved_paths=tuple(raw['approved_paths']),
+            max_proposals=raw.get('max_proposals', MAX_PROPOSALS),
+            max_patch_bytes=raw.get('max_patch_bytes', MAX_PATCH_BYTES),
+            max_meta_bytes=raw.get('max_meta_bytes', MAX_PROPOSAL_META_BYTES),
+        )
+
+
+def validate_proposal_pair(
+    meta_bytes: bytes,
+    patch_bytes: bytes,
+    *,
+    assignment: TrustedProposalAssignment,
+    expected_proposal_id: str | None = None,
+) -> dict:
+    """Strictly validate a proposal (.json, .patch) pair against a trusted assignment."""
+    if not (0 < len(meta_bytes) <= assignment.max_meta_bytes):
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'proposal metadata empty or too large')
+    if not (0 < len(patch_bytes) <= assignment.max_patch_bytes):
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'proposal patch empty or too large')
+    try:
+        meta = json.loads(meta_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise PublisherRefusal(
+            FailureCategory.INVALID_PROPOSAL,
+            'proposal metadata must be valid UTF-8 JSON',
+        ) from None
+    if not isinstance(meta, dict):
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'proposal metadata must be a JSON object')
+
+    required_keys = {
+        'status',
+        'proposal_id',
+        'repository',
+        'base_ref',
+        'base',
+        'branch',
+        'run',
+        'attempt',
+        'paths',
+        'candidate_tree',
+        'patch_sha256',
+        'patch_bytes',
+        'draft_only',
+        'created_at',
+        'reviews',
+    }
+    if set(meta) != required_keys:
+        raise PublisherRefusal(
+            FailureCategory.INVALID_PROPOSAL,
+            'proposal metadata has missing or unknown fields',
+        )
+    if meta['status'] != 'proposed':
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'proposal status must be proposed')
+    if meta['draft_only'] is not True:
+        raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'proposal must require draft_only=true')
+    if type(meta['created_at']) is not int or meta['created_at'] <= 0:
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid proposal created_at')
+    if meta['run'] != assignment.run:
+        raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'proposal run does not match assignment')
+    if not is_valid_decimal_attempt(meta['attempt']) or meta['attempt'] != assignment.attempt:
+        raise PublisherRefusal(
+            FailureCategory.ATTEMPT_MISMATCH,
+            'proposal attempt does not match assignment',
+        )
+    if meta['repository'] != assignment.repository:
+        raise PublisherRefusal(
+            FailureCategory.REPOSITORY_MISMATCH,
+            'proposal repository does not match assignment',
+        )
+    if meta['base_ref'] != assignment.base_ref:
+        raise PublisherRefusal(FailureCategory.SCOPE_MISMATCH, 'proposal base_ref does not match assignment')
+    if meta['base'] != assignment.base:
+        raise PublisherRefusal(FailureCategory.BASE_DRIFT, 'proposal base does not match assignment')
+    if meta['branch'] != assignment.branch:
+        raise PublisherRefusal(FailureCategory.BRANCH_MISMATCH, 'proposal branch does not match assignment')
+    if not (isinstance(meta['candidate_tree'], str) and OID_RE.fullmatch(meta['candidate_tree'])):
+        raise PublisherRefusal(FailureCategory.TREE_MISMATCH, 'invalid proposal candidate_tree')
+
+    paths = validate_v2_paths(meta['paths'])
+    if not (set(paths) <= set(assignment.approved_paths)):
+        raise PublisherRefusal(
+            FailureCategory.UNAPPROVED_PATH,
+            'proposal paths exceed assignment approved_paths',
+        )
+
+    if type(meta['patch_bytes']) is not int or meta['patch_bytes'] != len(patch_bytes):
+        raise PublisherRefusal(
+            FailureCategory.PATCH_MISMATCH,
+            'proposal patch_bytes does not match actual patch size',
+        )
+    if not (isinstance(meta['patch_sha256'], str) and SHA256_RE.fullmatch(meta['patch_sha256'])):
+        raise PublisherRefusal(FailureCategory.PATCH_MISMATCH, 'invalid proposal patch_sha256')
+    actual_sha = hashlib.sha256(patch_bytes).hexdigest()
+    if actual_sha != meta['patch_sha256']:
+        raise PublisherRefusal(
+            FailureCategory.PATCH_MISMATCH,
+            'proposal patch digest does not match patch bytes',
+        )
+
+    derived_id = hashlib.sha256(
+        f"{meta['repository']}\0{meta['base']}\0{meta['candidate_tree']}\0{meta['patch_sha256']}".encode('ascii')
+    ).hexdigest()
+    if meta['proposal_id'] != derived_id:
+        raise PublisherRefusal(
+            FailureCategory.INVALID_PROPOSAL,
+            'proposal_id does not match derived proposal digest',
+        )
+    if expected_proposal_id is not None and expected_proposal_id != derived_id:
+        raise PublisherRefusal(
+            FailureCategory.INVALID_PROPOSAL,
+            'proposal filename does not match derived proposal_id',
+        )
+
+    reviews = meta['reviews']
+    if not isinstance(reviews, list) or len(reviews) > MAX_V2_PATHS:
+        raise PublisherRefusal(FailureCategory.INVALID_PROPOSAL, 'invalid proposal reviews')
+    for rev in reviews:
+        if not isinstance(rev, dict) or rev.get('passed') is not True:
+            raise PublisherRefusal(
+                FailureCategory.PRIVILEGE_ESCALATION,
+                'proposal contains unpassed workflow safety review',
+            )
+    return meta
+
+
+class ProposalHandoffStager:
+    """Provider-private per-assignment staging writer that preserves retained pairs before teardown.
+
+    Disabled by default; fails closed when enabled if the provisioned private
+    staging directory is missing, symlinked, or non-private. Never mounts or
+    writes directly into Order Up's controller-private artifact store.
+    """
+
+    def __init__(
+        self,
+        staging_root: Path,
+        *,
+        assignment: TrustedProposalAssignment,
+        enabled: bool = False,
+    ):
+        if not enabled:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_DISABLED,
+                'proposal handoff staging is disabled by default',
+            )
+        self.staging_root = validate_safe_abs_dir(str(staging_root), label='handoff staging directory')
+        self.assignment = assignment
+        # Fail closed immediately if required trusted staging storage is missing or unsafe.
+        root_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        os.close(root_fd)
+
+    def stage_pair(self, meta_bytes: bytes, patch_bytes: bytes) -> dict:
+        """Validate and atomically stage an exact (.json, .patch) pair for this assignment."""
+        meta = validate_proposal_pair(meta_bytes, patch_bytes, assignment=self.assignment)
+        proposal_id = meta['proposal_id']
+        root_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        run_fd = -1
+        attempt_fd = -1
+        try:
+            run_fd = _open_private_subdir_fd(
+                root_fd, self.assignment.run, create=True, label='handoff staging run directory'
+            )
+            attempt_fd = _open_private_subdir_fd(
+                run_fd, self.assignment.attempt, create=True, label='handoff staging attempt directory'
+            )
+            existing_jsons = {
+                entry for entry in os.listdir(attempt_fd) if entry.endswith('.json')
+            }
+            if f'{proposal_id}.json' not in existing_jsons and len(existing_jsons) >= self.assignment.max_proposals:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'handoff staging store is full for assignment',
+                )
+            outcome = _write_pair_atomically_at(
+                attempt_fd,
+                proposal_id,
+                meta_bytes,
+                patch_bytes,
+                max_meta_bytes=self.assignment.max_meta_bytes,
+                max_patch_bytes=self.assignment.max_patch_bytes,
+            )
+        finally:
+            if attempt_fd >= 0:
+                os.close(attempt_fd)
+            if run_fd >= 0:
+                os.close(run_fd)
+            os.close(root_fd)
+        return {
+            'status': 'staged',
+            'proposal_id': proposal_id,
+            'run': self.assignment.run,
+            'attempt': self.assignment.attempt,
+            'write_outcome': outcome,
+        }
+
+    def stage_from_store(self, store: ProposalStore, proposal_id: str) -> dict:
+        """Stage the exact original (.json, .patch) pair retained in ProposalStore."""
+        meta_bytes, patch_bytes, _meta = store.load_raw(proposal_id)
+        return self.stage_pair(meta_bytes, patch_bytes)
+
+
+class WorkflowProposalCollector:
+    """Separate trusted offline collector copying staged pairs into Order Up #402's private layout.
+
+    Copies validated pairs from:
+      <staging_root>/<run UUID>/<decimal attempt>/<64-hex proposal_id>.{json,patch}
+    into:
+      <private_artifact_dir>/<run UUID>/<decimal attempt>/<64-hex proposal_id>.{json,patch}
+
+    Disabled by default. Never trusts worker-chosen source, destination, or
+    authority. Never confers approval or publish access.
+    """
+
+    def __init__(
+        self,
+        *,
+        staging_root: Path,
+        private_artifact_dir: Path,
+        enabled: bool = False,
+    ):
+        if not enabled:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_DISABLED,
+                'proposal handoff collector is disabled by default',
+            )
+        self.staging_root = validate_safe_abs_dir(str(staging_root), label='handoff staging directory')
+        self.private_artifact_dir = validate_safe_abs_dir(
+            str(private_artifact_dir), label='private_artifact_dir'
+        )
+        src_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        try:
+            dst_fd = _require_private_dir_fd(self.private_artifact_dir, label='private_artifact_dir')
+            try:
+                src_st = os.fstat(src_fd)
+                dst_st = os.fstat(dst_fd)
+                if (src_st.st_dev, src_st.st_ino) == (dst_st.st_dev, dst_st.st_ino):
+                    raise PublisherRefusal(
+                        FailureCategory.HANDOFF_INVALID_PATH,
+                        'staging_root and private_artifact_dir must be distinct directories',
+                    )
+            finally:
+                os.close(dst_fd)
+        finally:
+            os.close(src_fd)
+        src_res = self.staging_root.resolve()
+        dst_res = self.private_artifact_dir.resolve()
+        if src_res in dst_res.parents or dst_res in src_res.parents:
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                'staging_root and private_artifact_dir must not overlap',
+            )
+
+    def collect_assignment(self, assignment: TrustedProposalAssignment) -> dict:
+        """Validate all staged pairs for a trusted assignment and atomically copy into private_artifact_dir."""
+        src_root_fd = _require_private_dir_fd(self.staging_root, label='handoff staging directory')
+        src_run_fd = -1
+        src_attempt_fd = -1
+        validated_pairs: list[tuple[str, bytes, bytes, dict]] = []
+        try:
+            src_run_fd = _open_private_subdir_fd(
+                src_root_fd, assignment.run, create=False, label='staged run directory'
+            )
+            src_attempt_fd = _open_private_subdir_fd(
+                src_run_fd, assignment.attempt, create=False, label='staged attempt directory'
+            )
+            entries = sorted(os.listdir(src_attempt_fd))
+            json_ids: set[str] = set()
+            patch_ids: set[str] = set()
+            for name in entries:
+                match = PAIR_FILENAME_RE.fullmatch(name)
+                if match is None:
+                    raise PublisherRefusal(
+                        FailureCategory.HANDOFF_INVALID_PATH,
+                        'unexpected entry in staged proposal directory',
+                    )
+                pid, ext = match.group(1), match.group(2)
+                if ext == 'json':
+                    json_ids.add(pid)
+                else:
+                    patch_ids.add(pid)
+            if json_ids != patch_ids:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'incomplete proposal pair in staged directory',
+                )
+            if len(json_ids) > assignment.max_proposals:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'staged proposal count exceeds assignment bound',
+                )
+            for pid in sorted(json_ids):
+                meta_bytes = _read_private_regular_file(
+                    src_attempt_fd,
+                    f'{pid}.json',
+                    max_bytes=assignment.max_meta_bytes,
+                    label='staged proposal metadata',
+                )
+                patch_bytes = _read_private_regular_file(
+                    src_attempt_fd,
+                    f'{pid}.patch',
+                    max_bytes=assignment.max_patch_bytes,
+                    label='staged proposal patch',
+                )
+                meta = validate_proposal_pair(
+                    meta_bytes,
+                    patch_bytes,
+                    assignment=assignment,
+                    expected_proposal_id=pid,
+                )
+                validated_pairs.append((pid, meta_bytes, patch_bytes, meta))
+        finally:
+            if src_attempt_fd >= 0:
+                os.close(src_attempt_fd)
+            if src_run_fd >= 0:
+                os.close(src_run_fd)
+            os.close(src_root_fd)
+
+        dst_root_fd = _require_private_dir_fd(self.private_artifact_dir, label='private_artifact_dir')
+        dst_run_fd = -1
+        dst_attempt_fd = -1
+        collected: list[dict] = []
+        try:
+            dst_run_fd = _open_private_subdir_fd(
+                dst_root_fd, assignment.run, create=True, label='controller run directory'
+            )
+            dst_attempt_fd = _open_private_subdir_fd(
+                dst_run_fd, assignment.attempt, create=True, label='controller attempt directory'
+            )
+            existing_dst_ids = {
+                m.group(1)
+                for entry in os.listdir(dst_attempt_fd)
+                for m in (PAIR_FILENAME_RE.fullmatch(entry),)
+                if m is not None and m.group(2) == 'json'
+            }
+            incoming_ids = {pid for pid, _, _, _ in validated_pairs}
+            if len(existing_dst_ids | incoming_ids) > assignment.max_proposals:
+                raise PublisherRefusal(
+                    FailureCategory.INVALID_PROPOSAL,
+                    'controller private_artifact_dir proposal count exceeds assignment bound',
+                )
+            for pid, meta_bytes, patch_bytes, meta in validated_pairs:
+                outcome = _write_pair_atomically_at(
+                    dst_attempt_fd,
+                    pid,
+                    meta_bytes,
+                    patch_bytes,
+                    max_meta_bytes=assignment.max_meta_bytes,
+                    max_patch_bytes=assignment.max_patch_bytes,
+                )
+                collected.append({
+                    'proposal_id': pid,
+                    'patch_sha256': meta['patch_sha256'],
+                    'patch_bytes': meta['patch_bytes'],
+                    'candidate_tree': meta['candidate_tree'],
+                    'paths': list(meta['paths']),
+                    'outcome': outcome,
+                })
+        finally:
+            if dst_attempt_fd >= 0:
+                os.close(dst_attempt_fd)
+            if dst_run_fd >= 0:
+                os.close(dst_run_fd)
+            os.close(dst_root_fd)
+
+        return {
+            'status': 'collected',
+            'run': assignment.run,
+            'attempt': assignment.attempt,
+            'repository': assignment.repository,
+            'branch': assignment.branch,
+            'count': len(collected),
+            'collected': collected,
+            'approval_granted': False,
+            'publish_access': False,
+        }
+
+
+def _load_trusted_assignment_file(path: Path) -> TrustedProposalAssignment:
+    safe_path = validate_safe_abs_dir(str(path), label='assignment file')
+    try:
+        parent_fd = os.open(str(safe_path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            'trusted assignment file directory does not exist',
+        ) from None
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PublisherRefusal(
+                FailureCategory.HANDOFF_INVALID_PATH,
+                'trusted assignment file directory must not be a symlink',
+            ) from None
+        raise PublisherRefusal(
+            FailureCategory.HANDOFF_STORAGE_UNAVAILABLE,
+            'trusted assignment file directory is inaccessible',
+        ) from None
+    try:
+        raw_bytes = _read_private_regular_file(
+            parent_fd,
+            safe_path.name,
+            max_bytes=MAX_PROPOSAL_META_BYTES,
+            label='trusted assignment file',
+        )
+    finally:
+        os.close(parent_fd)
+    try:
+        data = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise PublisherRefusal(
+            FailureCategory.SCOPE_MISMATCH,
+            'trusted assignment file must be valid UTF-8 JSON',
+        ) from None
+    return TrustedProposalAssignment.from_dict(data)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Trusted offline CLI entrypoint for opt-in proposal handoff collection."""
+    parser = argparse.ArgumentParser(
+        prog='workflow_publisher.py',
+        description='Trusted offline collector for private workflow proposal handoff.',
+    )
+    sub = parser.add_subparsers(dest='command', required=True)
+    collect = sub.add_parser(
+        'collect-proposal',
+        help='Copy validated proposal pairs from provider staging into Order Up private_artifact_dir.',
+    )
+    collect.add_argument(
+        '--enabled',
+        action='store_true',
+        default=False,
+        help='Explicit operator opt-in (disabled by default).',
+    )
+    collect.add_argument('--staging-dir', required=True, help='Absolute path to private staging root.')
+    collect.add_argument(
+        '--private-artifact-dir',
+        required=True,
+        help='Absolute path to controller private_artifact_dir.',
+    )
+    collect.add_argument(
+        '--assignment-file',
+        required=True,
+        help='Absolute path to private 0600 JSON file binding run, attempt, repo, branch, base, approved_paths.',
+    )
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == 'collect-proposal':
+            if not args.enabled:
+                raise PublisherRefusal(
+                    FailureCategory.HANDOFF_DISABLED,
+                    'proposal handoff collector is disabled by default; pass --enabled to opt in',
+                )
+            assignment = _load_trusted_assignment_file(Path(args.assignment_file))
+            collector = WorkflowProposalCollector(
+                staging_root=Path(args.staging_dir),
+                private_artifact_dir=Path(args.private_artifact_dir),
+                enabled=True,
+            )
+            result = collector.collect_assignment(assignment)
+            print(json.dumps(result, sort_keys=True))
+            return 0
+    except PublisherRefusal as err:
+        print(
+            json.dumps(
+                {
+                    'status': 'refused',
+                    'category': err.category.value,
+                    'error': sanitize_text(str(err)),
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

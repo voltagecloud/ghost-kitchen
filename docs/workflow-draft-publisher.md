@@ -124,11 +124,55 @@ workflow draft publisher in `crates/buzz-sandbox-reaper/src/workflow_publisher/`
 - `audit.jsonl` records sanitized JSONL outcomes (`0600`, `fsync`). Credentials,
   bearer tokens, GitHub tokens, and private patch bytes are never logged.
 
+## Private Proposal Handoff (Provider Staging -> Offline Collector -> Order Up `#402`)
+
+Because `ProposalStore` inside the Sandbox defaults to ephemeral pod storage
+(`/run/buzz-job/private/workflow-proposals`), an opt-in, disabled-by-default
+provider-to-trusted-collector handoff preserves retained pairs before Sandbox
+teardown without ever mounting the controller's `private_artifact_dir` inside
+any Sandbox or exposing raw patches over chat, logs, event streams, or
+checkpoint exports:
+
+1. **Provider-private per-assignment staging (`ProposalHandoffStager`):**
+   Configured only under root-owned `job-repositories.json`
+   (`workflow_proposal.handoff: {"enabled": true, "staging_dir": "<abs-path>"}`).
+   Disabled by default. When enabled on a proposal-only job, `profile.py` and
+   `job-git.py` fail closed unless `scope.attempt` is a canonical positive
+   decimal integer and `staging_dir` is an already-mounted, non-symlink,
+   `0700` provider-private directory. On `propose_workflow`, the exact original
+   `<proposal_id>.patch` and `<proposal_id>.json` bytes are staged atomically
+   (`.patch` first + `fsync`, `.json` commit marker second + `fsync`) under
+   `<staging_dir>/<run UUID>/<decimal attempt>/`. Ordinary jobs remain
+   completely unchanged.
+2. **Separate trusted offline collector (`WorkflowProposalCollector` / `workflow_publisher.py collect-proposal`):**
+   Runs outside the worker with explicit opt-in (`--enabled`) and a trusted
+   `0600` assignment JSON file binding `run`, `attempt`, `repository`,
+   `base_ref`, `base`, `branch`, and `approved_paths`. Validates every staged
+   pair against the trusted assignment (run, canonical decimal attempt,
+   repository, branch, base, approved paths, `draft_only: true`, size/count
+   bounds, patch SHA-256 digest, and derived 64-hex `proposal_id`), enforces
+   `O_NOFOLLOW` + `st_nlink == 1` + `0700`/`0600` permissions (rejecting
+   symlinks, hard links, conflicts, incomplete pairs, and cross-attempt
+   substitution), and atomically exposes complete pairs into Order Up `#402`'s
+   controller-private layout:
+   `private_artifact_dir/<run UUID>/<decimal attempt>/<64 lowercase hex proposal_id>.json`
+   and `.patch`. Identical retries and interrupted post-`.patch` collections
+   recover idempotently. Delivery confers no approval or publish access.
+
 ## Rollout boundary / missing integrations
 
-This PR delivers and tests the isolated publisher service and HTTP contract
-offline. The following live integrations remain out of scope and disabled:
+This PR delivers and tests the isolated publisher service, HTTP contract, and
+opt-in provider-to-collector handoff offline. The following live integrations
+and provisioning steps remain out of scope and disabled:
 
+- Provisioning a dedicated per-assignment `0700` provider-private staging
+  volume (isolated per assignment, never shared across jobs, never mounted
+  into `tools`, never mounting the controller `private_artifact_dir` into any
+  Sandbox) and configuring `workflow_proposal.handoff` in root-owned
+  `job-repositories.json`.
+- Scheduling or invoking the trusted offline collector
+  (`workflow_publisher.py collect-proposal --enabled ...`) with the trusted
+  assignment record before staging cleanup.
 - Kubernetes Deployment, Service, NetworkPolicy, and Terraform/Helm manifests
   for `buzz-sandbox-reaper workflow-publisher`.
 - Provisioning the dedicated service bearer token, scoped GitHub App/token,

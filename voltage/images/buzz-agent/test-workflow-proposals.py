@@ -6,6 +6,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -155,7 +157,16 @@ def make_bare_git_fn(bare: Path):
     return git_fn
 
 
-def make_forge(bare: Path, base_oid: str, *, proposal_opt_in=None, proposal_dir=None, expires_at=None):
+def make_forge(
+    bare: Path,
+    base_oid: str,
+    *,
+    proposal_opt_in=None,
+    proposal_dir=None,
+    expires_at=None,
+    attempt=None,
+    handoff=None,
+):
     exp = int(time.time()) + 3600 if expires_at is None else expires_at
     if proposal_opt_in is not None:
         wf = sorted(proposal_opt_in.get('approved_workflows', []))
@@ -172,6 +183,8 @@ def make_forge(bare: Path, base_oid: str, *, proposal_opt_in=None, proposal_dir=
         }
         if proposal_dir is not None:
             prop['proposal_dir'] = str(proposal_dir)
+        if handoff is not None:
+            prop['handoff'] = handoff
         settings = {
             'repository': REPO,
             'base': BASE_REF,
@@ -184,6 +197,8 @@ def make_forge(bare: Path, base_oid: str, *, proposal_opt_in=None, proposal_dir=
             'workflow_proposal': prop,
             'run': RUN_ID,
         }
+        if attempt is not None:
+            settings['attempt'] = attempt
     else:
         settings = {
             'repository': REPO,
@@ -740,9 +755,391 @@ def test_golden_v2_fixture_matches_python_validator():
     assert validated['draft_only'] is True
 
 
+def test_private_handoff_retention_teardown_collection_and_negative_cases():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        work, bare, base_oid = init_fixture_repo(tmp)
+        proposal_dir = tmp / 'ephemeral-proposal-dir'
+        staging_dir = tmp / 'provider-staging'
+        private_artifact_dir = tmp / 'controller-private-artifacts'
+        staging_dir.mkdir(mode=0o700)
+        os.chmod(staging_dir, 0o700)
+        private_artifact_dir.mkdir(mode=0o700)
+        os.chmod(private_artifact_dir, 0o700)
+
+        opt_in = {
+            'enabled': True,
+            'approved_workflows': ['.github/workflows/ci.yml'],
+            'approved_ci_tests': ['ci/tests/smoke.py'],
+        }
+        assignment = WP.TrustedProposalAssignment(
+            run=RUN_ID,
+            attempt='1',
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            approved_paths=('.github/workflows/ci.yml', 'ci/tests/smoke.py'),
+        )
+
+        # 1. Disabled by default: stager, collector, and CLI all refuse when enabled=False.
+        for fn in (
+            lambda: WP.ProposalHandoffStager(staging_dir, assignment=assignment),
+            lambda: WP.WorkflowProposalCollector(
+                staging_root=staging_dir,
+                private_artifact_dir=private_artifact_dir,
+            ),
+        ):
+            try:
+                fn()
+                raise AssertionError('expected handoff_disabled refusal')
+            except WP.PublisherRefusal as err:
+                assert err.category == WP.FailureCategory.HANDOFF_DISABLED, err.category
+
+        # Missing required trusted storage fails closed when handoff is enabled.
+        try:
+            make_forge(
+                bare,
+                base_oid,
+                proposal_opt_in=opt_in,
+                proposal_dir=proposal_dir,
+                attempt='1',
+                handoff={'enabled': True, 'staging_dir': str(tmp / 'nonexistent-staging')},
+            )
+            raise AssertionError('expected missing staging storage refusal')
+        except JG.Refused as err:
+            assert err.code == 'handoff_storage_unavailable', err.code
+
+        # Non-decimal attempt fails closed when handoff is enabled.
+        for bad_attempt in (None, '0', '01', 'attempt-1', '-1', '../1'):
+            try:
+                make_forge(
+                    bare,
+                    base_oid,
+                    proposal_opt_in=opt_in,
+                    proposal_dir=proposal_dir,
+                    attempt=bad_attempt,
+                    handoff={'enabled': True, 'staging_dir': str(staging_dir)},
+                )
+                raise AssertionError(f'expected attempt_mismatch for {bad_attempt!r}')
+            except JG.Refused as err:
+                assert err.code == 'attempt_mismatch', (bad_attempt, err.code)
+
+        # Worker request cannot smuggle handoff/source/destination fields.
+        forge = make_forge(
+            bare,
+            base_oid,
+            proposal_opt_in=opt_in,
+            proposal_dir=proposal_dir,
+            attempt='1',
+            handoff={'enabled': True, 'staging_dir': str(staging_dir)},
+        )
+        for bad_key in ('handoff', 'staging_dir', 'proposal_dir', 'private_artifact_dir', 'destination_dir'):
+            try:
+                forge.dispatch({'action': 'status', bad_key: str(tmp)}, b'', None)
+                raise AssertionError(f'expected refusal for smuggled {bad_key}')
+            except JG.Refused:
+                pass
+
+        # 2. Real proposal-only retention -> isolated staging -> sandbox teardown -> offline collection.
+        patch_ok, tree_ok = stage_and_diff(
+            work,
+            {
+                '.github/workflows/ci.yml': SAFE_UPDATED_WORKFLOW,
+                'ci/tests/smoke.py': 'assert 2 + 2 == 4\n',
+            },
+        )
+        meta = forge.dispatch(
+            {'action': 'propose_workflow', 'parent': base_oid, 'tree': tree_ok, 'length': len(patch_ok)},
+            patch_ok,
+            None,
+        )
+        pid = meta['proposal_id']
+        assert WP.SHA256_RE.fullmatch(pid)
+        assert meta['attempt'] == '1'
+        assert 'patch' not in meta
+        assert str(staging_dir) not in json.dumps(meta)
+
+        orig_json_bytes = (proposal_dir / f'{pid}.json').read_bytes()
+        orig_patch_bytes = (proposal_dir / f'{pid}.patch').read_bytes()
+        assert orig_patch_bytes == patch_ok
+
+        # Verify staged files exist with private permissions BEFORE teardown.
+        staged_dir = staging_dir / RUN_ID / '1'
+        assert (staged_dir / f'{pid}.json').read_bytes() == orig_json_bytes
+        assert (staged_dir / f'{pid}.patch').read_bytes() == orig_patch_bytes
+        assert (stat.S_IMODE(os.lstat(staged_dir).st_mode) & 0o077) == 0
+        assert (stat.S_IMODE(os.lstat(staged_dir / f'{pid}.json').st_mode) & 0o077) == 0
+        assert (stat.S_IMODE(os.lstat(staged_dir / f'{pid}.patch').st_mode) & 0o077) == 0
+
+        # Simulate sandbox teardown: ephemeral /run/buzz-job ProposalStore is destroyed!
+        shutil.rmtree(proposal_dir)
+        assert not proposal_dir.exists()
+
+        # Run offline CLI without --enabled -> fails closed.
+        assignment_file = tmp / 'assignment.json'
+        assignment_file.write_text(
+            json.dumps({
+                'run': RUN_ID,
+                'attempt': '1',
+                'repository': REPO,
+                'base_ref': BASE_REF,
+                'base': base_oid,
+                'branch': BRANCH,
+                'approved_paths': ['.github/workflows/ci.yml', 'ci/tests/smoke.py'],
+            }),
+            encoding='utf-8',
+        )
+        os.chmod(assignment_file, 0o600)
+        cli_disabled = subprocess.run(
+            [
+                sys.executable,
+                '-I',
+                str(HERE / 'workflow_publisher.py'),
+                'collect-proposal',
+                '--staging-dir',
+                str(staging_dir),
+                '--private-artifact-dir',
+                str(private_artifact_dir),
+                '--assignment-file',
+                str(assignment_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_disabled.returncode == 1
+        assert json.loads(cli_disabled.stderr)['category'] == 'handoff_disabled'
+
+        # Run offline CLI WITH --enabled -> copies into Order Up #402 private_artifact_dir layout!
+        cli_ok = subprocess.run(
+            [
+                sys.executable,
+                '-I',
+                str(HERE / 'workflow_publisher.py'),
+                'collect-proposal',
+                '--enabled',
+                '--staging-dir',
+                str(staging_dir),
+                '--private-artifact-dir',
+                str(private_artifact_dir),
+                '--assignment-file',
+                str(assignment_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_ok.returncode == 0, cli_ok.stderr
+        cli_out = json.loads(cli_ok.stdout)
+        assert cli_out['status'] == 'collected'
+        assert cli_out['count'] == 1
+        assert cli_out['approval_granted'] is False
+        assert cli_out['publish_access'] is False
+        assert cli_out['collected'][0]['proposal_id'] == pid
+        assert cli_out['collected'][0]['outcome'] == 'written'
+        assert 'echo "updated"' not in cli_ok.stdout  # Never leaks raw patch content!
+
+        dst_dir = private_artifact_dir / RUN_ID / '1'
+        dst_json = dst_dir / f'{pid}.json'
+        dst_patch = dst_dir / f'{pid}.patch'
+        assert dst_json.read_bytes() == orig_json_bytes
+        assert dst_patch.read_bytes() == orig_patch_bytes
+        assert (stat.S_IMODE(os.lstat(dst_dir).st_mode) & 0o077) == 0
+        assert (stat.S_IMODE(os.lstat(dst_json).st_mode) & 0o077) == 0
+        assert (stat.S_IMODE(os.lstat(dst_patch).st_mode) & 0o077) == 0
+
+        # 3. Idempotent re-collection + late recovery after interrupted write.
+        collector = WP.WorkflowProposalCollector(
+            staging_root=staging_dir,
+            private_artifact_dir=private_artifact_dir,
+            enabled=True,
+        )
+        again = collector.collect_assignment(assignment)
+        assert again['collected'][0]['outcome'] == 'idempotent'
+
+        # Simulate interruption after .patch landed in destination before .json was exposed.
+        dst_json.unlink()
+        recovered = collector.collect_assignment(assignment)
+        assert recovered['collected'][0]['outcome'] == 'recovered'
+        assert dst_json.read_bytes() == orig_json_bytes
+
+        # 4. Delivery confers NO approval or publish access.
+        pub = WP.TrustedWorkflowPublisher(
+            operator_opt_in=opt_in,
+            authority=WP.PublisherAuthority(token='ghs_separate_scoped_token_12345'),
+            proposals=WP.ProposalStore(dst_dir),
+            replays=WP.ReplayStore(tmp / 'replays'),
+            journal=WP.PublicationJournal(tmp / 'journal'),
+            audit=WP.AuditLog(tmp / 'audit.jsonl'),
+            git_fn=make_bare_git_fn(bare),
+            sign_commit_fn=lambda *a: 'a' * 40,
+            remote_branch_oid_fn=lambda *a: None,
+            push_branch_fn=lambda *a: None,
+            find_draft_pr_fn=lambda *a: None,
+            create_draft_pr_fn=lambda **kw: {'pr_url': 'https://github.com/o/r/pull/1'},
+            confirm_draft_pr_fn=lambda *a: {'draft': True, 'branch': BRANCH, 'head': 'a' * 40},
+        )
+        try:
+            pub.publish(
+                proposal_id=pid,
+                authorization=None,
+                expected_owner=OWNER,
+                expected_repository=REPO,
+                expected_base_ref=BASE_REF,
+                expected_branch=BRANCH,
+                expected_run=RUN_ID,
+                commit_message='ci: no approval',
+                pr_body='body',
+            )
+            raise AssertionError('expected missing_authorization refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.MISSING_AUTHORIZATION
+
+        # 5. Negative security cases: conflicts, incomplete pair, cross-attempt substitution,
+        #    links (symlinks & hard links), bad permissions, tamper, and bounds.
+        # 5a. Destination conflict: different .patch or orphaned .json fails closed!
+        dst_patch.write_bytes(b'corrupted patch bytes')
+        try:
+            collector.collect_assignment(assignment)
+            raise AssertionError('expected handoff_conflict on differing destination patch')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.HANDOFF_CONFLICT, err.category
+        dst_patch.unlink()
+        try:
+            collector.collect_assignment(assignment)
+            raise AssertionError('expected handoff_conflict on orphaned destination json')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.HANDOFF_CONFLICT, err.category
+        dst_json.unlink()
+
+        # 5b. Incomplete staged pair (.patch without .json) fails closed without exposing anything!
+        (staged_dir / f'{pid}.json').unlink()
+        try:
+            collector.collect_assignment(assignment)
+            raise AssertionError('expected refusal on incomplete staged pair')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+        assert not dst_patch.exists() and not dst_json.exists()
+        # Restore complete staged pair.
+        (staged_dir / f'{pid}.json').write_bytes(orig_json_bytes)
+        os.chmod(staged_dir / f'{pid}.json', 0o600)
+
+        # 5c. Cross-attempt substitution: copy attempt 1 pair into attempt 2 dir -> ATTEMPT_MISMATCH!
+        attempt2_staged = staging_dir / RUN_ID / '2'
+        attempt2_staged.mkdir(mode=0o700)
+        os.chmod(attempt2_staged, 0o700)
+        (attempt2_staged / f'{pid}.json').write_bytes(orig_json_bytes)
+        (attempt2_staged / f'{pid}.patch').write_bytes(orig_patch_bytes)
+        os.chmod(attempt2_staged / f'{pid}.json', 0o600)
+        os.chmod(attempt2_staged / f'{pid}.patch', 0o600)
+        assignment_a2 = WP.TrustedProposalAssignment(
+            run=RUN_ID,
+            attempt='2',
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            approved_paths=('.github/workflows/ci.yml', 'ci/tests/smoke.py'),
+        )
+        try:
+            collector.collect_assignment(assignment_a2)
+            raise AssertionError('expected cross-attempt substitution refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.ATTEMPT_MISMATCH, err.category
+
+        # 5d. Symlinks and hard links are rejected!
+        sym_staging = tmp / 'sym-staging'
+        os.symlink(staging_dir, sym_staging)
+        try:
+            WP.WorkflowProposalCollector(
+                staging_root=sym_staging,
+                private_artifact_dir=private_artifact_dir,
+                enabled=True,
+            )
+            raise AssertionError('expected symlink staging_root refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.HANDOFF_INVALID_PATH, err.category
+
+        # Hard link on staged patch file -> rejected!
+        hardlink_path = tmp / 'hardlinked-patch'
+        os.link(staged_dir / f'{pid}.patch', hardlink_path)
+        try:
+            collector.collect_assignment(assignment)
+            raise AssertionError('expected hard link refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.HANDOFF_INVALID_PATH, err.category
+        hardlink_path.unlink()
+
+        # Non-private permissions (0644 on file, 0755 on dir) -> rejected!
+        os.chmod(staged_dir / f'{pid}.patch', 0o644)
+        try:
+            collector.collect_assignment(assignment)
+            raise AssertionError('expected non-private file permission refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.HANDOFF_INVALID_PATH, err.category
+        os.chmod(staged_dir / f'{pid}.patch', 0o600)
+
+        os.chmod(staged_dir, 0o755)
+        try:
+            collector.collect_assignment(assignment)
+            raise AssertionError('expected non-private dir permission refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.HANDOFF_INVALID_PATH, err.category
+        os.chmod(staged_dir, 0o700)
+
+        # 5e. Same/overlapping staging_root and private_artifact_dir -> rejected!
+        try:
+            WP.WorkflowProposalCollector(
+                staging_root=staging_dir,
+                private_artifact_dir=staging_dir,
+                enabled=True,
+            )
+            raise AssertionError('expected same-dir refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.HANDOFF_INVALID_PATH, err.category
+
+        # 5f. Validation of derived proposal_id, patch digest, draft_only, unapproved paths, bounds!
+        orig_meta = json.loads(orig_json_bytes.decode('utf-8'))
+        for label, bad_meta, bad_patch, expected_cat in (
+            ('draft_only_false', dict(orig_meta, draft_only=False), orig_patch_bytes, WP.FailureCategory.SCOPE_MISMATCH),
+            ('wrong_base', dict(orig_meta, base='0' * 40), orig_patch_bytes, WP.FailureCategory.BASE_DRIFT),
+            ('unapproved_path', dict(orig_meta, paths=['README.md']), orig_patch_bytes, WP.FailureCategory.UNAPPROVED_PATH),
+            ('bad_patch_digest', orig_meta, orig_patch_bytes + b'\n', WP.FailureCategory.PATCH_MISMATCH),
+            ('bad_derived_id', dict(orig_meta, proposal_id='a' * 64), orig_patch_bytes, WP.FailureCategory.INVALID_PROPOSAL),
+        ):
+            try:
+                WP.validate_proposal_pair(
+                    json.dumps(bad_meta, sort_keys=True).encode('utf-8'),
+                    bad_patch,
+                    assignment=assignment,
+                )
+                raise AssertionError(f'expected refusal for {label}')
+            except WP.PublisherRefusal as err:
+                assert err.category == expected_cat, (label, err.category, expected_cat)
+
+        # Oversized bounds rejected.
+        tiny_assignment = WP.TrustedProposalAssignment(
+            run=RUN_ID,
+            attempt='1',
+            repository=REPO,
+            base_ref=BASE_REF,
+            base=base_oid,
+            branch=BRANCH,
+            approved_paths=('.github/workflows/ci.yml', 'ci/tests/smoke.py'),
+            max_patch_bytes=8,
+        )
+        try:
+            collector.collect_assignment(tiny_assignment)
+            raise AssertionError('expected oversized patch refusal')
+        except WP.PublisherRefusal as err:
+            assert err.category == WP.FailureCategory.INVALID_PROPOSAL, err.category
+
+
 if __name__ == '__main__':
     test_phase1_and_ordinary_worker_denials()
     test_workflow_safety_review_blocks_privilege_changes()
     test_phase2_trusted_publisher_and_recovery()
     test_golden_v2_fixture_matches_python_validator()
+    test_private_handoff_retention_teardown_collection_and_negative_cases()
     print('test-workflow-proposals.py: all tests passed')
